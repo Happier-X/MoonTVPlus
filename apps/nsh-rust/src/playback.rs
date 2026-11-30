@@ -207,9 +207,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     });
 
     let notice = signal(String::new());
-    // Snapshot kept when the outgoing episode could not be written locally, so
-    // the user can retry instead of losing it silently.
-    let pending_save = signal(None::<(Selection, f64, f64)>);
+    // Last play-record attempt, kept so a failed write can be retried instead of
+    // disappearing into the log. Never blocks playback or episode switching.
+    let save_notice = signal(String::new());
+    let last_save = signal(None::<(Selection, f64, f64)>);
     let save_position = position.clone();
     let save_duration = duration.clone();
     let save_selection = selection.clone();
@@ -221,7 +222,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let save_progress = {
         let current_instance = current_instance.clone();
         let last_saved = last_saved.clone();
-        let notice = notice.clone();
+        let notice = save_notice.clone();
+        let snapshot = last_save.clone();
         move |force: bool| {
         if !current_instance() { return; }
         let selected = save_selection.get();
@@ -232,12 +234,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let mut last = last_saved.lock().unwrap_or_else(|error| error.into_inner());
             if !force && now - *last < 5.0 { return; }
             *last = now;
-            save_play_record(&save_server.get(), &save_token.get(), &selected, save_position.get(), save_duration.get());
+            let position = save_position.get();
+            let duration = save_duration.get();
+            snapshot.set(Some((selected.clone(), position, duration)));
+            save_play_record(&save_server.get(), &save_token.get(), &selected, position, duration, notice.clone());
             // Per-episode local progress, as the web keeps before a switch.
-            let stored = store_episode_progress(&selected.info, selected.index, save_position.get(), save_duration.get());
-            if !stored {
-                if notice.get().is_empty() { notice.set("本机进度保存失败，可稍后重试".to_owned()); }
-            } else if notice.get() == "本机进度保存失败，可稍后重试" {
+            if !store_episode_progress(&selected.info, selected.index, position, duration) {
+                if notice.get().is_empty() { notice.set("本机进度保存失败，可重试".to_owned()); }
+            } else if notice.get() == "本机进度保存失败，可重试" {
                 notice.set(String::new());
             }
         }
@@ -247,8 +251,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let rate_probe = signal(None::<(f64, f64, f32)>);
     let rate_failures = signal(0_u32);
     let show_episodes = signal(false);
-    let switch_notice = notice.clone();
-    let switch_pending_save = pending_save.clone();
+    let switch_notice = save_notice.clone();
+    let switch_snapshot = last_save.clone();
     let switch_selection = selection.clone();
     let switch_server = server.clone();
     let switch_save = save_progress.clone();
@@ -281,12 +285,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         switch_save(true);
         let outgoing_position = switch_position.get();
         let outgoing_duration = switch_duration.get();
+        switch_snapshot.set(Some((selected.clone(), outgoing_position, outgoing_duration)));
         if !store_episode_progress(&info, selected.index, outgoing_position, outgoing_duration) {
-            switch_pending_save.set(Some((selected.clone(), outgoing_position, outgoing_duration)));
-            switch_notice.set("上一集本机进度未保存，可点击重试".to_owned());
-        } else {
-            switch_pending_save.set(None);
-            if switch_notice.get().starts_with("上一集") { switch_notice.set(String::new()); }
+            switch_notice.set("上一集本机进度未保存，可重试".to_owned());
+        } else if switch_notice.get().starts_with("上一集") {
+            switch_notice.set(String::new());
         }
         let local = load_episode_progress(&info, target_index);
         switch_position.set(local.map(|(position, _)| position).unwrap_or(0.0));
@@ -463,26 +466,27 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 .child(text({ let open = show_episodes.clone(); move || if open.get() { "收起选集".to_owned() } else { "选集".to_owned() } }))))
         .child(when({ let notice = notice.clone(); move || !notice.get().is_empty() }, move || {
             let notice = notice.clone();
-            let pending = pending_save.clone();
+            text({ let notice = notice.clone(); move || notice.get() }).text_color(move || theme().muted_foreground)
+        }))
+        .child(when({ let notice = save_notice.clone(); move || !notice.get().is_empty() }, move || {
+            let notice = save_notice.clone();
+            let snapshot = last_save.clone();
             let server = server.clone();
             let token = token.clone();
             view().flex_row().items_center().gap_2()
                 .child(text({ let notice = notice.clone(); move || notice.get() }).text_color(move || theme().muted_foreground))
-                .child(when({ let pending = pending.clone(); move || pending.get().is_some() }, move || {
-                    let pending = pending.clone();
-                    let server = server.clone();
-                    let token = token.clone();
-                    view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                        .on_press(move || {
-                            let Some((selected, position, duration)) = pending.get() else { return; };
-                            if !store_episode_progress(&selected.info, selected.index, position, duration) { return; }
-                            // Record and local copy are best effort again from here.
-                            save_play_record(&server.get(), &token.get(), &selected, position, duration);
-                            pending.set(None);
-                            notice.set(String::new());
-                        })
-                        .child(text("重试保存上一集进度"))
-                }))
+                .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                    .on_press(move || {
+                        let Some((selected, position, duration)) = snapshot.get() else { return; };
+                        // Retry is best effort again; nothing blocks playback here.
+                        save_play_record(&server.get(), &token.get(), &selected, position, duration, notice.clone());
+                        if store_episode_progress(&selected.info, selected.index, position, duration) {
+                            if notice.get() == "本机进度保存失败，可重试" || notice.get().starts_with("上一集") {
+                                notice.set(String::new());
+                            }
+                        }
+                    })
+                    .child(text("重试保存")))
         }))
         .child(when({ let open = show_episodes.clone(); move || open.get() }, move || {
             let selection = selection.clone();

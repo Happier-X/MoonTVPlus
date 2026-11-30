@@ -297,7 +297,12 @@ async fn login(server: &str, user: &str, password: &str) -> Result<String, Strin
         .to_owned())
 }
 
-fn save_play_record(server: &str, token: &str, selection: &detail::Selection, position: f64, duration: f64) {
+/// Shown when the site refused or lost a play-record write, so the failure is
+/// visible and retryable instead of only reaching the log.
+const RECORD_FAILED: &str = "记录保存失败，可重试";
+
+fn save_play_record(server: &str, token: &str, selection: &detail::Selection, position: f64, duration: f64,
+    failed: Signal<String>) {
     // Unknown native duration must never overwrite a valid site record with 1 second.
     if !position.is_finite() || !duration.is_finite()
         || position < 0.0 || duration <= 0.0 || position > duration { return; }
@@ -322,11 +327,25 @@ fn save_play_record(server: &str, token: &str, selection: &detail::Selection, po
     let token = token.to_owned();
     bg(async move {
         match api(&server, &token, "/api/playrecords", "POST", Some(body), true).await {
-            Ok((200..=299, _, Some(next))) => { let _ = Storage::set_item("token", &next); }
-            Ok((200..=299, _, None)) => {}
-            Ok((status, text, _)) => eprintln!("play record HTTP {status}: {text}"),
-            Err(ApiError::AuthExpired) => eprintln!("play record: session expired"),
-            Err(ApiError::Network(error)) => eprintln!("play record failed: {error}"),
+            Ok((200..=299, _, Some(next))) => {
+                let _ = Storage::set_item("token", &next);
+                if failed.get() == RECORD_FAILED { failed.set(String::new()); }
+            }
+            Ok((200..=299, _, None)) => {
+                if failed.get() == RECORD_FAILED { failed.set(String::new()); }
+            }
+            Ok((status, text, _)) => {
+                eprintln!("play record HTTP {status}: {text}");
+                failed.set(RECORD_FAILED.to_owned());
+            }
+            Err(ApiError::AuthExpired) => {
+                eprintln!("play record: session expired");
+                failed.set(RECORD_FAILED.to_owned());
+            }
+            Err(ApiError::Network(error)) => {
+                eprintln!("play record failed: {error}");
+                failed.set(RECORD_FAILED.to_owned());
+            }
         }
     });
 }
