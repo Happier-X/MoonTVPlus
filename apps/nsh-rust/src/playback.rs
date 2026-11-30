@@ -618,6 +618,14 @@ fn store_episode_progress(info: &detail::Info, index: usize, position: f64, dura
     true
 }
 
+/// Local progress of an episode saved under another source, so a source switch
+/// on the detail page can resume the same episode on the new source.
+pub(crate) fn episode_progress(source: &str, id: &str, index: usize) -> Option<(f64, f64)> {
+    if source.is_empty() || id.is_empty() { return None; }
+    load_episode_progress(&detail::Info { source: source.to_owned(), id: id.to_owned(),
+        ..Default::default() }, index)
+}
+
 fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64)> {
     if info.source.is_empty() || info.id.is_empty() { return None; }
     let text = Storage::get_item(&progress_key(info, index))?;

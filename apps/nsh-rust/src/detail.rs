@@ -39,6 +39,12 @@ pub struct Controller {
     generation: Signal<u64>,
     request: Signal<u64>,
     pending_resume: Signal<Option<History>>,
+    /// Episode the user last opened from this detail page, kept across a source
+    /// switch so the new source can continue the same episode.
+    last_index: Signal<Option<usize>>,
+    /// `(source, id, index)` of the source being left, consumed by the next
+    /// successful `load`.
+    switch_from: Signal<Option<(String, String, usize)>>,
     server: Signal<String>,
     token: Signal<String>,
     username: Signal<String>,
@@ -55,6 +61,7 @@ impl Controller {
             selection: signal(Selection::default()), favorite: signal(false),
             favorite_busy: signal(false), favorite_error: signal(String::new()),
             generation: signal(0), request: signal(0), pending_resume: signal(None),
+            last_index: signal(None), switch_from: signal(None),
             server, token, username, page, port }
     }
 
@@ -95,6 +102,8 @@ impl Controller {
         self.discovering.set(false);
         self.tab.set("episodes");
         self.page.set("detail");
+        self.last_index.set(None);
+        self.switch_from.set(None);
         self.pending_resume.set(movie.resume.clone());
         if let Some(record) = movie.resume {
             let Some((source, id)) = record.key.split_once('+').filter(|(source, id)| !source.is_empty() && !id.is_empty()) else {
@@ -226,6 +235,34 @@ impl Controller {
                     if info.episodes.is_empty() { this.error.set("该源暂无集数，请重试或换源".to_owned()); }
                     this.info.set(info);
                     this.check_favorite();
+                    // Carry the episode (and, for the same episode, the local
+                    // progress) into the new source before consuming any
+                    // pending continuation record.
+                    if let Some((from_source, from_id, from_index)) = this.switch_from.get() {
+                        this.switch_from.set(None);
+                        let total = this.info.get().episodes.len();
+                        if total > 0 {
+                            let target = if from_index < total { from_index } else { 0 };
+                            let carried = if target == from_index {
+                                playback::episode_progress(&from_source, &from_id, target)
+                            } else { None };
+                            match carried {
+                                Some((position, duration)) => {
+                                    let info = this.info.get();
+                                    this.pending_resume.set(Some(History {
+                                        key: format!("{}+{}", info.source, info.id),
+                                        title: info.title.clone(), cover: info.poster.clone(),
+                                        year: info.year.clone(),
+                                        index: (target + 1) as f64,
+                                        play_time: position, total_time: duration,
+                                        save_time: 0.0, source_name: info.source_name.clone(),
+                                    }));
+                                    this.migrate_record(&from_source, &from_id, target, position, duration);
+                                }
+                                None => this.last_index.set(Some(target)),
+                            }
+                        }
+                    }
                     if let Some(record) = this.pending_resume.get() {
                         if !record.index.is_finite() || record.index < 1.0 || record.index.fract() != 0.0
                             || record.index > this.info.get().episodes.len() as f64 {
@@ -244,8 +281,78 @@ impl Controller {
             }
         }, move || {
             if timeout.request.get() != request { return; }
+            // A timed-out switch is retried as a plain reload of that source.
+            timeout.switch_from.set(None);
             timeout.loading.set(false);
             timeout.error.set(format!("加载片源{TIMEOUT_ERROR}，或切换片源"));
+        });
+    }
+
+    /// Switch to another source of the same title the way the web player does:
+    /// keep the episode when the new source is long enough, otherwise fall back
+    /// to the first episode without inheriting the old episode's progress.
+    pub fn switch_source(&self, item: search::SearchItem) {
+        let info = self.info.get();
+        if info.source == item.source && info.id == item.id {
+            self.load(item);
+            return;
+        }
+        // Chained switches keep the origin, so rapid taps do not forget which
+        // episode the user was on.
+        let from = self.switch_from.get().or_else(|| {
+            if info.source.is_empty() || info.id.is_empty() { None }
+            else { Some((info.source.clone(), info.id.clone(), self.last_index.get().unwrap_or(0))) }
+        });
+        // A continuation record belonging to the previous source must never
+        // auto-play after a switch; only progress carried by `switch_from` may.
+        self.pending_resume.set(None);
+        self.switch_from.set(from);
+        self.last_index.set(None);
+        self.tab.set("episodes");
+        self.load(item);
+    }
+
+    /// The site moves a play record to the source the user switched to
+    /// (`migratePlayRecord`): write the new key first, then drop the old one.
+    fn migrate_record(&self, from_source: &str, from_id: &str, index: usize,
+        position: f64, duration: f64) {
+        let info = self.info.get();
+        if info.source.is_empty() || info.id.is_empty() { return; }
+        let to_key = format!("{}+{}", info.source, info.id);
+        let from_key = format!("{from_source}+{from_id}");
+        if to_key == from_key { return; }
+        let record = serde_json::json!({
+            "title": info.title,
+            "source_name": info.source_name,
+            "year": info.year,
+            "cover": info.poster,
+            "index": index + 1,
+            "total_episodes": info.episodes.len(),
+            "play_time": position.max(0.0),
+            "total_time": duration,
+            "save_time": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_millis() as f64).unwrap_or(0.0),
+        });
+        let body = serde_json::json!({ "key": to_key, "record": record }).to_string();
+        let path = format!("/api/playrecords?key={}", urlencoding::encode(&from_key));
+        let server = self.server.get();
+        let token = self.token.get();
+        // Best effort, like the web client: a failure only leaves the old
+        // record in place for the normal save path to overwrite later.
+        bg(async move {
+            match api(&server, &token, "/api/playrecords", "POST", Some(body), true).await {
+                Ok((200..=299, _, _)) => {
+                    if let Err(error) = api(&server, &token, &path, "DELETE", None, true).await {
+                        eprintln!("play record migrate delete failed: {}", match error {
+                            ApiError::AuthExpired => "session expired".to_owned(),
+                            ApiError::Network(message) => message,
+                        });
+                    }
+                }
+                Ok((status, text, _)) => eprintln!("play record migrate HTTP {status}: {text}"),
+                Err(_) => eprintln!("play record migrate failed"),
+            }
         });
     }
 
@@ -368,6 +475,7 @@ impl Controller {
             self.error.set("该集不是可交给现有播放器的 HTTP(S) 地址，请换源".to_owned());
             return;
         }
+        self.last_index.set(Some(index));
         let resume = self.pending_resume.get();
         self.pending_resume.set(None);
         self.selection.set(Selection { info, index, url, resume });
@@ -455,7 +563,7 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                     let c = c.clone(); let click_item = item.clone();
                     let selected_info = c.info.clone();
                     super::view().p_3().rounded(px(8.0)).bg(move || theme().muted)
-                        .on_press(move || c.load(click_item.get()))
+                        .on_press(move || c.switch_source(click_item.get()))
                         .child(text(move || {
                             let item = item.get();
                             let info = selected_info.get();
