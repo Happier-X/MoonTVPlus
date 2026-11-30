@@ -1,6 +1,8 @@
 //! Batch 4: real source discovery, detail loading and episode handoff.
 use super::*;
 
+const MIGRATE_FAILED: &str = "记录迁移失败，继续观看可能仍显示旧片源（不影响播放）";
+
 #[derive(Clone, PartialEq, Default)]
 pub struct Info {
     pub title: String,
@@ -36,6 +38,9 @@ pub struct Controller {
     pub favorite: Signal<bool>,
     pub favorite_busy: Signal<bool>,
     pub favorite_error: Signal<String>,
+    /// Visible, non-blocking note when moving a play record to the new source
+    /// fails; playback still continues.
+    pub record_notice: Signal<String>,
     generation: Signal<u64>,
     request: Signal<u64>,
     pending_resume: Signal<Option<History>>,
@@ -60,6 +65,7 @@ impl Controller {
             source_error: signal(String::new()), tab: signal("episodes"),
             selection: signal(Selection::default()), favorite: signal(false),
             favorite_busy: signal(false), favorite_error: signal(String::new()),
+            record_notice: signal(String::new()),
             generation: signal(0), request: signal(0), pending_resume: signal(None),
             last_index: signal(None), switch_from: signal(None),
             server, token, username, page, port }
@@ -98,6 +104,7 @@ impl Controller {
         self.favorite.set(false);
         self.favorite_busy.set(false);
         self.favorite_error.set(String::new());
+        self.record_notice.set(String::new());
         self.loading.set(false);
         self.discovering.set(false);
         self.tab.set("episodes");
@@ -307,6 +314,7 @@ impl Controller {
         // auto-play after a switch; only progress carried by `switch_from` may.
         self.pending_resume.set(None);
         self.switch_from.set(from);
+        self.record_notice.set(String::new());
         self.last_index.set(None);
         self.tab.set("episodes");
         self.load(item);
@@ -338,20 +346,35 @@ impl Controller {
         let path = format!("/api/playrecords?key={}", urlencoding::encode(&from_key));
         let server = self.server.get();
         let token = self.token.get();
+        let notice = self.record_notice.clone();
         // Best effort, like the web client: a failure only leaves the old
-        // record in place for the normal save path to overwrite later.
+        // record in place and tells the user; playback is never blocked.
         bg(async move {
             match api(&server, &token, "/api/playrecords", "POST", Some(body), true).await {
                 Ok((200..=299, _, _)) => {
-                    if let Err(error) = api(&server, &token, &path, "DELETE", None, true).await {
-                        eprintln!("play record migrate delete failed: {}", match error {
-                            ApiError::AuthExpired => "session expired".to_owned(),
-                            ApiError::Network(message) => message,
-                        });
+                    match api(&server, &token, &path, "DELETE", None, true).await {
+                        Ok((200..=299, _, _)) => {}
+                        Ok((status, text, _)) => {
+                            eprintln!("play record migrate delete HTTP {status}: {text}");
+                            notice.set(MIGRATE_FAILED.to_owned());
+                        }
+                        Err(error) => {
+                            eprintln!("play record migrate delete failed: {}", match error {
+                                ApiError::AuthExpired => "session expired".to_owned(),
+                                ApiError::Network(message) => message,
+                            });
+                            notice.set(MIGRATE_FAILED.to_owned());
+                        }
                     }
                 }
-                Ok((status, text, _)) => eprintln!("play record migrate HTTP {status}: {text}"),
-                Err(_) => eprintln!("play record migrate failed"),
+                Ok((status, text, _)) => {
+                    eprintln!("play record migrate HTTP {status}: {text}");
+                    notice.set(MIGRATE_FAILED.to_owned());
+                }
+                Err(_) => {
+                    eprintln!("play record migrate failed");
+                    notice.set(MIGRATE_FAILED.to_owned());
+                }
             }
         });
     }
@@ -547,6 +570,8 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             || text("正在加载真实片源…").text_color(move || theme().muted_foreground)))
         .child(text({ let c = controller.clone(); move || c.error.get() })
             .text_color(move || theme().muted_foreground))
+        .child(text({ let c = controller.clone(); move || c.record_notice.get() })
+            .text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground))
         .child(when({ let c = controller.clone(); move || !c.error.get().is_empty() },
             move || { let c = retry.clone(); super::view().on_press(move || c.retry()).child(text("重试当前源")) }))
         .child(text({ let c = controller.clone(); move || c.source_error.get() }))
