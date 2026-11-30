@@ -398,6 +398,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             // The modal node is the window (the root of its own layout): the
             // picture fills all of it, and nothing here pads it.
             view().size_full().relative().bg(rgba(0x000000FF))
+                // The picture is on screen: the system must not sleep it.
+                .child(super::keep_awake::element())
                 .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
             let save_progress = save_progress.clone(); let current_instance = current_instance.clone();
             move |attempt: ReadSignal<u64>, _| {

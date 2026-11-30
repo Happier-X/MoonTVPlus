@@ -4,6 +4,7 @@ mod browse;
 mod detail;
 mod duanju;
 mod install;
+mod keep_awake;
 mod library;
 mod notifications;
 mod playback;
@@ -23,6 +24,14 @@ use nsh_core::storage::Storage;
 use serde_json::json;
 
 const DEFAULT_SERVER: &str = "https://tv.370125.xyz";
+
+/// The Android views this app registers (`#[native_components]`): the player
+/// mounts `keep-awake` so the system does not sleep the screen mid-episode.
+#[cfg(target_os = "android")]
+#[nsh_core::element::native_components(android)]
+fn android_components(components: &nsh::Components) {
+    components.register("keep-awake", keep_awake::factory());
+}
 
 /// Runs `future` as a background task that no page owns.
 ///
