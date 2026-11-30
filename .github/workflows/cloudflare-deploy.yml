@@ -245,8 +245,12 @@ jobs:
       - name: Upload Android package to R2
         env:
           GH_TOKEN: ${{ github.token }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # 上传用专门的 R2 token（只需要 Workers R2 Storage）；没配置则沿用原 token。
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_R2_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          # 部署站点用的凭据，本步骤只用来检查“部署账号能不能绑定这个桶”。
+          DEPLOY_CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DEPLOY_CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_BUCKET_NAME: moontvplus-apk
         run: |
           set -uo pipefail
@@ -292,11 +296,10 @@ jobs:
 
           # 先分清“没建桶 / 没权限 / 已就绪”：R2 未开通时 wrangler deploy 会因
           # 绑定失败而中断，所以这三种情况都只警告，不拖垮站点部署。
-          # 同时确认 secret 里的账号与主人刚开通 R2 的账号是不是同一个（只打对比结果，不打 token）。
-          if [ "${CLOUDFLARE_ACCOUNT_ID:-}" = "c7ac678dd33be477e7b6ced54eeb0302" ]; then
-            echo "account id 与主人控制台账号（c7ac678dd33be477e7b6ced54eeb0302）一致。"
+          if [ "${CLOUDFLARE_API_TOKEN:-}" = "${DEPLOY_CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "R2 上传使用原部署 token（未配置 CLOUDFLARE_R2_TOKEN）。"
           else
-            echo "::warning::CLOUDFLARE_ACCOUNT_ID 与主人刚开通 R2 的账号 c7ac678dd33be477e7b6ced54eeb0302 不一致 —— 若一直报 10042，请先核对 secret 里的账号。"
+            echo "R2 上传使用 CLOUDFLARE_R2_TOKEN（独立的 R2 凭据，与部署 token 不同）。"
           fi
           wrangler whoami 2>&1 | sed -n '1,40p' || true
 
@@ -329,6 +332,18 @@ jobs:
             echo "R2 已上传稳定键：$STABLE_KEY"
           else
             echo "::warning::R2 稳定键上传失败（$STABLE_KEY）；Worker 仍会用版本键出包，不影响下载。"
+          fi
+
+          # R2 绑定要求 bucket 与 Worker 同账号：上传凭据能看见不代表部署能绑。
+          # 部署账号看不见就摘掉绑定，否则下一步 wrangler deploy 会失败。
+          DEPLOY_BUCKETS=$(CLOUDFLARE_API_TOKEN="$DEPLOY_CLOUDFLARE_API_TOKEN" CLOUDFLARE_ACCOUNT_ID="$DEPLOY_CLOUDFLARE_ACCOUNT_ID" wrangler r2 bucket list 2>&1) || true
+          if printf '%s' "$DEPLOY_BUCKETS" | grep -qF "$R2_BUCKET_NAME"; then
+            echo "部署账号能看到 bucket $R2_BUCKET_NAME，保留 R2 绑定。"
+          else
+            echo "::warning::bucket $R2_BUCKET_NAME 上传成功了，但部署账号（Worker/D1 所在账号）看不到它；R2 绑定会失败，已移除绑定，本次下载走 GitHub 回退。"
+            echo "::warning::请在部署账号里开通 R2 并创建同名 bucket（或把部署迁到 bucket 所在账号），否则 Worker 不能绑定。"
+            printf '%s\n' "$DEPLOY_BUCKETS" | sed -n '1,10p'
+            strip_r2_binding
           fi
 
       - name: Run D1 Database Migrations
