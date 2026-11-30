@@ -10,10 +10,13 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Read, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// How often the engine thread copies the worker's state into the signal.
+const TICK: Duration = Duration::from_millis(150);
 
 #[derive(Clone, PartialEq)]
 pub enum State {
@@ -29,6 +32,9 @@ pub enum State {
 #[derive(Clone)]
 pub struct Download {
     state: Signal<State>,
+    /// What the download thread writes: it runs off the engine thread, where
+    /// writing a signal panics. The engine thread copies it into `state`.
+    shared: Arc<Mutex<State>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -36,6 +42,7 @@ impl Download {
     pub fn new() -> Self {
         Self {
             state: signal(State::Idle),
+            shared: Arc::new(Mutex::new(State::Idle)),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -45,12 +52,18 @@ impl Download {
     }
 
     pub fn is_busy(&self) -> bool {
-        matches!(self.state.get(), State::Running { .. } | State::Verifying)
+        matches!(*self.shared.lock().unwrap(), State::Running { .. } | State::Verifying)
     }
 
     pub fn reset(&self) {
         self.cancel.store(false, Ordering::Relaxed);
+        *self.shared.lock().unwrap() = State::Idle;
         self.state.set(State::Idle);
+    }
+
+    fn fail(&self, message: String) {
+        *self.shared.lock().unwrap() = State::Failed(message.clone());
+        self.state.set(State::Failed(message));
     }
 
     pub fn cancel(&self) {
@@ -69,27 +82,66 @@ impl Download {
             return;
         }
         if url.is_empty() {
-            self.state.set(State::Failed("这个版本没有下载地址".to_owned()));
+            self.fail("这个版本没有下载地址".to_owned());
             return;
         }
         if let Some(code) = version_code {
             if code <= update::local_build() {
-                self.state
-                    .set(State::Failed(format!("版本号未递增（{code}），已中止")));
+                self.fail(format!("版本号未递增（{code}），已中止"));
                 return;
             }
         }
         self.cancel.store(false, Ordering::Relaxed);
+        *self.shared.lock().unwrap() = State::Running {
+            done: 0,
+            total: size.unwrap_or(0),
+        };
         self.state.set(State::Running {
             done: 0,
             total: size.unwrap_or(0),
         });
-        let this = self.clone();
-        thread::spawn(move || this.fetch(version, url, size, sha256));
+        let shared = self.shared.clone();
+        let cancel = self.cancel.clone();
+        thread::spawn(move || fetch(version, url, size, sha256, shared, cancel));
+        let shared = self.shared.clone();
+        let state = self.state;
+        bg(async move {
+            loop {
+                timer(TICK).await;
+                let snapshot = shared.lock().unwrap().clone();
+                let finished = matches!(
+                    snapshot,
+                    State::Ready(_) | State::Failed(_) | State::Cancelled
+                );
+                state.set(snapshot);
+                if finished {
+                    break;
+                }
+            }
+        });
     }
 
-    fn fetch(&self, version: String, url: String, size: Option<u64>, sha256: String) {
-        let failed = |message: String| self.state.set(State::Failed(message));
+    /// Hands the checked file to the system installer; reports a refusal.
+    pub fn install(&self, path: String) {
+        let this = self.clone();
+        bg(async move {
+            if open_path(path).await.is_err() {
+                this.fail("系统没有接住安装请求，请到下载页手动安装".to_owned());
+            }
+        });
+    }
+}
+
+/// The download itself, off the engine thread: it writes `shared` only.
+fn fetch(
+    version: String,
+    url: String,
+    size: Option<u64>,
+    sha256: String,
+    shared: Arc<Mutex<State>>,
+    cancel: Arc<AtomicBool>,
+) {
+    let failed = |message: String| *shared.lock().unwrap() = State::Failed(message);
         let Some(root) = data_dir() else {
             return failed("这个平台没有可写的应用目录".to_owned());
         };
@@ -121,10 +173,10 @@ impl Download {
         let mut done = 0u64;
         let mut tick = Instant::now();
         loop {
-            if self.cancel.load(Ordering::Relaxed) {
+            if cancel.load(Ordering::Relaxed) {
                 drop(writer);
                 let _ = std::fs::remove_file(&path);
-                self.state.set(State::Cancelled);
+                *shared.lock().unwrap() = State::Cancelled;
                 return;
             }
             let read = match reader.read(&mut buffer) {
@@ -145,8 +197,8 @@ impl Download {
             }
             hasher.update(&buffer[..read]);
             done += read as u64;
-            if tick.elapsed() >= Duration::from_millis(150) {
-                self.state.set(State::Running { done, total });
+            if tick.elapsed() >= TICK {
+                *shared.lock().unwrap() = State::Running { done, total };
                 tick = Instant::now();
             }
         }
@@ -156,10 +208,10 @@ impl Download {
             return failed(format!("写入失败：{error}"));
         }
         drop(writer);
-        self.state.set(State::Verifying);
-        if self.cancel.load(Ordering::Relaxed) {
+        *shared.lock().unwrap() = State::Verifying;
+        if cancel.load(Ordering::Relaxed) {
             let _ = std::fs::remove_file(&path);
-            self.state.set(State::Cancelled);
+            *shared.lock().unwrap() = State::Cancelled;
             return;
         }
         if let Some(size) = size.filter(|size| *size > 0) {
@@ -179,21 +231,7 @@ impl Download {
                 return failed("校验失败（SHA-256 不一致），已中止".to_owned());
             }
         }
-        self.state
-            .set(State::Ready(path.to_string_lossy().into_owned()));
-    }
-
-    /// Hands the checked file to the system installer; reports a refusal.
-    pub fn install(&self, path: String) {
-        let this = self.clone();
-        bg(async move {
-            if open_path(path).await.is_err() {
-                this.state.set(State::Failed(
-                    "系统没有接住安装请求，请到下载页手动安装".to_owned(),
-                ));
-            }
-        });
-    }
+        *shared.lock().unwrap() = State::Ready(path.to_string_lossy().into_owned());
 }
 
 /// `12.3 MB`, for the progress line.
