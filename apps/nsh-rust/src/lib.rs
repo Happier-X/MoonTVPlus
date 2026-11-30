@@ -5,6 +5,7 @@ mod detail;
 mod duanju;
 mod install;
 mod library;
+mod notifications;
 mod playback;
 mod proxy;
 mod search;
@@ -113,6 +114,7 @@ const ICON_MOON: ImageAsset = asset!("icons/moon.svg");
 const ICON_SUN: ImageAsset = asset!("icons/sun.svg");
 const ICON_LINK: ImageAsset = asset!("icons/link.svg");
 const ICON_LIST: ImageAsset = asset!("icons/list.svg");
+const ICON_BELL: ImageAsset = asset!("icons/bell.svg");
 const ICON_CHEVRON: ImageAsset = asset!("icons/chevron-right.svg");
 
 /// The web layout is drawn for 390dp; each screen scales from that.
@@ -640,6 +642,7 @@ pub fn App() -> impl IntoElement {
         rows.clone(),
         confirm.clone(),
     );
+    let notifications = notifications::Controller::new(server.clone(), token.clone(), page.clone());
     let update_notice = signal(String::new());
     let update = update::Controller::new(server.clone(), update_notice.clone());
     let download = install::Download::new();
@@ -709,6 +712,21 @@ pub fn App() -> impl IntoElement {
             history_visit.set(false);
             // Suggestions belong to the box that asked for them.
             leave_suggestions.set(Vec::new());
+        }
+    });
+
+    // 我的 shows the unread pill, so the count is fetched once per visit.
+    let me_visit = signal(false);
+    let me_page = page.clone();
+    let me_notifications = notifications.clone();
+    effect(move || {
+        if page_get(&me_page) == "me" {
+            if !me_visit.get() {
+                me_visit.set(true);
+                me_notifications.refresh_badge();
+            }
+        } else if me_visit.get() {
+            me_visit.set(false);
         }
     });
 
@@ -1606,6 +1624,7 @@ pub fn App() -> impl IntoElement {
                         let page = page.clone();
                         let update = update.clone();
                         let notice = update_notice.clone();
+                        let notifications = notifications.clone();
                         move || {
                             let back = {
                                 let page = page.clone();
@@ -1613,6 +1632,7 @@ pub fn App() -> impl IntoElement {
                             };
                             library::me_page(
                                 library.clone(),
+                                notifications.clone(),
                                 username.clone(),
                                 server.clone(),
                                 dark.read_only(),
@@ -1634,6 +1654,24 @@ pub fn App() -> impl IntoElement {
                                 back,
                                 scale.get(),
                             )
+                        }
+                    },
+                ))
+                .child(when(
+                    {
+                        let page = page.clone();
+                        move || page.get() == "notifications"
+                    },
+                    {
+                        let notifications = notifications.clone();
+                        let scale = scale.clone();
+                        let page = page.clone();
+                        move || {
+                            let back = {
+                                let page = page.clone();
+                                move || page.set("me")
+                            };
+                            notifications::page(notifications.clone(), back, scale.get())
                         }
                     },
                 ))

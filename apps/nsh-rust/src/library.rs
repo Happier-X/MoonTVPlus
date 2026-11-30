@@ -1094,6 +1094,7 @@ pub(crate) fn app_version() -> String {
 
 pub fn me_page(
     controller: Controller,
+    notifications: notifications::Controller,
     username: Signal<String>,
     server: Signal<String>,
     dark: ReadSignal<bool>,
@@ -1155,6 +1156,7 @@ pub fn me_page(
                         .font_weight(nsh_core::element::FontWeight::SEMIBOLD),
                     ),
             )
+            .child(notifications::entry(notifications, scale))
             .child(section_title("账号", scale))
             .child(info_row(
                 "用户名",
