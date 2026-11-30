@@ -699,6 +699,7 @@ pub fn App() -> impl IntoElement {
     let history_visit = signal(false);
     let history_page = page.clone();
     let history_controller = search_history.clone();
+    let leave_suggestions = search_suggestions.clone();
     effect(move || {
         let on_search = page_get(&history_page) == "search";
         if on_search && !history_visit.get() && !history_controller.token_empty() {
@@ -706,6 +707,8 @@ pub fn App() -> impl IntoElement {
             history_controller.load();
         } else if !on_search && history_visit.get() {
             history_visit.set(false);
+            // Suggestions belong to the box that asked for them.
+            leave_suggestions.set(Vec::new());
         }
     });
 
@@ -1083,6 +1086,44 @@ pub fn App() -> impl IntoElement {
             query.set(value);
             suggestions.set(Vec::new());
             run();
+        }
+    };
+    // 300ms debounce, as SearchSuggestions.tsx does: only the newest keystroke
+    // queries, and an empty box never asks.
+    let suggest_search = {
+        let server = server.clone();
+        let token = token.clone();
+        let suggestions = search_suggestions.clone();
+        let revision = suggest_revision.clone();
+        move |value: String| {
+            revision.set(revision.get() + 1);
+            let request = revision.get();
+            let trimmed = value.trim().to_owned();
+            if trimmed.is_empty() {
+                suggestions.set(Vec::new());
+                return;
+            }
+            let latest = suggestions.clone();
+            let revision = revision.clone();
+            let server = server.clone();
+            let token = token.clone();
+            bg(async move {
+                timer(Duration::from_millis(300)).await;
+                if revision.get() != request {
+                    return;
+                }
+                let path = search::suggestions_path(&trimmed);
+                let Ok((200, text, _)) =
+                    api(&server.get(), &token.get(), &path, "GET", None, true).await
+                else {
+                    return;
+                };
+                // A newer keystroke may have landed while this was in flight.
+                if revision.get() != request {
+                    return;
+                }
+                latest.set(search::parse_suggestions(&text));
+            });
         }
     };
     let remove_history = {
@@ -1488,6 +1529,8 @@ pub fn App() -> impl IntoElement {
                         let scale = scale.clone();
                         let history = history_items.clone();
                         let history_error = history_error.clone();
+                        let suggestions = search_suggestions.clone();
+                        let suggest = suggest_search.clone();
                         let pick = pick_search.clone();
                         let remove = remove_history.clone();
                         let clear = clear_history.clone();
@@ -1499,6 +1542,8 @@ pub fn App() -> impl IntoElement {
                                 running.clone(),
                                 history.clone(),
                                 history_error.clone(),
+                                suggestions.clone(),
+                                suggest.clone(),
                                 run.clone(),
                                 pick.clone(),
                                 remove.clone(),
@@ -2198,6 +2243,8 @@ fn search_view(
     running: Signal<bool>,
     history: Signal<Vec<String>>,
     history_error: Signal<String>,
+    suggestions: Signal<Vec<String>>,
+    suggest: impl Fn(String) + Clone + 'static,
     run: impl Fn() + Clone + 'static,
     pick: impl Fn(String) + Clone + 'static,
     remove_history: impl Fn(String) + Clone + 'static,
@@ -2265,7 +2312,11 @@ fn search_view(
                                 })
                                 .on_change({
                                     let query = query.clone();
-                                    move |value: &str| query.set(value.to_owned())
+                                    let suggest = suggest.clone();
+                                    move |value: &str| {
+                                        query.set(value.to_owned());
+                                        suggest(value.to_owned());
+                                    }
                                 })
                                 .on_submit({
                                     let run = run.clone();
@@ -2294,6 +2345,50 @@ fn search_view(
                         ),
                 ),
         )
+        // The web's dropdown: the site's own suggestions for the current box,
+        // shown while typing and gone once a search starts.
+        .child(when(
+            {
+                let suggestions = suggestions.clone();
+                let query = query.clone();
+                move || !suggestions.get().is_empty() && !query.get().trim().is_empty()
+            },
+            {
+                let suggestions = suggestions.clone();
+                let pick = pick.clone();
+                move || {
+                    let list = suggestions.clone();
+                    let pick = pick.clone();
+                    view()
+                        .mx(px(16.0 * sc))
+                        .mt(px(6.0 * sc))
+                        .rounded(px(8.0 * sc))
+                        .border_1()
+                        .border_color(move || theme().border)
+                        .bg(move || theme().background)
+                        .child(
+                            scroll().max_h(px(216.0 * sc)).child(view().child(each(
+                                move || list.get(),
+                                |item: &String| item.clone(),
+                                move |item: ReadSignal<String>, _| {
+                                    let text_value = item.get();
+                                    let choose = text_value.clone();
+                                    let pick = pick.clone();
+                                    view()
+                                        .px(px(12.0 * sc))
+                                        .py(px(10.0 * sc))
+                                        .on_press(move || pick(choose.clone()))
+                                        .child(
+                                            text(text_value)
+                                                .text_size(px(14.0 * sc))
+                                                .text_color(move || theme().foreground),
+                                        )
+                                },
+                            ))),
+                        )
+                }
+            },
+        ))
         // Progress is the only line that shows; once the stream ends it is gone.
         .child(when(
             {
