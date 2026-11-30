@@ -668,6 +668,15 @@ fn names(value: &serde_json::Value) -> Vec<String> {
         .collect()).unwrap_or_default()
 }
 
+/// Equality key for a title: letters and digits only (CJK counts as letters),
+/// lowercased, so `流浪地球 2` and `流浪地球2` meet while different films do not.
+fn normalize_title(title: &str) -> String {
+    title.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// TMDB for titles Douban cannot describe: `/api/tmdb/search` picks the title's
 /// entry (a matching year wins over a remake), `/api/tmdb/images` lists
 /// backdrops then posters, and `/api/tmdb/credits` supplies the cast when
@@ -683,11 +692,22 @@ async fn fetch_tmdb(
     if status != 200 { return None; }
     let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
     let year = controller.info.get().year;
+    let wanted = normalize_title(title);
     let mut best: Option<(bool, i64, String)> = None;
     for item in value["results"].as_array()? {
         let Ok(kind) = item["media_type"].as_str().filter(|kind| *kind == "movie" || *kind == "tv")
             .map(str::to_owned).ok_or(()) else { continue; };
         let Some(id) = item["id"].as_i64().filter(|id| *id > 0) else { continue; };
+        // Only a title that matches exactly once spaces, punctuation and case
+        // are ignored may donate stills; a different film's gallery would
+        // mislead the user, so no match means no strip at all.
+        let names: Vec<String> = [&item["title"], &item["name"],
+            &item["original_title"], &item["original_name"]]
+            .iter()
+            .filter_map(|name| name.as_str())
+            .map(normalize_title)
+            .collect();
+        if wanted.is_empty() || !names.iter().any(|name| name == &wanted) { continue; }
         let date = item["release_date"].as_str().or_else(|| item["first_air_date"].as_str())
             .unwrap_or_default();
         let matches_year = !year.is_empty() && date.get(0..4) == Some(year.as_str());
