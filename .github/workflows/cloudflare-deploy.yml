@@ -292,6 +292,14 @@ jobs:
 
           # 先分清“没建桶 / 没权限 / 已就绪”：R2 未开通时 wrangler deploy 会因
           # 绑定失败而中断，所以这三种情况都只警告，不拖垮站点部署。
+          # 同时确认 secret 里的账号与主人刚开通 R2 的账号是不是同一个（只打对比结果，不打 token）。
+          if [ "${CLOUDFLARE_ACCOUNT_ID:-}" = "c7ac678dd33be477e7b6ced54eeb0302" ]; then
+            echo "account id 与主人控制台账号（c7ac678dd33be477e7b6ced54eeb0302）一致。"
+          else
+            echo "::warning::CLOUDFLARE_ACCOUNT_ID 与主人刚开通 R2 的账号 c7ac678dd33be477e7b6ced54eeb0302 不一致 —— 若一直报 10042，请先核对 secret 里的账号。"
+          fi
+          wrangler whoami 2>&1 | sed -n '1,40p' || true
+
           BUCKET_LIST=$(wrangler r2 bucket list 2>&1) || true
           if ! printf '%s' "$BUCKET_LIST" | grep -qF "$R2_BUCKET_NAME"; then
             echo "::warning::R2 bucket $R2_BUCKET_NAME 不可用，本次跳过 R2 上传；站点下载继续走 GitHub 回退。"
