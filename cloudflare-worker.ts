@@ -23,7 +23,131 @@ interface Env {
   ASSETS: { fetch(input: URL | Request, init?: RequestInit): Promise<Response> };
   WATCH_ROOM: DurableObjectNamespace;
   CRON_PASSWORD?: string;
+  // 站点 APK 的 R2 存储；未绑定或读取失败时回退到 GitHub Release 转发。
+  APK_BUCKET?: R2BucketLike;
   [key: string]: unknown;
+}
+
+// 只用到 R2 bucket 的 head/get，避免为类型引入额外依赖。
+interface R2ObjectLike {
+  size: number;
+  httpMetadata?: { contentType?: string };
+}
+
+interface R2ObjectBodyLike extends R2ObjectLike {
+  body: ReadableStream | null;
+}
+
+interface R2BucketLike {
+  head(key: string): Promise<R2ObjectLike | null>;
+  get(
+    key: string,
+    options?: { range?: { offset: number; length: number } }
+  ): Promise<R2ObjectBodyLike | null>;
+}
+
+// R2 里的键：版本键与 GitHub Release 资产同名（Worker 只读它）。
+// 部署时还会在 R2 里放一份固定键 apk/moontvplus-phone-latest.apk，
+// 仅供运维/手动下载；Worker 不读它。
+const apkVersionedKey = (version: string) =>
+  `apk/moontvplus-phone-${version}-release-signed.apk`;
+const APK_CONTENT_TYPE = 'application/vnd.android.package-archive';
+
+// 'full' 表示 Range 写坏了，按整包直出；'unsatisfiable' 才是 416。
+type ParsedRange = 'full' | 'unsatisfiable' | { start: number; end: number };
+
+function parseByteRange(header: string | null, size: number): ParsedRange {
+  if (!header) return 'full';
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match) return 'full';
+  const startText = match[1];
+  const endText = match[2];
+  if (!startText && !endText) return 'full';
+
+  let start: number;
+  let end: number;
+  if (!startText) {
+    // bytes=-N：取最后 N 字节。
+    const suffix = Number(endText);
+    if (!Number.isFinite(suffix) || suffix <= 0) return 'full';
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(startText);
+    end = endText ? Number(endText) : size - 1;
+    if (!Number.isFinite(start) || start < 0) return 'full';
+    if (!Number.isFinite(end)) return 'full';
+    // 显式给了结束位置却小于起点：语法能读但无意义，按整包直出。
+    if (endText && end < start) return 'full';
+    if (end > size - 1) end = size - 1;
+  }
+
+  if (size <= 0 || start >= size) return 'unsatisfiable';
+  return { start, end };
+}
+
+async function serveApkFromR2(
+  request: Request,
+  env: Env,
+  version: string
+): Promise<Response | null> {
+  const bucket = env.APK_BUCKET;
+  if (!bucket) return null;
+
+  const key = apkVersionedKey(version);
+  try {
+    const head = await bucket.head(key);
+    if (!head) return null;
+
+    const headers = new Headers({
+      'Content-Type': head.httpMetadata?.contentType || APK_CONTENT_TYPE,
+      'Accept-Ranges': 'bytes',
+      // latest 路径的内容随版本变化，不能长缓存。
+      'Cache-Control': 'public, max-age=300',
+    });
+
+    if (request.method === 'HEAD') {
+      headers.set('Content-Length', String(head.size));
+      return new Response(null, { status: 200, headers });
+    }
+
+    const range = parseByteRange(request.headers.get('Range'), head.size);
+    if (range === 'unsatisfiable') {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          'Content-Range': `bytes */${head.size}`,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'public, max-age=300',
+        },
+      });
+    }
+
+    if (range !== 'full') {
+      const length = range.end - range.start + 1;
+      const object = await bucket.get(key, {
+        range: { offset: range.start, length },
+      });
+      if (!object) return null;
+      headers.set('Content-Length', String(length));
+      headers.set(
+        'Content-Range',
+        `bytes ${range.start}-${range.end}/${head.size}`
+      );
+      return new Response(object.body, { status: 206, headers });
+    }
+
+    const object = await bucket.get(key);
+    if (!object) return null;
+    headers.set('Content-Length', String(object.size));
+    return new Response(object.body, { status: 200, headers });
+  } catch (error) {
+    console.warn(
+      '[apk] R2 读取失败，回退到 GitHub 转发：' + key,
+      error instanceof Error ? error.message : error
+    );
+    return null;
+  }
 }
 
 async function serveLatestApk(request: Request, env: Env, url: URL): Promise<Response> {
@@ -37,6 +161,13 @@ async function serveLatestApk(request: Request, env: Env, url: URL): Promise<Res
   if (!manifest.version || !/^\d+\.\d+\.\d+$/.test(manifest.version)) {
     return new Response('Invalid update manifest', { status: 503 });
   }
+
+  // 优先从 R2 直接出包（国内可直连）；未绑定/未命中/报错才走 GitHub 转发。
+  const fromBucket = await serveApkFromR2(request, env, manifest.version);
+  if (fromBucket) return fromBucket;
+  console.warn(
+    '[apk] R2 未命中，回退到 GitHub Release 转发：client-v' + manifest.version
+  );
 
   const headers = new Headers();
   const range = request.headers.get('Range');

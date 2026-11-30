@@ -223,12 +223,86 @@ jobs:
           echo "versionCode=$VERSION_CODE"
           jq -n --arg version "$VERSION" --argjson versionCode "$VERSION_CODE" --arg notes "$BODY" --arg url "https://tv.370125.xyz/downloads/moontvplus-phone-latest.apk" --arg sha "$SHA" --argjson size "$SIZE" '{version:$version,versionCode:$versionCode,notes:$notes,apk:{name:"moontvplus-phone-latest.apk",url:$url,size:$size,sha256:$sha}}' > public/downloads/latest.json
           cat public/downloads/latest.json
+          # 给后面的 R2 上传步骤留信息（同一个 Release 资产，不复制文件）。
+          {
+            echo "APK_TAG=$TAG"
+            echo "APK_VERSION=$VERSION"
+            echo "APK_ASSET_NAME=$ASSET"
+            echo "APK_SHA=$SHA"
+            echo "APK_SIZE=$SIZE"
+          } > "$RUNNER_TEMP/apk-stage.env"
+          cat "$RUNNER_TEMP/apk-stage.env"
 
       - name: Build for Cloudflare
         run: pnpm run build:cloudflare
 
       - name: Install Wrangler
         run: pnpm add -g wrangler@4.60.0
+
+      # 国内直连下载：把同一个 Release APK 放进 R2，Worker 优先从 R2 出包。
+      # 这一步任何失败都只打警告、不让站点部署失败 —— 下载会自动回退到
+      # cloudflare-worker.ts 里的 GitHub Release 转发，但仍必须留下明确日志。
+      - name: Upload Android package to R2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_BUCKET_NAME: moontvplus-apk
+        run: |
+          set -uo pipefail
+          STAGE_FILE="$RUNNER_TEMP/apk-stage.env"
+          if [ ! -f "$STAGE_FILE" ]; then
+            echo "::warning::Stage 步骤没有产出 APK 信息，跳过 R2 上传；站点下载继续走 GitHub 回退。"
+            exit 0
+          fi
+          # shellcheck disable=SC1090
+          . "$STAGE_FILE"
+          echo "准备上传 $APK_ASSET_NAME（$APK_VERSION, $APK_SIZE 字节）到 R2 bucket $R2_BUCKET_NAME"
+
+          APK_DIR="$RUNNER_TEMP/r2-apk"
+          mkdir -p "$APK_DIR"
+          if ! gh release download "$APK_TAG" -R Happier-X/MoonTVPlus -p "$APK_ASSET_NAME" -D "$APK_DIR"; then
+            echo "::warning::下载 $APK_ASSET_NAME 失败，跳过 R2 上传；站点下载继续走 GitHub 回退。"
+            exit 0
+          fi
+          APK_FILE="$APK_DIR/$APK_ASSET_NAME"
+          ACTUAL_SHA=$(sha256sum "$APK_FILE" | awk '{print $1}')
+          if [ "$ACTUAL_SHA" != "$APK_SHA" ]; then
+            echo "::warning::下载的 APK SHA-256 与 Release 不一致（本地 $ACTUAL_SHA，Release $APK_SHA），跳过 R2 上传。"
+            exit 0
+          fi
+
+          VERSIONED_KEY="apk/moontvplus-phone-${APK_VERSION}-release-signed.apk"
+          STABLE_KEY="apk/moontvplus-phone-latest.apk"
+          put_object() {
+            wrangler r2 object put "$R2_BUCKET_NAME/$1" \
+              --file "$APK_FILE" \
+              --content-type "application/vnd.android.package-archive" \
+              --cache-control "public, max-age=300" \
+              --remote
+          }
+          # bucket 不存在或 token 没权限时，带 R2 绑定的 "wrangler deploy" 会让
+          # 整个站点部署失败。这种情况去掉绑定，让 Worker 走回退，部署继续。
+          strip_r2_binding() {
+            if grep -q '^\[\[r2_buckets\]\]$' wrangler.toml; then
+              sed -i '/^\[\[r2_buckets\]\]$/,/^bucket_name = /d' wrangler.toml
+              echo "::warning::已从 wrangler.toml 移除 R2 绑定，本次部署的 Worker 使用 GitHub 回退。"
+            fi
+          }
+
+          if put_object "$VERSIONED_KEY"; then
+            echo "R2 已上传版本键：$VERSIONED_KEY"
+          else
+            echo "::warning::R2 上传失败（$VERSIONED_KEY），站点下载会回退到 GitHub 转发。"
+            echo "::warning::请确认 bucket $R2_BUCKET_NAME 已创建，且 CLOUDFLARE_API_TOKEN 具备 Workers R2 Storage 写权限。"
+            strip_r2_binding
+            exit 0
+          fi
+          if put_object "$STABLE_KEY"; then
+            echo "R2 已上传稳定键：$STABLE_KEY"
+          else
+            echo "::warning::R2 稳定键上传失败（$STABLE_KEY）；Worker 仍会用版本键出包，不影响下载。"
+          fi
 
       - name: Run D1 Database Migrations
         run: |
