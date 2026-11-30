@@ -1171,7 +1171,9 @@ pub fn App() -> impl IntoElement {
                 .child(when(
                     {
                         let page = page.clone();
-                        move || page.get() != "search"
+                        // The player is its own full-screen window: no top bar
+                        // may take room from the picture.
+                        move || page.get() != "search" && page.get() != "play"
                     },
                     {
                         let scale = scale.clone();
@@ -1619,7 +1621,8 @@ pub fn App() -> impl IntoElement {
         .child(when(
             {
                 let page = page.clone();
-                move || page.get() != "login"
+                // Same on the bottom: a playing picture covers the shell.
+                move || page.get() != "login" && page.get() != "play"
             },
             {
                 let scale = scale.clone();

@@ -314,15 +314,65 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let video_next_episode = switch_episode.clone();
     let make_source_port = port.clone();
     let make_source_selection = selection.clone();
-    view().flex_1().p_4().gap_3()
-        .child(view().flex_row().gap_2()
-            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                .on_press({ let save = save_progress.clone(); let back = back.clone(); move || { save(true); back(); } })
-                .child(text("返回")))
-            .child(text({ let selection = selection.clone(); move || {
-                let item = selection.get(); format!("{} · {} · 第 {} 集", item.info.title, item.info.source_name, item.index + 1)
-            }}).text_color(move || theme().muted_foreground)))
-        .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
+    // The player is its own native window (full screen), not a region inside
+    // the page: no top bar, no bottom navigation and no page padding can take
+    // room from the picture.
+    let controls_visible = signal(true);
+    let hide_generation = signal(0_u64);
+    let poke = {
+        let controls = controls_visible.clone();
+        let generation = hide_generation.clone();
+        let paused = paused.clone();
+        let episodes = show_episodes.clone();
+        move || {
+            controls.set(true);
+            let current = generation.get() + 1;
+            generation.set(current);
+            let controls = controls.clone();
+            let generation = generation.clone();
+            let paused = paused.clone();
+            let episodes = episodes.clone();
+            let task = spawn(async move {
+                timer(Duration::from_secs(3)).await;
+                // A newer touch owns the next deadline; a paused player and an
+                // open episode list keep the controls where the user put them.
+                if generation.get() == current && !paused.get() && !episodes.get() {
+                    controls.set(false);
+                }
+            });
+            std::mem::forget(task);
+        }
+    };
+    let toggle_controls = {
+        let controls = controls_visible.clone();
+        let poke = poke.clone();
+        move || {
+            if controls.get() { controls.set(false); } else { poke(); }
+        }
+    };
+
+    nsh_base::dialog()
+        // A picture is not a page transition: no slide-in over a half-drawn shell.
+        .animation(ModalAnimation::None)
+        // The status bar is hidden for this window. NSH 0.7.2 exposes no
+        // immersive API, so the navigation bar stays; the picture reaches
+        // under it (the window is edge to edge) instead of being padded away.
+        .status_bar(StatusBarSetting::default().hidden(true))
+        // Back is answered here: it puts the controls away first, then leaves.
+        .close_on_escape(false)
+        .on_cancel({
+            let save = save_progress.clone();
+            let back = back.clone();
+            let controls = controls_visible.clone();
+            move || {
+                if controls.get() { controls.set(false); } else { save(true); back(); }
+            }
+        })
+        .child(
+            // The modal node is the window (the root of its own layout): the
+            // picture fills all of it, and nothing here pads it.
+            view().size_full().relative().bg(rgba(0x000000FF))
+                .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
             let save_progress = save_progress.clone(); let current_instance = current_instance.clone();
             move |attempt: ReadSignal<u64>, _| {
             let generation = attempt.get();
@@ -424,17 +474,99 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             .on_error({ let valid = valid.clone(); let error = error.clone(); move |message: &str| { if valid() { error.set(if message.is_empty() { "播放失败".to_owned() } else { message.to_owned() }); } } })
             }
         }))
-        .child(view().flex_row().items_center().gap_3()
-            .child(view().px_4().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                .on_press({ let paused = paused.clone(); let save = save_progress.clone(); move || {
+        // A tap on the picture shows the controls; a second tap puts them away.
+        .child(view().absolute().inset_0().on_press({
+            let toggle = toggle_controls.clone();
+            move || toggle()
+        }))
+        .child(when({ let controls = controls_visible.clone(); move || controls.get() }, {
+            let save_top = save_progress.clone();
+            let back_top = back.clone();
+            let toggle_top = toggle_controls.clone();
+            move || {
+            // Each conditional below owns its captures (this closure is called
+            // again on every build); the faces keep their own handles.
+            let error_a = error.clone();
+            let keep_a = keep_position.clone();
+            let target_a = seek_target.clone();
+            let paused_a = paused.clone();
+            let restart_a = restart_attempt.clone();
+            let record_failed_a = record_failed.clone();
+            let record_retry_a = record_retry.clone();
+            let restore_failed_a = restore_failed.clone();
+            let loaded_a = loaded.clone();
+            let issued_a = seek_issued.clone();
+            let notice_b = notice.clone();
+            let save_notice_c = save_notice.clone();
+            let last_save_c = last_save.clone();
+            let server_c = server.clone();
+            let token_c = token.clone();
+            let selection_d = selection.clone();
+            let switch_episode_d = switch_episode.clone();
+            let open_d = show_episodes.clone();
+            let qualities_e = qualities.clone();
+            let quality_e = quality.clone();
+            let keep_e = keep_position.clone();
+            let target_e = seek_target.clone();
+            let restart_e = video_restart.clone();
+            view().absolute().inset_0().flex_col().p_safe_area()
+                .child(view().flex_row().items_center().gap_2().p_3()
+                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                        .on_press({
+                            let save = save_top.clone();
+                            let back = back_top.clone();
+                            move || { save(true); back(); }
+                        })
+                        .child(text("返回").text_color(rgba(0xFFFFFFFF))))
+                    .child(text({ let selection = selection.clone(); move || {
+                        let item = selection.get();
+                        format!("{} · {} · 第 {} 集", item.info.title, item.info.source_name, item.index + 1)
+                    }}).flex_1().text_color(rgba(0xFFFFFFE6))))
+                .child(view().flex_1().on_press({ let toggle = toggle_top.clone(); move || toggle() }))
+                .child(
+                    // A tall panel (an open episode list, both notices) scrolls
+                    // instead of pushing its controls off a short landscape screen.
+                    scroll().max_h(relative(0.75)).child(
+                    view().flex_col().gap_3().m_3().p_3().rounded(px(14.0)).bg(rgba(0x000000B3))
+        .child(view().relative().h(px(28.0))
+            .child(view().absolute().inset_0().h(px(28.0)).rounded(px(4.0)).bg(rgba(0xFFFFFF3D))
+                .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0)))
+            .child(view().absolute().left_0().top_0().h(px(28.0)).rounded(px(4.0)).bg(BRAND)
+                .w(move || px(bar_width.get() * ratio(position.get(), duration.get()))))
+            .child(view().absolute().top_0().h(px(28.0)).w(px(14.0)).rounded(px(4.0)).bg(rgba(0xFFFFFFFF))
+                .left(move || px((bar_width.get() * ratio(position.get(), duration.get()) - 7.0).max(0.0))))
+            .on_press_down({ let drag_start = drag_start.clone(); move |event: &nsh_core::PressEvent| drag_start.set(event.position.x.0) })
+            .on_press({ let width = bar_width.clone(); let duration = duration.clone(); let position = position.clone(); let save = save_progress.clone();
+                let poke = poke.clone();
+                move |event: &nsh_core::PressEvent| {
+                    if !duration.get().is_finite() || duration.get() <= 0.0 { return; }
+                    let seconds = (event.position.x.0 / width.get().max(1.0)).clamp(0.0, 1.0) as f64 * duration.get();
+                    manual_seek.set(true); seek_target.set(Some(seconds)); seek_issued.set(true);
+                    active_handle.get().seek(seconds); position.set(seconds); save(true);
+                    poke();
+                }
+            })
+            .on_pan_end({ let width = bar_width.clone(); let duration = duration.clone(); let start = drag_start.clone(); let position = position.clone(); let save = save_progress.clone();
+                move |event: &nsh_core::element::PanEvent| {
+                    if event.cancelled || !duration.get().is_finite() || duration.get() <= 0.0 { return; }
+                    let x = start.get() + event.translation.x.0;
+                    let seconds = (x / width.get().max(1.0)).clamp(0.0, 1.0) as f64 * duration.get();
+                    manual_seek.set(true); seek_target.set(Some(seconds)); seek_issued.set(true);
+                    active_handle.get().seek(seconds); position.set(seconds); save(true);
+                }
+            }))
+        .child(view().flex_row().flex_wrap().items_center().gap_3()
+            .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                .on_press({ let paused = paused.clone(); let save = save_progress.clone(); let poke = poke.clone(); move || {
                     let next = !paused.get();
                     if next { save(true); }
                     paused.set(next);
-                }}).child(text(move || if paused.get() { "播放" } else { "暂停" })))
+                    poke();
+                }}).child(text(move || if paused.get() { "播放" } else { "暂停" }).text_color(rgba(0xFFFFFFFF))))
             .child(text({ let position = position.clone(); let duration = duration.clone(); move || format!("{} / {}", time(position.get()), time(duration.get())) })
-                .text_color(move || theme().muted_foreground))
-            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                .on_press({ let rates = rate.clone(); let probe = rate_probe.clone(); let failures = rate_failures.clone(); let notice = notice.clone(); move || {
+                .text_color(rgba(0xFFFFFFCC)))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                .on_press({ let rates = rate.clone(); let probe = rate_probe.clone(); let failures = rate_failures.clone(); let notice = notice.clone(); let poke = poke.clone(); move || {
                     // Same cycle order as the web rate control.
                     const STEPS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
                     let current = rates.get();
@@ -444,38 +576,64 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     probe.set(None);
                     failures.set(0);
                     notice.set(String::new());
-                }}).child(text({ let rates = rate.clone(); move || format!("{}x", rates.get()) }))))
-        .child(view().flex_row().items_center().gap_2()
-            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); move || {
+                    poke();
+                }}).child(text({ let rates = rate.clone(); move || format!("{}x", rates.get()) }).text_color(rgba(0xFFFFFFFF)))))
+        .child(view().flex_row().flex_wrap().items_center().gap_2()
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = poke.clone(); move || {
                     let index = selection.get().index;
                     if index > 0 { switch(index - 1); }
-                }}).child(text("上一集")))
+                    poke();
+                }}).child(text("上一集").text_color(rgba(0xFFFFFFFF))))
             .child(text({ let selection = selection.clone(); move || {
                 let selected = selection.get();
                 format!("{} / {}", selected.index + 1, selected.info.episodes.len())
-            }}).text_color(move || theme().muted_foreground))
-            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); move || {
+            }}).text_color(rgba(0xFFFFFFCC)))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = poke.clone(); move || {
                     let selected = selection.get();
                     let next = selected.index + 1;
                     if next < selected.info.episodes.len() { switch(next); }
-                }}).child(text("下一集")))
-            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                    poke();
+                }}).child(text("下一集").text_color(rgba(0xFFFFFFFF))))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
                 .on_press({ let open = show_episodes.clone(); move || open.set(!open.get()) })
-                .child(text({ let open = show_episodes.clone(); move || if open.get() { "收起选集".to_owned() } else { "选集".to_owned() } }))))
-        .child(when({ let notice = notice.clone(); move || !notice.get().is_empty() }, move || {
-            let notice = notice.clone();
-            text({ let notice = notice.clone(); move || notice.get() }).text_color(move || theme().muted_foreground)
+                .child(text({ let open = show_episodes.clone(); move || if open.get() { "收起选集".to_owned() } else { "选集".to_owned() } }).text_color(rgba(0xFFFFFFFF)))))
+        .child(when({ let error = error_a.clone(); move || !error.get().is_empty() }, move || {
+            let position = keep_a.clone(); let target = target_a.clone(); let paused = paused_a.clone();
+            view().gap_2().child(text({ let error = error_a.clone(); move || error.get() }).text_color(rgba(0xFFFFFFCC)))
+                .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                    .on_press({ let error = error_a.clone(); let restart = restart_a.clone();
+                        let position = position.clone(); let target = target.clone();
+                        let paused = paused.clone();
+                        move || {
+                            error.set(String::new());
+                            if record_failed_a.get() {
+                                record_retry_a.set(record_retry_a.get() + 1);
+                                return;
+                            }
+                            let now = target.get().unwrap_or(position.get());
+                            paused.set(false);
+                            restore_failed_a.set(false);
+                            loaded_a.set(false);
+                            issued_a.set(false);
+                            target.set(Some(now));
+                            restart.set(restart.get() + 1);
+                        }
+                    }).child(text("重试").text_color(rgba(0xFFFFFFFF))))
         }))
-        .child(when({ let notice = save_notice.clone(); move || !notice.get().is_empty() }, move || {
-            let notice = save_notice.clone();
-            let snapshot = last_save.clone();
-            let server = server.clone();
-            let token = token.clone();
-            view().flex_row().items_center().gap_2()
-                .child(text({ let notice = notice.clone(); move || notice.get() }).text_color(move || theme().muted_foreground))
-                .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+        .child(when({ let notice = notice_b.clone(); move || !notice.get().is_empty() }, move || {
+            let notice = notice_b.clone();
+            text({ let notice = notice.clone(); move || notice.get() }).text_color(rgba(0xFFFFFFCC))
+        }))
+        .child(when({ let notice = save_notice_c.clone(); move || !notice.get().is_empty() }, move || {
+            let notice = save_notice_c.clone();
+            let snapshot = last_save_c.clone();
+            let server = server_c.clone();
+            let token = token_c.clone();
+            view().flex_row().flex_wrap().items_center().gap_2()
+                .child(text({ let notice = notice.clone(); move || notice.get() }).text_color(rgba(0xFFFFFFCC)))
+                .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
                     .on_press(move || {
                         let Some((selected, position, duration)) = snapshot.get() else { return; };
                         // Retry is best effort again; nothing blocks playback here.
@@ -486,12 +644,12 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             }
                         }
                     })
-                    .child(text("重试保存")))
+                    .child(text("重试保存").text_color(rgba(0xFFFFFFFF))))
         }))
-        .child(when({ let open = show_episodes.clone(); move || open.get() }, move || {
-            let selection = selection.clone();
-            let switch = switch_episode.clone();
-            view().child(scroll().h(px(220.0)).child(view().flex_row().flex_wrap().gap_2().child(each(
+        .child(when({ let open = open_d.clone(); move || open.get() }, move || {
+            let selection = selection_d.clone();
+            let switch = switch_episode_d.clone();
+            view().child(scroll().h(px(160.0)).child(view().flex_row().flex_wrap().gap_2().child(each(
                 move || {
                     let info = selection.get().info;
                     (0..info.episodes.len()).map(|index| (index,
@@ -504,81 +662,40 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     let selection = selection.clone();
                     let index = item.get().0;
                     view().px_3().py_2().rounded(px(8.0))
-                        .bg(move || if selection.get().index == index { BRAND } else { theme().muted })
+                        .bg(move || if selection.get().index == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
                         .on_press(move || { switch(index); })
-                        .child(text(move || item.get().1))
+                        .child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
                 }
             ))))
         }))
-        .child(view().relative().h(px(28.0))
-            .child(view().absolute().inset_0().h(px(28.0)).rounded(px(4.0)).bg(move || theme().muted)
-                .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0)))
-            .child(view().absolute().left_0().top_0().h(px(28.0)).rounded(px(4.0)).bg(BRAND)
-                .w(move || px(bar_width.get() * ratio(position.get(), duration.get()))))
-            .child(view().absolute().top_0().h(px(28.0)).w(px(14.0)).rounded(px(4.0)).bg(move || theme().foreground)
-                .left(move || px((bar_width.get() * ratio(position.get(), duration.get()) - 7.0).max(0.0))))
-            .on_press_down({ let drag_start = drag_start.clone(); move |event: &nsh_core::PressEvent| drag_start.set(event.position.x.0) })
-            .on_press({ let width = bar_width.clone(); let duration = duration.clone(); let position = position.clone(); let save = save_progress.clone();
-                move |event: &nsh_core::PressEvent| {
-                    if !duration.get().is_finite() || duration.get() <= 0.0 { return; }
-                    let seconds = (event.position.x.0 / width.get().max(1.0)).clamp(0.0, 1.0) as f64 * duration.get();
-                    manual_seek.set(true); seek_target.set(Some(seconds)); seek_issued.set(true);
-                    active_handle.get().seek(seconds); position.set(seconds); save(true);
-                }
-            })
-            .on_pan_end({ let width = bar_width.clone(); let duration = duration.clone(); let start = drag_start.clone(); let position = position.clone(); let save = save_progress.clone();
-                move |event: &nsh_core::element::PanEvent| {
-                    if event.cancelled || !duration.get().is_finite() || duration.get() <= 0.0 { return; }
-                    let x = start.get() + event.translation.x.0;
-                    let seconds = (x / width.get().max(1.0)).clamp(0.0, 1.0) as f64 * duration.get();
-                    manual_seek.set(true); seek_target.set(Some(seconds)); seek_issued.set(true);
-                    active_handle.get().seek(seconds); position.set(seconds); save(true);
-                }
-            }))
-        .child(when({ let error = error.clone(); move || !error.get().is_empty() }, move || {
-            let position = keep_position.clone(); let target = seek_target.clone(); let paused = paused.clone();
-            view().gap_2().child(text({ let error = error.clone(); move || error.get() }).text_color(move || theme().muted_foreground))
-                .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                    .on_press({ let error = error.clone(); let restart = restart_attempt.clone();
-                        let position = position.clone(); let target = target.clone();
-                        let paused = paused.clone();
-                        move || {
-                            error.set(String::new());
-                            if record_failed.get() {
-                                record_retry.set(record_retry.get() + 1);
-                                return;
-                            }
-                            let now = target.get().unwrap_or(position.get());
-                            paused.set(false);
-                            restore_failed.set(false);
-                            loaded.set(false);
-                            seek_issued.set(false);
-                            target.set(Some(now));
-                            restart.set(restart.get() + 1);
-                        }
-                    }).child(text("重试")))
+        .child(when({ let qualities = qualities_e.clone(); move || qualities.get().len() > 1 }, move || {
+            let labels = qualities_e.clone(); let current = quality_e.clone(); let position = keep_e.clone();
+            let target = target_e.clone(); let restart = restart_e.clone();
+            view().flex_row().flex_wrap().gap_2().items_center()
+                .child(text("清晰度").text_color(rgba(0xFFFFFFCC)))
+                .child(each(
+                    move || labels.get().into_iter().enumerate().collect::<Vec<_>>(),
+                    |item: &(usize, String)| item.0,
+                    move |item: ReadSignal<(usize, String)>, _| {
+                        let current = current.clone(); let target = target.clone(); let restart = restart.clone();
+                        let position = position.clone();
+                        let index = item.get().0;
+                        view().px_3().py_2().rounded(px(8.0)).bg(move || if current.get() == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
+                            .on_press(move || {
+                                if current.get() == index { return; }
+                                let now = position.get();
+                                current.set(index);
+                                target.set(Some(now));
+                                restart.set(restart.get() + 1);
+                            }).child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
+                    })
+                )
         }))
-        .child(when({ let qualities = qualities.clone(); move || qualities.get().len() > 1 }, move || {
-            let labels = qualities.clone(); let current = quality.clone(); let position = keep_position.clone();
-            let target = seek_target.clone(); let restart = video_restart.clone();
-            view().flex_row().gap_2().items_center().child(text("清晰度")).child(each(
-                move || labels.get().into_iter().enumerate().collect::<Vec<_>>(),
-                |item: &(usize, String)| item.0,
-                move |item: ReadSignal<(usize, String)>, _| {
-                    let current = current.clone(); let target = target.clone(); let restart = restart.clone();
-                    let position = position.clone();
-                    let index = item.get().0;
-                    view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                        .on_press(move || {
-                            if current.get() == index { return; }
-                            let now = position.get();
-                            current.set(index);
-                            target.set(Some(now));
-                            restart.set(restart.get() + 1);
-                        }).child(text(move || item.get().1))
-                })
-            )
+                    )
+                )
+            }
         }))
+        )
 }
 
 const EPISODE_PROGRESS_PREFIX: &str = "ep_progress:";
