@@ -132,7 +132,17 @@ impl Download {
     }
 }
 
-/// The download itself, off the engine thread: it writes `shared` only.
+/// The GitHub Release asset through a public mirror: the same bytes the site
+/// serves, for when the site's own path to Cloudflare stalls. The tag and the
+/// asset name follow the release workflow, so the version alone builds the URL.
+fn mirrored(version: &str) -> String {
+    format!(
+        "https://gh-proxy.com/https://github.com/Happier-X/MoonTVPlus/releases/download/client-v{version}/moontvplus-phone-{version}-release-signed.apk"
+    )
+}
+
+/// The download itself, off the engine thread: it writes `shared` only. The
+/// site is tried first, then the mirror; both are checked the same way.
 fn fetch(
     version: String,
     url: String,
@@ -142,96 +152,106 @@ fn fetch(
     cancel: Arc<AtomicBool>,
 ) {
     let failed = |message: String| *shared.lock().unwrap() = State::Failed(message);
-        let Some(root) = data_dir() else {
-            return failed("这个平台没有可写的应用目录".to_owned());
-        };
-        let dir = root.join("updates");
-        if let Err(error) = std::fs::create_dir_all(&dir) {
-            return failed(format!("无法创建下载目录：{error}"));
-        }
-        let path = dir.join(format!("moontvplus-{version}.apk"));
-        let response = match ureq::get(&url).call() {
-            Ok(response) => response,
-            Err(ureq::Error::Status(code, _)) => {
-                return failed(format!("下载失败（HTTP {code}）"));
-            }
-            Err(error) => return failed(format!("下载失败：{error}")),
-        };
-        let total = size.unwrap_or_else(|| {
-            response
-                .header("Content-Length")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0)
-        });
-        let mut writer = match std::fs::File::create(&path) {
-            Ok(file) => BufWriter::with_capacity(64 * 1024, file),
-            Err(error) => return failed(format!("无法写入下载文件：{error}")),
-        };
-        let mut reader = response.into_reader();
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 64 * 1024];
-        let mut done = 0u64;
-        let mut tick = Instant::now();
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                drop(writer);
-                let _ = std::fs::remove_file(&path);
-                *shared.lock().unwrap() = State::Cancelled;
-                return;
-            }
-            let read = match reader.read(&mut buffer) {
-                Ok(read) => read,
-                Err(error) => {
-                    drop(writer);
-                    let _ = std::fs::remove_file(&path);
-                    return failed(format!("下载中断：{error}"));
+    let Some(root) = data_dir() else {
+        return failed("这个平台没有可写的应用目录".to_owned());
+    };
+    let dir = root.join("updates");
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        return failed(format!("无法创建下载目录：{error}"));
+    }
+    let path = dir.join(format!("moontvplus-{version}.apk"));
+    let mut last = String::new();
+    for target in [url, mirrored(&version)] {
+        let digest = match retrieve(&target, &path, size, &shared, &cancel) {
+            Ok(digest) => digest,
+            Err(message) => {
+                if matches!(*shared.lock().unwrap(), State::Cancelled) {
+                    return;
                 }
-            };
-            if read == 0 {
-                break;
+                last = message;
+                continue;
             }
-            if let Err(error) = writer.write_all(&buffer[..read]) {
-                drop(writer);
-                let _ = std::fs::remove_file(&path);
-                return failed(format!("写入失败：{error}"));
-            }
-            hasher.update(&buffer[..read]);
-            done += read as u64;
-            if tick.elapsed() >= TICK {
-                *shared.lock().unwrap() = State::Running { done, total };
-                tick = Instant::now();
-            }
-        }
-        if let Err(error) = writer.flush() {
-            drop(writer);
-            let _ = std::fs::remove_file(&path);
-            return failed(format!("写入失败：{error}"));
-        }
-        drop(writer);
+        };
         *shared.lock().unwrap() = State::Verifying;
-        if cancel.load(Ordering::Relaxed) {
+        if !sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(sha256.trim()) {
             let _ = std::fs::remove_file(&path);
-            *shared.lock().unwrap() = State::Cancelled;
-            return;
-        }
-        if let Some(size) = size.filter(|size| *size > 0) {
-            if done != size {
-                let _ = std::fs::remove_file(&path);
-                return failed(format!("大小不符（{done} / {size} 字节），已中止"));
-            }
-        }
-        if !sha256.trim().is_empty() {
-            let digest: String = hasher
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            if !digest.eq_ignore_ascii_case(sha256.trim()) {
-                let _ = std::fs::remove_file(&path);
-                return failed("校验失败（SHA-256 不一致），已中止".to_owned());
-            }
+            last = "校验失败（SHA-256 不一致）".to_owned();
+            continue;
         }
         *shared.lock().unwrap() = State::Ready(path.to_string_lossy().into_owned());
+        return;
+    }
+    failed(last);
+}
+
+/// Streams `target` into `path`, returning its SHA-256; cancelled through
+/// `cancel`, and rejected when the body is not `size` bytes.
+fn retrieve(
+    target: &str,
+    path: &std::path::Path,
+    size: Option<u64>,
+    shared: &Arc<Mutex<State>>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let response = match ureq::get(target).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("下载失败（HTTP {code}）")),
+        Err(error) => return Err(format!("下载失败：{error}")),
+    };
+    let total = size.unwrap_or_else(|| {
+        response
+            .header("Content-Length")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    });
+    *shared.lock().unwrap() = State::Running { done: 0, total };
+    let mut writer = BufWriter::with_capacity(
+        64 * 1024,
+        std::fs::File::create(path).map_err(|error| format!("无法写入下载文件：{error}"))?,
+    );
+    let mut reader = response.into_reader();
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut done = 0u64;
+    let mut tick = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = std::fs::remove_file(path);
+            *shared.lock().unwrap() = State::Cancelled;
+            return Err("已取消".to_owned());
+        }
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("下载中断：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("写入失败：{error}"))?;
+        hasher.update(&buffer[..read]);
+        done += read as u64;
+        if tick.elapsed() >= TICK {
+            *shared.lock().unwrap() = State::Running { done, total };
+            tick = Instant::now();
+        }
+    }
+    writer
+        .flush()
+        .map_err(|error| format!("写入失败：{error}"))?;
+    drop(writer);
+    if let Some(size) = size.filter(|size| *size > 0) {
+        if done != size {
+            let _ = std::fs::remove_file(path);
+            return Err(format!("大小不符（{done} / {size} 字节）"));
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// `12.3 MB`, for the progress line.
