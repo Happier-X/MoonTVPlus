@@ -41,6 +41,9 @@ pub struct Controller {
     /// Visible, non-blocking note when moving a play record to the new source
     /// fails; playback still continues.
     pub record_notice: Signal<String>,
+    /// `(from_source, from_id, index, position, duration)` of a migration that
+    /// failed, kept so the user can retry instead of leaving two records.
+    migrate_retry: Signal<Option<(String, String, usize, f64, f64)>>,
     generation: Signal<u64>,
     request: Signal<u64>,
     pending_resume: Signal<Option<History>>,
@@ -66,6 +69,7 @@ impl Controller {
             selection: signal(Selection::default()), favorite: signal(false),
             favorite_busy: signal(false), favorite_error: signal(String::new()),
             record_notice: signal(String::new()),
+            migrate_retry: signal(None),
             generation: signal(0), request: signal(0), pending_resume: signal(None),
             last_index: signal(None), switch_from: signal(None),
             server, token, username, page, port }
@@ -105,6 +109,7 @@ impl Controller {
         self.favorite_busy.set(false);
         self.favorite_error.set(String::new());
         self.record_notice.set(String::new());
+        self.migrate_retry.set(None);
         self.loading.set(false);
         self.discovering.set(false);
         self.tab.set("episodes");
@@ -315,6 +320,7 @@ impl Controller {
         self.pending_resume.set(None);
         self.switch_from.set(from);
         self.record_notice.set(String::new());
+        self.migrate_retry.set(None);
         self.last_index.set(None);
         self.tab.set("episodes");
         self.load(item);
@@ -328,7 +334,11 @@ impl Controller {
         if info.source.is_empty() || info.id.is_empty() { return; }
         let to_key = format!("{}+{}", info.source, info.id);
         let from_key = format!("{from_source}+{from_id}");
-        if to_key == from_key { return; }
+        if to_key == from_key {
+            self.migrate_retry.set(None);
+            self.record_notice.set(String::new());
+            return;
+        }
         let record = serde_json::json!({
             "title": info.title,
             "source_name": info.source_name,
@@ -347,13 +357,15 @@ impl Controller {
         let server = self.server.get();
         let token = self.token.get();
         let notice = self.record_notice.clone();
+        let retry = self.migrate_retry.clone();
+        retry.set(Some((from_source.to_owned(), from_id.to_owned(), index, position, duration)));
         // Best effort, like the web client: a failure only leaves the old
         // record in place and tells the user; playback is never blocked.
         bg(async move {
             match api(&server, &token, "/api/playrecords", "POST", Some(body), true).await {
                 Ok((200..=299, _, _)) => {
                     match api(&server, &token, &path, "DELETE", None, true).await {
-                        Ok((200..=299, _, _)) => {}
+                        Ok((200..=299, _, _)) => { retry.set(None); }
                         Ok((status, text, _)) => {
                             eprintln!("play record migrate delete HTTP {status}: {text}");
                             notice.set(MIGRATE_FAILED.to_owned());
@@ -377,6 +389,13 @@ impl Controller {
                 }
             }
         });
+    }
+
+    /// Re-run a failed record migration; the notice clears on success only.
+    pub fn retry_migrate(&self) {
+        let Some((from_source, from_id, index, position, duration)) = self.migrate_retry.get() else { return; };
+        self.record_notice.set(String::new());
+        self.migrate_record(&from_source, &from_id, index, position, duration);
     }
 
     pub fn retry(&self) {
@@ -519,6 +538,7 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
 pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
     port: u16, site: String, scale: f32) -> impl IntoElement {
     let retry = controller.clone();
+    let retry_migrate = controller.clone();
     let discover = controller.clone();
     let source_tab = controller.clone();
     let episode_tab = controller.clone();
@@ -572,6 +592,9 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             .text_color(move || theme().muted_foreground))
         .child(text({ let c = controller.clone(); move || c.record_notice.get() })
             .text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground))
+        .child(when({ let c = controller.clone(); move || !c.record_notice.get().is_empty() },
+            move || { let c = retry_migrate.clone(); super::view().on_press(move || c.retry_migrate())
+                .child(text("重试迁移记录")) }))
         .child(when({ let c = controller.clone(); move || !c.error.get().is_empty() },
             move || { let c = retry.clone(); super::view().on_press(move || c.retry()).child(text("重试当前源")) }))
         .child(text({ let c = controller.clone(); move || c.source_error.get() }))
