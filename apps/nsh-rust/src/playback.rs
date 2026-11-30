@@ -206,6 +206,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         std::mem::forget(task);
     });
 
+    let notice = signal(String::new());
+    // Snapshot kept when the outgoing episode could not be written locally, so
+    // the user can retry instead of losing it silently.
+    let pending_save = signal(None::<(Selection, f64, f64)>);
     let save_position = position.clone();
     let save_duration = duration.clone();
     let save_selection = selection.clone();
@@ -217,6 +221,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let save_progress = {
         let current_instance = current_instance.clone();
         let last_saved = last_saved.clone();
+        let notice = notice.clone();
         move |force: bool| {
         if !current_instance() { return; }
         let selected = save_selection.get();
@@ -227,15 +232,23 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let mut last = last_saved.lock().unwrap_or_else(|error| error.into_inner());
             if !force && now - *last < 5.0 { return; }
             *last = now;
-            let selected = save_selection.get();
             save_play_record(&save_server.get(), &save_token.get(), &selected, save_position.get(), save_duration.get());
             // Per-episode local progress, as the web keeps before a switch.
-            store_episode_progress(&selected.info, selected.index, save_position.get(), save_duration.get());
+            let stored = store_episode_progress(&selected.info, selected.index, save_position.get(), save_duration.get());
+            if !stored {
+                if notice.get().is_empty() { notice.set("本机进度保存失败，可稍后重试".to_owned()); }
+            } else if notice.get() == "本机进度保存失败，可稍后重试" {
+                notice.set(String::new());
+            }
         }
     };
 
     let rate = signal(1.0_f32);
+    let rate_probe = signal(None::<(f64, f64, f32)>);
+    let rate_failures = signal(0_u32);
     let show_episodes = signal(false);
+    let switch_notice = notice.clone();
+    let switch_pending_save = pending_save.clone();
     let switch_selection = selection.clone();
     let switch_server = server.clone();
     let switch_save = save_progress.clone();
@@ -263,9 +276,18 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             switch_error.set("该集不是可交给现有播放器的 HTTP(S) 地址，请换源".to_owned());
             return false;
         }
-        // Keep the outgoing episode's record and local position first.
+        // Keep the outgoing episode's record and local position first. A
+        // failed local write must not block the switch, but it is kept for retry.
         switch_save(true);
-        store_episode_progress(&info, selected.index, switch_position.get(), switch_duration.get());
+        let outgoing_position = switch_position.get();
+        let outgoing_duration = switch_duration.get();
+        if !store_episode_progress(&info, selected.index, outgoing_position, outgoing_duration) {
+            switch_pending_save.set(Some((selected.clone(), outgoing_position, outgoing_duration)));
+            switch_notice.set("上一集本机进度未保存，可点击重试".to_owned());
+        } else {
+            switch_pending_save.set(None);
+            if switch_notice.get().starts_with("上一集") { switch_notice.set(String::new()); }
+        }
         let local = load_episode_progress(&info, target_index);
         switch_position.set(local.map(|(position, _)| position).unwrap_or(0.0));
         switch_duration.set(local.map(|(_, duration)| duration).unwrap_or(0.0));
@@ -322,6 +344,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 }
             })
             .on_progress({ let valid = valid.clone(); let target = seek_target.clone(); let issued = seek_issued.clone(); let position = position.clone(); let duration = duration.clone(); let save = save_progress.clone();
+                let rate = rate.clone(); let probe = rate_probe.clone(); let failures = rate_failures.clone();
+                let notice = notice.clone(); let paused = paused.clone();
                 move |info: &nsh_core::element::VideoProgress| {
                     if !valid() { return; }
                     let total = info.duration as f64;
@@ -336,6 +360,36 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         error.set(String::new());
                     }
                     if current.is_finite() && current >= 0.0 { position.set(current); }
+                    // Measure real advance: a rate the platform ignores must not
+                    // leave a rate label that disagrees with playback.
+                    let asked = rate.get();
+                    if let Some((since, from, asked)) = probe.get() {
+                        let elapsed = now_seconds() - since;
+                        if elapsed >= 2.0 {
+                            let measured = (current - from) / elapsed;
+                            let near_one = (measured - 1.0).abs() < 0.15;
+                            let matches = (measured - asked as f64).abs() < 0.3 * asked as f64;
+                            if paused.get() || target.get().is_some() || !measured.is_finite() || measured <= 0.05 {
+                                probe.set(Some((now_seconds(), current, asked)));
+                            } else if (asked - 1.0).abs() > 0.2 && near_one && !matches {
+                                let count = failures.get() + 1;
+                                failures.set(count);
+                                if count >= 2 {
+                                    rate.set(1.0);
+                                    failures.set(0);
+                                    probe.set(None);
+                                    notice.set("当前设备不支持倍速，已恢复 1x".to_owned());
+                                } else {
+                                    probe.set(Some((now_seconds(), current, asked)));
+                                }
+                            } else {
+                                failures.set(0);
+                                probe.set(Some((now_seconds(), current, asked)));
+                            }
+                        }
+                    } else if (asked - 1.0).abs() > 0.2 && !paused.get() && target.get().is_none() {
+                        probe.set(Some((now_seconds(), current, asked)));
+                    }
                     save(false);
                 }
             })
@@ -348,7 +402,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     position.set(total);
                     save(true);
                     // As the web does, an "end" far from the real end is a
-                    // broken timeline, not a reason to jump episodes.
+                    // broken timeline, not a reason to jump episodes; an
+                    // unknown duration (0) is never trusted either.
                     if !(total.is_finite() && total > 0.0 && ended_at >= total - 1.5) { return; }
                     let next_episode = next_episode.clone();
                     let selection = selection.clone();
@@ -376,13 +431,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             .child(text({ let position = position.clone(); let duration = duration.clone(); move || format!("{} / {}", time(position.get()), time(duration.get())) })
                 .text_color(move || theme().muted_foreground))
             .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
-                .on_press({ let rates = rate.clone(); move || {
+                .on_press({ let rates = rate.clone(); let probe = rate_probe.clone(); let failures = rate_failures.clone(); let notice = notice.clone(); move || {
                     // Same cycle order as the web rate control.
                     const STEPS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
                     let current = rates.get();
                     let next = STEPS.iter().position(|step| (step - current).abs() < 0.001)
                         .map(|index| STEPS[(index + 1) % STEPS.len()]).unwrap_or(1.0);
                     rates.set(next);
+                    probe.set(None);
+                    failures.set(0);
+                    notice.set(String::new());
                 }}).child(text({ let rates = rate.clone(); move || format!("{}x", rates.get()) }))))
         .child(view().flex_row().items_center().gap_2()
             .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
@@ -403,10 +461,33 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
                 .on_press({ let open = show_episodes.clone(); move || open.set(!open.get()) })
                 .child(text({ let open = show_episodes.clone(); move || if open.get() { "收起选集".to_owned() } else { "选集".to_owned() } }))))
+        .child(when({ let notice = notice.clone(); move || !notice.get().is_empty() }, move || {
+            let notice = notice.clone();
+            let pending = pending_save.clone();
+            let server = server.clone();
+            let token = token.clone();
+            view().flex_row().items_center().gap_2()
+                .child(text({ let notice = notice.clone(); move || notice.get() }).text_color(move || theme().muted_foreground))
+                .child(when({ let pending = pending.clone(); move || pending.get().is_some() }, move || {
+                    let pending = pending.clone();
+                    let server = server.clone();
+                    let token = token.clone();
+                    view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                        .on_press(move || {
+                            let Some((selected, position, duration)) = pending.get() else { return; };
+                            if !store_episode_progress(&selected.info, selected.index, position, duration) { return; }
+                            // Record and local copy are best effort again from here.
+                            save_play_record(&server.get(), &token.get(), &selected, position, duration);
+                            pending.set(None);
+                            notice.set(String::new());
+                        })
+                        .child(text("重试保存上一集进度"))
+                }))
+        }))
         .child(when({ let open = show_episodes.clone(); move || open.get() }, move || {
             let selection = selection.clone();
             let switch = switch_episode.clone();
-            view().flex_row().flex_wrap().gap_2().child(each(
+            view().child(scroll().h(px(220.0)).child(view().flex_row().flex_wrap().gap_2().child(each(
                 move || {
                     let info = selection.get().info;
                     (0..info.episodes.len()).map(|index| (index,
@@ -423,7 +504,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         .on_press(move || { switch(index); })
                         .child(text(move || item.get().1))
                 }
-            ))
+            ))))
         }))
         .child(view().relative().h(px(28.0))
             .child(view().absolute().inset_0().h(px(28.0)).rounded(px(4.0)).bg(move || theme().muted)
@@ -496,26 +577,57 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         }))
 }
 
+const EPISODE_PROGRESS_PREFIX: &str = "ep_progress:";
+// Bounded so the store cannot grow without limit; the newest entries stay.
+const EPISODE_PROGRESS_MAX_KEYS: usize = 300;
+
 fn progress_key(info: &detail::Info, index: usize) -> String {
-    format!("ep_progress:{}+{}:{}", info.source, info.id, index)
+    format!("{EPISODE_PROGRESS_PREFIX}{}+{}:{}", info.source, info.id, index)
 }
 
-fn store_episode_progress(info: &detail::Info, index: usize, position: f64, duration: f64) {
-    if info.source.is_empty() || info.id.is_empty() { return; }
+fn prune_episode_progress() {
+    let mut entries = Storage::get_all_keys().into_iter()
+        .filter(|key| key.starts_with(EPISODE_PROGRESS_PREFIX))
+        .map(|key| {
+            let saved = Storage::get_item(&key)
+                .and_then(|value| value.rsplit('|').next().and_then(|text| text.parse::<u64>().ok()))
+                .unwrap_or(0);
+            (saved, key)
+        })
+        .collect::<Vec<_>>();
+    if entries.len() <= EPISODE_PROGRESS_MAX_KEYS { return; }
+    entries.sort_by_key(|(saved, _)| *saved);
+    let excess = entries.len() - EPISODE_PROGRESS_MAX_KEYS;
+    for (_, key) in entries.into_iter().take(excess) { Storage::remove_item(&key); }
+}
+
+fn store_episode_progress(info: &detail::Info, index: usize, position: f64, duration: f64) -> bool {
+    if info.source.is_empty() || info.id.is_empty() { return true; }
     if !position.is_finite() || !duration.is_finite()
-        || position <= 1.0 || duration <= 0.0 || position >= duration { return; }
-    let _ = Storage::set_item(&progress_key(info, index), &format!("{position}|{duration}"));
+        || position <= 1.0 || duration <= 0.0 || position >= duration { return true; }
+    let saved_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64).unwrap_or(0);
+    if Storage::set_item(&progress_key(info, index), format!("{position}|{duration}|{saved_at}")).is_err() {
+        return false;
+    }
+    prune_episode_progress();
+    true
 }
 
 fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64)> {
     if info.source.is_empty() || info.id.is_empty() { return None; }
     let text = Storage::get_item(&progress_key(info, index))?;
-    let (position, duration) = text.split_once('|')?;
-    let position = position.parse::<f64>().ok()?;
-    let duration = duration.parse::<f64>().ok()?;
+    let mut parts = text.split('|');
+    let position = parts.next()?.parse::<f64>().ok()?;
+    let duration = parts.next()?.parse::<f64>().ok()?;
     if !position.is_finite() || !duration.is_finite()
         || position <= 1.0 || duration <= 0.0 || position >= duration { return None; }
     Some((position, duration))
+}
+
+fn now_seconds() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs_f64()).unwrap_or(0.0)
 }
 
 fn time(seconds: f64) -> String {
