@@ -2,6 +2,7 @@
 
 mod browse;
 mod detail;
+mod duanju;
 mod install;
 mod library;
 mod playback;
@@ -620,6 +621,7 @@ pub fn App() -> impl IntoElement {
     let details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(), proxy_port.clone());
     let detail_origin = signal("home");
     let browse = browse::Controller::new(server.clone(), token.clone(), page.clone());
+    let short_drama = duanju::Controller::new(server.clone(), token.clone(), page.clone());
     let stage = signal("idle".to_owned());
     let refreshing = signal(false);
     let rows = signal(Vec::<Row>::new());
@@ -930,9 +932,27 @@ pub fn App() -> impl IntoElement {
     };
     let load_browse = {
         let browse = browse.clone();
-        move |kind: String| browse.open(kind)
+        let short_drama = short_drama.clone();
+        move |kind: String| {
+            // The web's home "more" for short drama is its own /duanju page.
+            if kind == "duanju" { short_drama.open(); } else { browse.open(kind); }
+        }
     };
     let open_browse = load_browse.clone();
+    let duanju_open = {
+        let details = details.clone();
+        let origin = detail_origin.clone();
+        move |movie: Movie, source: String, source_name: String| {
+            origin.set("duanju");
+            // The card already refused empty ids; the source comes from the
+            // selected short-drama provider, not from the shared model.
+            let item = search::SearchItem {
+                id: movie.id.clone(), title: movie.title.clone(), poster: movie.poster.clone(),
+                year: movie.year.clone(), source, source_name, ..Default::default()
+            };
+            details.open(movie, Some(item), Vec::new());
+        }
+    };
     let back_home = {
         let page = page.clone();
         move || page.set("home")
@@ -1449,6 +1469,23 @@ pub fn App() -> impl IntoElement {
                         let scale = scale.clone();
                         move || browse::page(browse.clone(), open.clone(), {
                             let back = back_home.clone(); move || back()
+                        }, port.get(), site.get(), scale.get())
+                    },
+                ))
+                .child(when(
+                    {
+                        let page = page.clone();
+                        move || page.get() == "duanju"
+                    },
+                    {
+                        let c = short_drama.clone();
+                        let open = duanju_open.clone();
+                        let port = proxy_port.clone();
+                        let site = server.clone();
+                        let scale = scale.clone();
+                        let back = back_home.clone();
+                        move || duanju::page(c.clone(), open.clone(), {
+                            let back = back.clone(); move || back()
                         }, port.get(), site.get(), scale.get())
                     },
                 ))
