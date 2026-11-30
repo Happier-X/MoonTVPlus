@@ -13,6 +13,10 @@ use std::{
 
 use serde_json::Value;
 
+use nsh_core::prelude::*;
+
+use super::{api, bg, bg_bounded};
+
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, PartialEq, Default, Debug)]
@@ -262,4 +266,256 @@ pub fn start(server: &str, token: &str, query: &str) -> Handle {
         }
     });
     handle
+}
+
+// ---- Search history and suggestions (site APIs) -----------------------------
+
+/// `HISTORY_LIMIT` in `src/app/api/searchhistory/route.ts`: the site keeps the
+/// newest 20 keywords per user, so the optimistic list must not grow past it.
+pub const HISTORY_LIMIT: usize = 20;
+
+/// `encodeURIComponent`: everything outside its unreserved set is percent
+/// encoded as UTF-8, which is what the site decodes back.
+pub fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => out.push(*byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// `GET /api/searchhistory` and `POST`/`DELETE` answer with `string[]`.
+fn parse_keywords(body: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value.as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(|item| item.trim().to_owned())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// `GET /api/search/suggestions?q=` answers `{ suggestions: [{ text, .. }] }`.
+pub fn suggestions_path(query: &str) -> String {
+    format!("/api/search/suggestions?q={}", encode_component(query.trim()))
+}
+
+pub fn parse_suggestions(body: &str) -> Vec<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("suggestions")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("text").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+        })
+        .unwrap_or_default()
+}
+
+/// The signed-in user's search keywords, as the web's history section shows
+/// them: newest first, tap to search again, one tap to forget one or all.
+#[derive(Clone)]
+pub struct History {
+    items: Signal<Vec<String>>,
+    loading: Signal<bool>,
+    error: Signal<String>,
+    server: Signal<String>,
+    token: Signal<String>,
+}
+
+impl History {
+    pub fn new(server: Signal<String>, token: Signal<String>) -> Self {
+        Self {
+            items: signal(Vec::new()),
+            loading: signal(false),
+            error: signal(String::new()),
+            server,
+            token,
+        }
+    }
+
+    /// True before sign-in finishes; loading then would only 401.
+    pub fn token_empty(&self) -> bool {
+        self.token.get().is_empty()
+    }
+
+    pub fn items(&self) -> Signal<Vec<String>> {
+        self.items.clone()
+    }
+
+    /// Shown under the chips; a failure here never blocks searching.
+    pub fn error(&self) -> Signal<String> {
+        self.error.clone()
+    }
+
+    fn accept(&self, next: Option<String>) {
+        if let Some(next) = next {
+            self.token.set(next);
+        }
+    }
+
+    /// `GET /api/searchhistory`.
+    pub fn load(&self) {
+        if self.loading.get() {
+            return;
+        }
+        self.loading.set(true);
+        self.error.set(String::new());
+        let this = self.clone();
+        let timeout = self.clone();
+        bg_bounded(
+            async move {
+                let result = api(
+                    &this.server.get(),
+                    &this.token.get(),
+                    "/api/searchhistory",
+                    "GET",
+                    None,
+                    true,
+                )
+                .await;
+                this.loading.set(false);
+                match result {
+                    Ok((200, body, next)) => {
+                        this.accept(next);
+                        this.items.set(parse_keywords(&body));
+                    }
+                    Ok((401, _, _)) => this.error.set("登录已过期，搜索历史无法加载".to_owned()),
+                    Ok((status, _, _)) => {
+                        this.error.set(format!("搜索历史加载失败（HTTP {status}）"))
+                    }
+                    Err(_) => this.error.set("搜索历史加载失败，请检查网络".to_owned()),
+                }
+            },
+            move || {
+                timeout.loading.set(false);
+                timeout.error.set("搜索历史加载超时".to_owned());
+            },
+        );
+    }
+
+    /// `POST /api/searchhistory { keyword }`. The list is updated first so a
+    /// new keyword is tappable immediately; the server's answer wins.
+    pub fn add(&self, keyword: &str) {
+        let keyword = keyword.trim();
+        if keyword.is_empty() || self.token.get().is_empty() {
+            return;
+        }
+        let mut items = self.items.get();
+        items.retain(|item| item != keyword);
+        items.insert(0, keyword.to_owned());
+        items.truncate(HISTORY_LIMIT);
+        self.items.set(items);
+
+        let this = self.clone();
+        let body = serde_json::json!({ "keyword": keyword }).to_string();
+        bg(async move {
+            if let Ok((200, text, next)) = api(
+                &this.server.get(),
+                &this.token.get(),
+                "/api/searchhistory",
+                "POST",
+                Some(body),
+                true,
+            )
+            .await
+            {
+                this.accept(next);
+                let list = parse_keywords(&text);
+                if !list.is_empty() {
+                    this.items.set(list);
+                }
+            }
+        });
+    }
+
+    /// `DELETE /api/searchhistory?keyword=<kw>`.
+    pub fn remove(&self, keyword: &str) {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return;
+        }
+        let mut items = self.items.get();
+        items.retain(|item| item != keyword);
+        self.items.set(items);
+
+        let path = format!(
+            "/api/searchhistory?keyword={}",
+            encode_component(keyword)
+        );
+        let this = self.clone();
+        bg(async move {
+            match api(
+                &this.server.get(),
+                &this.token.get(),
+                &path,
+                "DELETE",
+                None,
+                true,
+            )
+            .await
+            {
+                Ok((200, _, next)) => this.accept(next),
+                _ => {
+                    // The chip came back into the list only if the site still
+                    // has it; reload instead of guessing.
+                    this.error.set("删除搜索历史失败，请重试".to_owned());
+                    this.load();
+                }
+            }
+        });
+    }
+
+    /// `DELETE /api/searchhistory` with no keyword empties the list.
+    pub fn clear(&self) {
+        let previous = self.items.get();
+        self.items.set(Vec::new());
+        let this = self.clone();
+        bg(async move {
+            match api(
+                &this.server.get(),
+                &this.token.get(),
+                "/api/searchhistory",
+                "DELETE",
+                None,
+                true,
+            )
+            .await
+            {
+                Ok((200, _, next)) => this.accept(next),
+                _ => {
+                    this.error.set("清空搜索历史失败，请重试".to_owned());
+                    this.items.set(previous);
+                }
+            }
+        });
+    }
 }

@@ -616,6 +616,9 @@ pub fn App() -> impl IntoElement {
     let search_query = signal(Storage::get_item("last_search").unwrap_or_default());
     let search_state = signal(search::SearchSnapshot::default());
     let search_running = signal(false);
+    let search_history = search::History::new(server.clone(), token.clone());
+    let search_suggestions = signal(Vec::<String>::new());
+    let suggest_revision = signal(0_u64);
     let modules = signal(Vec::<(String, bool)>::new());
     let home_loading = signal(false);
     let details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(), proxy_port.clone());
@@ -689,6 +692,21 @@ pub fn App() -> impl IntoElement {
         }
         update_started.set(true);
         update_watch.check_silently();
+    });
+
+    // The search page lists the site's keywords while it is idle; load them
+    // once per visit, after the token is known.
+    let history_visit = signal(false);
+    let history_page = page.clone();
+    let history_controller = search_history.clone();
+    effect(move || {
+        let on_search = page_get(&history_page) == "search";
+        if on_search && !history_visit.get() && !history_controller.token_empty() {
+            history_visit.set(true);
+            history_controller.load();
+        } else if !on_search && history_visit.get() {
+            history_visit.set(false);
+        }
     });
 
     let load_home = {
@@ -971,6 +989,8 @@ pub fn App() -> impl IntoElement {
         let query = search_query.clone();
         let state = search_state.clone();
         let running = search_running.clone();
+        let history = search_history.clone();
+        let suggestions = search_suggestions.clone();
         move || {
             let value = query.get().trim().to_owned();
             if value.is_empty() {
@@ -979,6 +999,8 @@ pub fn App() -> impl IntoElement {
             revision.set(revision.get() + 1);
             let request = revision.get();
             let _ = Storage::set_item("last_search", &value);
+            suggestions.set(Vec::new());
+            history.add(&value);
             if let Some(mut snapshot) = search::cache_get(&value) {
                 snapshot.cached = true;
                 state.set(snapshot);
@@ -1051,6 +1073,28 @@ pub fn App() -> impl IntoElement {
             });
         }
     };
+
+    // A history chip runs the same search the keyboard submit does.
+    let pick_search = {
+        let query = search_query.clone();
+        let suggestions = search_suggestions.clone();
+        let run = run_search.clone();
+        move |value: String| {
+            query.set(value);
+            suggestions.set(Vec::new());
+            run();
+        }
+    };
+    let remove_history = {
+        let history = search_history.clone();
+        move |value: String| history.remove(&value)
+    };
+    let clear_history = {
+        let history = search_history.clone();
+        move || history.clear()
+    };
+    let history_items = search_history.items();
+    let history_error = search_history.error();
 
     let server_input = server.clone();
     let user_input = username.clone();
@@ -1442,13 +1486,23 @@ pub fn App() -> impl IntoElement {
                         let port = port_for_ui.clone();
                         let site_signal = server.clone();
                         let scale = scale.clone();
+                        let history = history_items.clone();
+                        let history_error = history_error.clone();
+                        let pick = pick_search.clone();
+                        let remove = remove_history.clone();
+                        let clear = clear_history.clone();
                         move || {
                             let sc = scale.get();
                             search_view(
                                 query.clone(),
                                 state.clone(),
                                 running.clone(),
+                                history.clone(),
+                                history_error.clone(),
                                 run.clone(),
+                                pick.clone(),
+                                remove.clone(),
+                                clear.clone(),
                                 back.clone(),
                                 port.get(),
                                 site_signal.get(),
@@ -2142,7 +2196,12 @@ fn search_view(
     query: Signal<String>,
     state: Signal<search::SearchSnapshot>,
     running: Signal<bool>,
+    history: Signal<Vec<String>>,
+    history_error: Signal<String>,
     run: impl Fn() + Clone + 'static,
+    pick: impl Fn(String) + Clone + 'static,
+    remove_history: impl Fn(String) + Clone + 'static,
+    clear_history: impl Fn() + Clone + 'static,
     back: impl Fn() + Clone + 'static,
     port: u16,
     site: String,
@@ -2266,6 +2325,139 @@ fn search_view(
                         .gap(px(12.0 * sc))
                         .py(px(12.0 * sc))
                         .pb_8()
+                        // The web shows keywords only while the page is idle:
+                        // the sections disappear as soon as results arrive.
+                        .child(when(
+                            {
+                                let history = history.clone();
+                                let state = state.clone();
+                                let running = running.clone();
+                                move || {
+                                    let snapshot = state.get();
+                                    !running.get()
+                                        && snapshot.error.is_empty()
+                                        && snapshot.groups.is_empty()
+                                        && !history.get().is_empty()
+                                }
+                            },
+                            {
+                                let history = history.clone();
+                                let pick = pick.clone();
+                                let remove = remove_history.clone();
+                                let clear = clear_history.clone();
+                                move || {
+                                    let keyword = history.clone();
+                                    let run = pick.clone();
+                                    let forget = remove.clone();
+                                    let wipe = clear.clone();
+                                    view()
+                                        .gap(px(8.0 * sc))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .px(px(16.0 * sc))
+                                                .child(
+                                                    text("搜索历史")
+                                                        .text_size(px(15.0 * sc))
+                                                        .font_weight(
+                                                            nsh_core::element::FontWeight::SEMIBOLD,
+                                                        )
+                                                        .text_color(move || theme().foreground),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .px(px(8.0 * sc))
+                                                        .py(px(4.0 * sc))
+                                                        .rounded(px(6.0 * sc))
+                                                        .on_press(move || wipe())
+                                                        .child(
+                                                            text("清空")
+                                                                .text_size(px(12.0 * sc))
+                                                                .text_color(move || {
+                                                                    theme().muted_foreground
+                                                                }),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(8.0 * sc))
+                                                .px(px(16.0 * sc))
+                                                .child(each(
+                                                    move || keyword.get(),
+                                                    |item: &String| item.clone(),
+                                                    move |item: ReadSignal<String>, _| {
+                                                        let word = item.get();
+                                                        let search_word = word.clone();
+                                                        let delete_word = word.clone();
+                                                        let run = run.clone();
+                                                        let forget = forget.clone();
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(4.0 * sc))
+                                                            .pl(px(12.0 * sc))
+                                                            .pr(px(6.0 * sc))
+                                                            .py(px(6.0 * sc))
+                                                            .rounded(px(999.0 * sc))
+                                                            .bg(move || theme().muted)
+                                                            .child(
+                                                                view()
+                                                                    .on_press(move || {
+                                                                        run(search_word.clone())
+                                                                    })
+                                                                    .child(
+                                                                        text(word)
+                                                                            .text_size(px(13.0 * sc))
+                                                                            .text_color(move || {
+                                                                                theme().foreground
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                view()
+                                                                    .w(px(18.0 * sc))
+                                                                    .h(px(18.0 * sc))
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .on_press(move || {
+                                                                        forget(delete_word.clone())
+                                                                    })
+                                                                    .child(
+                                                                        text("×")
+                                                                            .text_size(px(13.0 * sc))
+                                                                            .text_color(move || {
+                                                                                theme()
+                                                                                    .muted_foreground
+                                                                            }),
+                                                                    ),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                }
+                            },
+                        ))
+                        .child(when(
+                            {
+                                let error = history_error.clone();
+                                move || !error.get().is_empty()
+                            },
+                            {
+                                let error = history_error.clone();
+                                move || {
+                                    text({ let error = error.clone(); move || error.get() })
+                                        .px(px(16.0 * sc))
+                                        .text_size(px(12.0 * sc))
+                                        .text_color(move || theme().muted_foreground)
+                                }
+                            },
+                        ))
                         .child(when(
                             {
                                 let state = state.clone();
