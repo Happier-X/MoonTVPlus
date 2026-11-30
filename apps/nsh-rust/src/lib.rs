@@ -15,7 +15,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::time::Duration;
 
-use futures_util::future::{select, Either};
+use futures_util::future::{Either, join, join_all, select};
 use nsh_base::theme;
 use nsh_core::element::{Owner, input};
 use nsh_core::platform::Appearance;
@@ -835,36 +835,27 @@ pub fn App() -> impl IntoElement {
                     }
                 };
 
-                stage_inner.set("settings done".to_owned());
-                let movie_text = get(
-                    "/api/douban/categories?kind=movie&category=%E7%83%AD%E9%97%A8&type=%E5%85%A8%E9%83%A8&limit=24",
-                )
-                .await;
-                movies.set(parse_movies(&movie_text));
-
-                stage_inner.set("movies done".to_owned());
-                let duanju_text = get("/api/duanju/recommends").await;
-                duanju.set(parse_duanju(&duanju_text));
-
-                stage_inner.set("duanju done".to_owned());
-                let bangumi_text = get("/api/bangumi/calendar").await;
-                bangumi.set(parse_bangumi(&bangumi_text));
-
-                stage_inner.set("bangumi done".to_owned());
-                let tv_text =
-                    get("/api/douban/categories?kind=tv&category=tv&type=tv&limit=24").await;
-                tv_shows.set(parse_movies(&tv_text));
-
-                let show_text =
-                    get("/api/douban/categories?kind=tv&category=show&type=show&limit=24").await;
-                variety.set(parse_movies(&show_text));
-
-                stage_inner.set("shows done".to_owned());
-                let upcoming_text = get("/api/tmdb/upcoming").await;
-                upcoming.set(parse_upcoming(&upcoming_text));
-
-                stage_inner.set("upcoming done".to_owned());
-                match api(&server_value, &token_value, "/api/playrecords", "GET", None, true).await {
+                // The rows do not depend on each other: the slowest answer
+                // sets the wait, not their sum. The records come along.
+                let rows_future = join_all([
+                    get("/api/douban/categories?kind=movie&category=%E7%83%AD%E9%97%A8&type=%E5%85%A8%E9%83%A8&limit=24"),
+                    get("/api/duanju/recommends"),
+                    get("/api/bangumi/calendar"),
+                    get("/api/douban/categories?kind=tv&category=tv&type=tv&limit=24"),
+                    get("/api/douban/categories?kind=tv&category=show&type=show&limit=24"),
+                    get("/api/tmdb/upcoming"),
+                ]);
+                let records_future =
+                    api(&server_value, &token_value, "/api/playrecords", "GET", None, true);
+                let (texts, records) = join(rows_future, records_future).await;
+                movies.set(parse_movies(&texts[0]));
+                duanju.set(parse_duanju(&texts[1]));
+                bangumi.set(parse_bangumi(&texts[2]));
+                tv_shows.set(parse_movies(&texts[3]));
+                variety.set(parse_movies(&texts[4]));
+                upcoming.set(parse_upcoming(&texts[5]));
+                stage_inner.set("rows done".to_owned());
+                match records {
                     Ok((status, text, next)) => {
                         if status == 401 {
                             error.set("登录已过期，请重新登录".to_owned());
