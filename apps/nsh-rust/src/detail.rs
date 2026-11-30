@@ -14,6 +14,20 @@ pub struct Info {
     pub source_name: String,
     pub episodes: Vec<String>,
     pub episode_titles: Vec<String>,
+    /// `/api/detail` extras (`type_name`, `vod_remarks`, `douban_id`); each one
+    /// empties out when the source does not carry it.
+    pub type_name: String,
+    pub remarks: String,
+    pub douban_id: String,
+    /// Douban enrichment: rating out of ten plus how many people rated it.
+    pub rating: String,
+    pub rating_count: i64,
+    pub genres: Vec<String>,
+    pub countries: Vec<String>,
+    pub directors: Vec<String>,
+    pub actors: Vec<String>,
+    /// TMDB stills as absolute image URLs; empty hides the strip.
+    pub stills: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -53,6 +67,9 @@ pub struct Controller {
     /// `(source, id, index)` of the source being left, consumed by the next
     /// successful `load`.
     switch_from: Signal<Option<(String, String, usize)>>,
+    /// `(title, stills)` — switching sources of the same title reuses the last
+    /// TMDB result instead of searching again.
+    stills_cache: Signal<Option<(String, Vec<String>)>>,
     server: Signal<String>,
     token: Signal<String>,
     username: Signal<String>,
@@ -72,6 +89,7 @@ impl Controller {
             migrate_retry: signal(None),
             generation: signal(0), request: signal(0), pending_resume: signal(None),
             last_index: signal(None), switch_from: signal(None),
+            stills_cache: signal(None),
             server, token, username, page, port }
     }
 
@@ -209,6 +227,16 @@ impl Controller {
         info.episodes.clear();
         info.episode_titles.clear();
         info.description.clear();
+        info.type_name.clear();
+        info.remarks.clear();
+        info.douban_id.clear();
+        info.rating.clear();
+        info.rating_count = 0;
+        info.genres.clear();
+        info.countries.clear();
+        info.directors.clear();
+        info.actors.clear();
+        info.stills.clear();
         self.info.set(info);
         let this = self.clone();
         let timeout = self.clone();
@@ -242,11 +270,20 @@ impl Controller {
                     if let Some(year) = value["year"].as_str().filter(|text| !text.is_empty()) { info.year = year.to_owned(); }
                     let description = value["desc"].as_str().unwrap_or_default();
                     if !description.is_empty() { info.description = description.to_owned(); }
+                    info.type_name = value["type_name"].as_str().unwrap_or_default().trim().to_owned();
+                    info.remarks = value["vod_remarks"].as_str().unwrap_or_default().trim().to_owned();
+                    info.douban_id = match &value["douban_id"] {
+                        serde_json::Value::String(id) => id.trim().to_owned(),
+                        serde_json::Value::Number(id) => id.to_string(),
+                        _ => String::new(),
+                    };
                     info.episodes = strings(&value["episodes"]);
                     info.episode_titles = strings(&value["episodes_titles"]);
                     if info.episodes.is_empty() { this.error.set("该源暂无集数，请重试或换源".to_owned()); }
+                    let douban_id = info.douban_id.clone();
                     this.info.set(info);
                     this.check_favorite();
+                    this.enrich(request, douban_id);
                     // Carry the episode (and, for the same episode, the local
                     // progress) into the new source before consuming any
                     // pending continuation record.
@@ -298,6 +335,78 @@ impl Controller {
             timeout.loading.set(false);
             timeout.error.set(format!("加载片源{TIMEOUT_ERROR}，或切换片源"));
         });
+    }
+
+    /// Fill the fields the source cannot supply. `/api/douban/detail` adds the
+    /// rating, genres, regions, directors and cast; TMDB stills come from
+    /// `/api/tmdb/search` followed by `/api/tmdb/images`. Everything here is
+    /// optional: a failure or a `400` (TMDB key not configured) leaves the
+    /// fields empty and the page untouched, and the web simply hides them.
+    fn enrich(&self, request: u64, douban_id: String) {
+        let title = self.info.get().title.trim().to_owned();
+        if title.is_empty() && douban_id.is_empty() { return; }
+        let cached = self.stills_cache.get()
+            .filter(|(key, stills)| !stills.is_empty() && (title.is_empty() || key == &title))
+            .map(|(_, stills)| stills);
+        if let Some(stills) = cached.clone() {
+            let mut info = self.info.get();
+            if info.stills.is_empty() { info.stills = stills; self.info.set(info); }
+        }
+        let this = self.clone();
+        let generation = self.generation.get();
+        bg(async move {
+            if !douban_id.is_empty() {
+                let path = format!("/api/douban/detail?id={}", urlencoding::encode(&douban_id));
+                let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, false).await;
+                if this.generation.get() != generation || this.request.get() != request { return; }
+                if let Ok((200, body, _)) = result {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+                        this.merge_douban(&value);
+                    }
+                }
+            }
+            if cached.is_some() || title.is_empty() { return; }
+            let Some(stills) = fetch_stills(&this, &title).await else { return; };
+            if this.generation.get() != generation || this.request.get() != request { return; }
+            if stills.is_empty() { return; }
+            this.stills_cache.set(Some((title, stills.clone())));
+            let mut info = this.info.get();
+            if info.stills.is_empty() { info.stills = stills; this.info.set(info); }
+        });
+    }
+
+    /// Only fills what is still empty, so the source's own title, year, poster
+    /// and summary always win over Douban's.
+    fn merge_douban(&self, value: &serde_json::Value) {
+        let mut info = self.info.get();
+        if info.rating.is_empty() {
+            if let Some(score) = value["rating"]["value"].as_f64().filter(|score| *score > 0.0) {
+                info.rating = format!("{score:.1}");
+                info.rating_count = value["rating"]["count"].as_i64().unwrap_or(0).max(0);
+            }
+        }
+        if info.genres.is_empty() { info.genres = strings(&value["genres"]); }
+        if info.countries.is_empty() { info.countries = strings(&value["countries"]); }
+        if info.directors.is_empty() { info.directors = names(&value["directors"]); }
+        if info.actors.is_empty() {
+            info.actors = names(&value["actors"]).into_iter().take(8).collect();
+        }
+        if info.description.is_empty() {
+            if let Some(intro) = value["intro"].as_str().filter(|text| !text.trim().is_empty()) {
+                info.description = intro.trim().to_owned();
+            }
+        }
+        if info.year.is_empty() {
+            if let Some(year) = value["year"].as_str().filter(|text| !text.is_empty()) {
+                info.year = year.to_owned();
+            }
+        }
+        if info.poster.is_empty() {
+            if let Some(poster) = value["pic"]["large"].as_str().filter(|text| !text.is_empty()) {
+                info.poster = poster.to_owned();
+            }
+        }
+        self.info.set(info);
     }
 
     /// Switch to another source of the same title the way the web player does:
@@ -531,6 +640,68 @@ fn dedup_sources(items: &mut Vec<search::SearchItem>) {
         && seen.insert((item.source.clone(), item.id.clone())));
 }
 
+/// `[{ name }]` from the Douban route, in order, blanks dropped.
+fn names(value: &serde_json::Value) -> Vec<String> {
+    value.as_array().map(|items| items.iter()
+        .filter_map(|item| item["name"].as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()).unwrap_or_default()
+}
+
+/// TMDB stills: `/api/tmdb/search` picks the title's entry (a matching year
+/// wins over a remake), `/api/tmdb/images` then lists backdrops and posters.
+/// A `400` means the site has no TMDB key, which is not an error to show.
+async fn fetch_stills(controller: &Controller, title: &str) -> Option<Vec<String>> {
+    let path = format!("/api/tmdb/search?query={}", urlencoding::encode(title));
+    let (status, body, _) = api(&controller.server.get(), &controller.token.get(), &path,
+        "GET", None, true).await.ok()?;
+    if status != 200 { return None; }
+    let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    let year = controller.info.get().year;
+    let mut best: Option<(bool, i64, String)> = None;
+    for item in value["results"].as_array()? {
+        let Ok(kind) = item["media_type"].as_str().filter(|kind| *kind == "movie" || *kind == "tv")
+            .map(str::to_owned).ok_or(()) else { continue; };
+        let Some(id) = item["id"].as_i64().filter(|id| *id > 0) else { continue; };
+        let date = item["release_date"].as_str().or_else(|| item["first_air_date"].as_str())
+            .unwrap_or_default();
+        let matches_year = !year.is_empty() && date.get(0..4) == Some(year.as_str());
+        let candidate = (matches_year, id, kind);
+        best = match best {
+            Some(current) if current.0 || !matches_year => Some(current),
+            _ => Some(candidate),
+        };
+        if matches_year { break; }
+    }
+    let (_, id, kind) = best?;
+    let path = format!("/api/tmdb/images?id={id}&type={kind}");
+    let (status, body, _) = api(&controller.server.get(), &controller.token.get(), &path,
+        "GET", None, true).await.ok()?;
+    if status != 200 { return None; }
+    let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    let list = value["list"].as_array()?;
+    let mut backdrops = Vec::new();
+    let mut posters = Vec::new();
+    for item in list {
+        let Some(path) = item["file_path"].as_str().filter(|path| !path.is_empty()) else { continue; };
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_owned()
+        } else {
+            format!("https://image.tmdb.org/t/p/w300{path}")
+        };
+        match item["imageType"].as_str() {
+            Some("poster") => posters.push(url),
+            _ => backdrops.push(url),
+        }
+    }
+    let mut stills = backdrops;
+    stills.append(&mut posters);
+    stills.truncate(18);
+    Some(stills)
+}
+
 fn strings(value: &serde_json::Value) -> Vec<String> {
     value.as_array().map(|items| items.iter().map(|item| item.as_str().unwrap_or_default().to_owned()).collect()).unwrap_or_default()
 }
@@ -546,6 +717,8 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
     let episode_info = controller.info.clone();
     let select = controller.clone();
     let play = controller.clone();
+    let meta = controller.info.clone();
+    let stills_site = site.clone();
     scroll().flex_1().child(super::view().p_4().gap_3()
         .child(super::view().on_press(move || back()).child(text("返回")))
         .child(super::view().flex_row().gap_3()
@@ -555,6 +728,62 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                 .child(text({ let info = controller.info.clone(); move || info.get().title }).text_size(px(20.0 * scale)))
                 .child(text({ let info = controller.info.clone(); move || info.get().year }).text_color(move || theme().muted_foreground))
                 .child(text({ let info = controller.info.clone(); move || info.get().source_name }).text_size(px(12.0 * scale)))
+                .child(when(
+                    { let i = meta.clone(); move || !i.get().rating.is_empty() || !i.get().remarks.is_empty() },
+                    {
+                        let i = meta.clone();
+                        move || super::view().flex_row().items_center().gap(px(6.0 * scale))
+                            .child(when(
+                                { let i = i.clone(); move || !i.get().rating.is_empty() },
+                                {
+                                    let i = i.clone();
+                                    move || super::view().flex_row().items_center().gap(px(3.0 * scale))
+                                        .child(text({ let i = i.clone(); move || i.get().rating })
+                                            .text_size(px(15.0 * scale)).text_color(rgb(0xF5A623)))
+                                        .child(when(
+                                            { let i = i.clone(); move || i.get().rating_count > 0 },
+                                            {
+                                                let i = i.clone();
+                                                move || text({ let i = i.clone(); move || format!("{}人评价", i.get().rating_count) })
+                                                    .text_size(px(11.0 * scale))
+                                                    .text_color(move || theme().muted_foreground)
+                                            },
+                                        ))
+                                },
+                            ))
+                            .child(when(
+                                { let i = i.clone(); move || !i.get().remarks.is_empty() },
+                                {
+                                    let i = i.clone();
+                                    move || text({ let i = i.clone(); move || i.get().remarks })
+                                        .text_size(px(11.0 * scale))
+                                        .px(px(6.0 * scale)).py(px(2.0 * scale))
+                                        .rounded(px(4.0 * scale)).bg(move || theme().muted)
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    { let i = meta.clone(); move || !i.get().type_name.is_empty() || !i.get().genres.is_empty() },
+                    {
+                        let i = meta.clone();
+                        move || text({ let i = i.clone(); move || {
+                            let info = i.get();
+                            let mut parts = Vec::new();
+                            if !info.type_name.is_empty() { parts.push(info.type_name); }
+                            parts.extend(info.genres);
+                            if parts.is_empty() { String::new() } else { format!("类型：{}", parts.join(" / ")) }
+                        }}).text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground)
+                    },
+                ))
+                .child(when(
+                    { let i = meta.clone(); move || !i.get().countries.is_empty() },
+                    {
+                        let i = meta.clone();
+                        move || text({ let i = i.clone(); move || format!("地区：{}", i.get().countries.join(" / ")) })
+                            .text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground)
+                    },
+                ))
                 .child(when(
                     { let c = controller.clone(); move || !c.info.get().source.is_empty() },
                     {
@@ -582,7 +811,51 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                         }
                     },
                 ))))
+        .child(when(
+            { let i = meta.clone(); move || !i.get().directors.is_empty() },
+            {
+                let i = meta.clone();
+                move || text({ let i = i.clone(); move || format!("导演：{}", i.get().directors.join(" / ")) })
+                    .text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            { let i = meta.clone(); move || !i.get().actors.is_empty() },
+            {
+                let i = meta.clone();
+                move || text({ let i = i.clone(); move || format!("主演：{}", i.get().actors.join(" / ")) })
+                    .text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground)
+            },
+        ))
         .child(text({ let info = controller.info.clone(); move || info.get().description }).text_size(px(14.0 * scale)).number_of_lines(8))
+        .child(when(
+            { let i = meta.clone(); move || !i.get().stills.is_empty() },
+            {
+                let i = meta.clone();
+                let stills_scale = scale;
+                let outer_site = stills_site.clone();
+                move || {
+                    let site = outer_site.clone();
+                    super::view().gap(px(6.0 * scale))
+                        .child(text("剧照").text_size(px(13.0 * scale)))
+                        .child(scroll().horizontal().child(
+                            super::view().flex_row().gap(px(6.0 * scale)).child(each(
+                                { let i = i.clone(); move || i.get().stills },
+                                |url: &String| url.clone(),
+                                {
+                                    let site = site.clone();
+                                    move |url: ReadSignal<String>, _| {
+                                        let site = site.clone();
+                                        image({ let url = url.clone(); move || image_url(port, &site, &url.get()) })
+                                            .w(px(160.0 * stills_scale)).h(px(90.0 * stills_scale))
+                                            .rounded(px(6.0 * stills_scale)).bg(move || theme().muted)
+                                    }
+                                },
+                            )),
+                        ))
+                }
+            },
+        ))
         .child(super::view().flex_row().gap_3()
             .child(super::view().on_press(move || episode_tab.tab.set("episodes")).child(text("选集")))
             .child(super::view().on_press(move || source_tab.tab.set("sources")).child(text("换源"))))
