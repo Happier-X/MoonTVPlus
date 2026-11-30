@@ -273,7 +273,7 @@ jobs:
           fi
 
           VERSIONED_KEY="apk/moontvplus-phone-${APK_VERSION}-release-signed.apk"
-          STABLE_KEY="apk/moontvplus-phone-latest.apk"
+          STABLE_KEY="latest/moontvplus-phone-latest.apk"
           put_object() {
             wrangler r2 object put "$R2_BUCKET_NAME/$1" \
               --file "$APK_FILE" \
@@ -289,6 +289,23 @@ jobs:
               echo "::warning::已从 wrangler.toml 移除 R2 绑定，本次部署的 Worker 使用 GitHub 回退。"
             fi
           }
+
+          # 先分清“没建桶 / 没权限 / 已就绪”：R2 未开通时 wrangler deploy 会因
+          # 绑定失败而中断，所以这三种情况都只警告，不拖垮站点部署。
+          BUCKET_LIST=$(wrangler r2 bucket list 2>&1) || true
+          if ! printf '%s' "$BUCKET_LIST" | grep -qF "$R2_BUCKET_NAME"; then
+            echo "::warning::R2 bucket $R2_BUCKET_NAME 不可用，本次跳过 R2 上传；站点下载继续走 GitHub 回退。"
+            if printf '%s' "$BUCKET_LIST" | grep -qiE '403|forbidden|not authorized|authentication|permission'; then
+              echo "::warning::原因看起来是 CLOUDFLARE_API_TOKEN 缺少 Workers R2 Storage 权限（或 R2 尚未在账号内开通）：给 token 加账号级 Workers R2 Storage: Edit，并确认已开通 R2。"
+            elif printf '%s' "$BUCKET_LIST" | grep -qiE 'no buckets|does not exist|not found' || [ -z "$(printf '%s' "$BUCKET_LIST" | tr -d '[:space:]')" ]; then
+              echo "::warning::原因看起来是 bucket 还没建：在 Cloudflare 控制台 R2 里创建名为 $R2_BUCKET_NAME 的存储桶（位置随选），重跑一次部署即可自动上传。"
+            else
+              echo "::warning::wrangler r2 bucket list 输出如下，按提示处理后重跑部署："
+              printf '%s\n' "$BUCKET_LIST" | sed -n '1,20p'
+            fi
+            strip_r2_binding
+            exit 0
+          fi
 
           if put_object "$VERSIONED_KEY"; then
             echo "R2 已上传版本键：$VERSIONED_KEY"

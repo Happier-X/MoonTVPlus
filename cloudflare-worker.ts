@@ -47,7 +47,7 @@ interface R2BucketLike {
 }
 
 // R2 里的键：版本键与 GitHub Release 资产同名（Worker 只读它）。
-// 部署时还会在 R2 里放一份固定键 apk/moontvplus-phone-latest.apk，
+// 部署时还会在 R2 里放一份固定键 latest/moontvplus-phone-latest.apk，
 // 仅供运维/手动下载；Worker 不读它。
 const apkVersionedKey = (version: string) =>
   `apk/moontvplus-phone-${version}-release-signed.apk`;
