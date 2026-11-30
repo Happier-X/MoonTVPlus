@@ -116,6 +116,10 @@ const ICON_LINK: ImageAsset = asset!("icons/link.svg");
 const ICON_LIST: ImageAsset = asset!("icons/list.svg");
 const ICON_BELL: ImageAsset = asset!("icons/bell.svg");
 const ICON_CHEVRON: ImageAsset = asset!("icons/chevron-right.svg");
+const ICON_PLAY: ImageAsset = asset!("icons/play.svg");
+const ICON_PAUSE: ImageAsset = asset!("icons/pause.svg");
+const ICON_NEXT: ImageAsset = asset!("icons/next.svg");
+const ICON_BACK: ImageAsset = asset!("icons/back.svg");
 
 /// The web layout is drawn for 390dp; each screen scales from that.
 const BASE_WIDTH: f32 = 390.0;
