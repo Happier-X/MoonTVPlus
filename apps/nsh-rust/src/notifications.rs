@@ -30,21 +30,28 @@ fn text_of(value: &serde_json::Value, key: &str) -> String {
         .to_owned()
 }
 
-/// `{ notifications, unreadCount }`; the count is recounted here so a card the
-/// user just read is not counted twice.
-pub fn parse(body: &str) -> Vec<Notice> {
+/// `{ notifications, unreadCount }` from the site. The badge uses the server's
+/// `unreadCount`; only when that field is missing is it recounted from the
+/// cards' own `read` flag, and a card without that flag is never counted as
+/// unread. No count means no badge rather than a total.
+pub fn parse(body: &str) -> (Vec<Notice>, usize) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let Some(items) = value.get("notifications").and_then(|it| it.as_array()) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
-    items
+    let mut unread = 0usize;
+    let cards = items
         .iter()
         .filter_map(|item| {
             let id = text_of(item, "id");
             if id.is_empty() {
                 return None;
+            }
+            let read = item.get("read").and_then(serde_json::Value::as_bool);
+            if read == Some(false) {
+                unread += 1;
             }
             Some(Notice {
                 id,
@@ -55,17 +62,17 @@ pub fn parse(body: &str) -> Vec<Notice> {
                     .get("timestamp")
                     .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0),
-                read: item
-                    .get("read")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
+                // An unknown state is shown as read, so it never invents a badge.
+                read: read.unwrap_or(true),
             })
         })
-        .collect()
-}
-
-pub fn unread_of(items: &[Notice]) -> usize {
-    items.iter().filter(|item| !item.read).count()
+        .collect();
+    let unread = value
+        .get("unreadCount")
+        .and_then(serde_json::Value::as_u64)
+        .map(|count| count as usize)
+        .unwrap_or(unread);
+    (cards, unread)
 }
 
 /// `MM-DD HH:MM`, computed from the epoch so the list needs no date crate.
@@ -131,8 +138,8 @@ impl Controller {
         }
     }
 
-    fn set_items(&self, items: Vec<Notice>) {
-        self.unread.set(unread_of(&items));
+    fn set_items(&self, items: Vec<Notice>, unread: usize) {
+        self.unread.set(unread);
         self.items.set(items);
     }
 
@@ -166,7 +173,8 @@ impl Controller {
                 match result {
                     Ok((200, body, next)) => {
                         this.accept(next);
-                        this.set_items(parse(&body));
+                        let (items, unread) = parse(&body);
+                        this.set_items(items, unread);
                     }
                     Ok((401, _, _)) => this.error.set("登录已过期，通知无法加载".to_owned()),
                     Ok((status, _, _)) => this.error.set(format!("通知加载失败（HTTP {status}）")),
@@ -221,12 +229,14 @@ impl Controller {
             return;
         }
         let mut items = self.items.get();
+        let mut unread = self.unread.get();
         for item in items.iter_mut() {
-            if item.id == id {
+            if item.id == id && !item.read {
                 item.read = true;
+                unread = unread.saturating_sub(1);
             }
         }
-        self.set_items(items);
+        self.set_items(items, unread);
         self.act("mark_read", Some(id));
     }
 
@@ -236,14 +246,16 @@ impl Controller {
             return;
         }
         let mut items = self.items.get();
+        let removed_unread = items.iter().any(|item| item.id == id && !item.read);
+        let unread = if removed_unread { self.unread.get().saturating_sub(1) } else { self.unread.get() };
         items.retain(|item| item.id != id);
-        self.set_items(items);
+        self.set_items(items, unread);
         self.act("delete", Some(id));
     }
 
     /// `clear_all`.
     pub fn clear(&self) {
-        self.set_items(Vec::new());
+        self.set_items(Vec::new(), 0);
         self.act("clear_all", None);
     }
 }

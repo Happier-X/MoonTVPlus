@@ -67,9 +67,9 @@ pub struct Controller {
     /// `(source, id, index)` of the source being left, consumed by the next
     /// successful `load`.
     switch_from: Signal<Option<(String, String, usize)>>,
-    /// `(title, stills)` — switching sources of the same title reuses the last
-    /// TMDB result instead of searching again.
-    stills_cache: Signal<Option<(String, Vec<String>)>>,
+    /// `(title, stills, directors, actors)` — switching sources of the same
+    /// title reuses the last TMDB result instead of searching again.
+    stills_cache: Signal<Option<(String, Vec<String>, Vec<String>, Vec<String>)>>,
     server: Signal<String>,
     token: Signal<String>,
     username: Signal<String>,
@@ -346,14 +346,17 @@ impl Controller {
         let title = self.info.get().title.trim().to_owned();
         if title.is_empty() && douban_id.is_empty() { return; }
         let cached = self.stills_cache.get()
-            .filter(|(key, stills)| !stills.is_empty() && (title.is_empty() || key == &title))
-            .map(|(_, stills)| stills);
-        if let Some(stills) = cached.clone() {
+            .filter(|(key, stills, _, _)| !stills.is_empty() && (title.is_empty() || key == &title));
+        if let Some((_, stills, directors, actors)) = cached.clone() {
             let mut info = self.info.get();
-            if info.stills.is_empty() { info.stills = stills; self.info.set(info); }
+            if info.stills.is_empty() { info.stills = stills; }
+            if info.directors.is_empty() { info.directors = directors; }
+            if info.actors.is_empty() { info.actors = actors; }
+            self.info.set(info);
         }
         let this = self.clone();
         let generation = self.generation.get();
+        let cached_hit = cached.is_some();
         bg(async move {
             if !douban_id.is_empty() {
                 let path = format!("/api/douban/detail?id={}", urlencoding::encode(&douban_id));
@@ -365,13 +368,20 @@ impl Controller {
                     }
                 }
             }
-            if cached.is_some() || title.is_empty() { return; }
-            let Some(stills) = fetch_stills(&this, &title).await else { return; };
+            // The cast is only a fallback for titles Douban does not know, so
+            // it is fetched together with the stills and merged when empty.
+            if title.is_empty() || cached_hit { return; }
+            let Some((stills, directors, actors)) = fetch_tmdb(&this, &title).await else { return; };
             if this.generation.get() != generation || this.request.get() != request { return; }
-            if stills.is_empty() { return; }
-            this.stills_cache.set(Some((title, stills.clone())));
+            if !stills.is_empty() || !actors.is_empty() || !directors.is_empty() {
+                this.stills_cache.set(Some((title.clone(), stills.clone(),
+                    directors.clone(), actors.clone())));
+            }
             let mut info = this.info.get();
-            if info.stills.is_empty() { info.stills = stills; this.info.set(info); }
+            if info.stills.is_empty() { info.stills = stills; }
+            if info.directors.is_empty() { info.directors = directors; }
+            if info.actors.is_empty() { info.actors = actors; }
+            this.info.set(info);
         });
     }
 
@@ -640,6 +650,14 @@ fn dedup_sources(items: &mut Vec<search::SearchItem>) {
         && seen.insert((item.source.clone(), item.id.clone())));
 }
 
+/// One field out of an array of objects, positionally aligned with the array
+/// itself so `crew` jobs and names stay paired.
+fn keys(value: &serde_json::Value, key: &str) -> Vec<String> {
+    value.as_array().map(|items| items.iter()
+        .map(|item| item[key].as_str().unwrap_or_default().trim().to_owned())
+        .collect()).unwrap_or_default()
+}
+
 /// `[{ name }]` from the Douban route, in order, blanks dropped.
 fn names(value: &serde_json::Value) -> Vec<String> {
     value.as_array().map(|items| items.iter()
@@ -650,10 +668,15 @@ fn names(value: &serde_json::Value) -> Vec<String> {
         .collect()).unwrap_or_default()
 }
 
-/// TMDB stills: `/api/tmdb/search` picks the title's entry (a matching year
-/// wins over a remake), `/api/tmdb/images` then lists backdrops and posters.
-/// A `400` means the site has no TMDB key, which is not an error to show.
-async fn fetch_stills(controller: &Controller, title: &str) -> Option<Vec<String>> {
+/// TMDB for titles Douban cannot describe: `/api/tmdb/search` picks the title's
+/// entry (a matching year wins over a remake), `/api/tmdb/images` lists
+/// backdrops then posters, and `/api/tmdb/credits` supplies the cast when
+/// Douban has none. A `400` means the site has no TMDB key; that and every
+/// other failure simply returns nothing, which hides these fields.
+async fn fetch_tmdb(
+    controller: &Controller,
+    title: &str,
+) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
     let path = format!("/api/tmdb/search?query={}", urlencoding::encode(title));
     let (status, body, _) = api(&controller.server.get(), &controller.token.get(), &path,
         "GET", None, true).await.ok()?;
@@ -676,6 +699,21 @@ async fn fetch_stills(controller: &Controller, title: &str) -> Option<Vec<String
         if matches_year { break; }
     }
     let (_, id, kind) = best?;
+    let (mut directors, mut actors) = (Vec::new(), Vec::new());
+    let credits_path = format!("/api/tmdb/credits?id={id}&type={kind}");
+    if let Ok((200, body, _)) = api(&controller.server.get(), &controller.token.get(),
+        &credits_path, "GET", None, true).await
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+            actors = keys(&value["cast"], "name").into_iter().take(8).collect();
+            directors = keys(&value["crew"], "job").into_iter()
+                .zip(keys(&value["crew"], "name"))
+                .filter(|(job, _)| job == "Director" || job == "Creator")
+                .map(|(_, name)| name)
+                .take(4)
+                .collect();
+        }
+    }
     let path = format!("/api/tmdb/images?id={id}&type={kind}");
     let (status, body, _) = api(&controller.server.get(), &controller.token.get(), &path,
         "GET", None, true).await.ok()?;
@@ -699,7 +737,7 @@ async fn fetch_stills(controller: &Controller, title: &str) -> Option<Vec<String
     let mut stills = backdrops;
     stills.append(&mut posters);
     stills.truncate(18);
-    Some(stills)
+    Some((stills, directors, actors))
 }
 
 fn strings(value: &serde_json::Value) -> Vec<String> {
