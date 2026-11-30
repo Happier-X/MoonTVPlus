@@ -91,6 +91,12 @@ impl Download {
                 return;
             }
         }
+        // Read here, on the engine thread: the app's data directory is
+        // reactive state, and the download runs off this thread.
+        let Some(dir) = data_dir().map(|root| root.join("updates")) else {
+            self.fail("这个平台没有可写的应用目录".to_owned());
+            return;
+        };
         self.cancel.store(false, Ordering::Relaxed);
         *self.shared.lock().unwrap() = State::Running {
             done: 0,
@@ -102,10 +108,13 @@ impl Download {
         });
         let shared = self.shared.clone();
         let cancel = self.cancel.clone();
-        thread::spawn(move || fetch(version, url, size, sha256, shared, cancel));
+        thread::spawn(move || fetch(dir, version, url, size, sha256, shared, cancel));
         let shared = self.shared.clone();
         let state = self.state;
         bg(async move {
+            // A copy is made only when it says something new: the dialog is
+            // rebuilt by the change, not by the tick.
+            let mut shown = State::Running { done: 0, total: size.unwrap_or(0) };
             loop {
                 timer(TICK).await;
                 let snapshot = shared.lock().unwrap().clone();
@@ -113,7 +122,10 @@ impl Download {
                     snapshot,
                     State::Ready(_) | State::Failed(_) | State::Cancelled
                 );
-                state.set(snapshot);
+                if snapshot != shown {
+                    shown = snapshot.clone();
+                    state.set(snapshot);
+                }
                 if finished {
                     break;
                 }
@@ -144,6 +156,7 @@ fn mirrored(version: &str) -> String {
 /// The download itself, off the engine thread: it writes `shared` only. The
 /// site is tried first, then the mirror; both are checked the same way.
 fn fetch(
+    dir: std::path::PathBuf,
     version: String,
     url: String,
     size: Option<u64>,
@@ -152,10 +165,6 @@ fn fetch(
     cancel: Arc<AtomicBool>,
 ) {
     let failed = |message: String| *shared.lock().unwrap() = State::Failed(message);
-    let Some(root) = data_dir() else {
-        return failed("这个平台没有可写的应用目录".to_owned());
-    };
-    let dir = root.join("updates");
     if let Err(error) = std::fs::create_dir_all(&dir) {
         return failed(format!("无法创建下载目录：{error}"));
     }
@@ -193,7 +202,13 @@ fn retrieve(
     shared: &Arc<Mutex<State>>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
-    let response = match ureq::get(target).call() {
+    // Bounded, because a stalled connection otherwise never ends the
+    // attempt and the mirror below is never tried.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .build();
+    let response = match agent.get(target).call() {
         Ok(response) => response,
         Err(ureq::Error::Status(code, _)) => return Err(format!("下载失败（HTTP {code}）")),
         Err(error) => return Err(format!("下载失败：{error}")),
