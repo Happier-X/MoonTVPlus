@@ -295,10 +295,12 @@ jobs:
           BUCKET_LIST=$(wrangler r2 bucket list 2>&1) || true
           if ! printf '%s' "$BUCKET_LIST" | grep -qF "$R2_BUCKET_NAME"; then
             echo "::warning::R2 bucket $R2_BUCKET_NAME 不可用，本次跳过 R2 上传；站点下载继续走 GitHub 回退。"
-            if printf '%s' "$BUCKET_LIST" | grep -qiE '403|forbidden|not authorized|authentication|permission'; then
-              echo "::warning::原因看起来是 CLOUDFLARE_API_TOKEN 缺少 Workers R2 Storage 权限（或 R2 尚未在账号内开通）：给 token 加账号级 Workers R2 Storage: Edit，并确认已开通 R2。"
+            if printf '%s' "$BUCKET_LIST" | grep -qiE 'enable r2|10042'; then
+              echo "::warning::原因：该账号尚未开通 R2（Cloudflare 报 code 10042：Please enable R2 through the Cloudflare Dashboard）。开通 R2 后创建 bucket $R2_BUCKET_NAME，再重跑部署即可自动上传。"
+            elif printf '%s' "$BUCKET_LIST" | grep -qiE '403|forbidden|not authorized|authentication|permission'; then
+              echo "::warning::原因：CLOUDFLARE_API_TOKEN 缺少 Workers R2 Storage 权限：给 token 加账号级 Workers R2 Storage: Edit 后重跑部署。"
             elif printf '%s' "$BUCKET_LIST" | grep -qiE 'no buckets|does not exist|not found' || [ -z "$(printf '%s' "$BUCKET_LIST" | tr -d '[:space:]')" ]; then
-              echo "::warning::原因看起来是 bucket 还没建：在 Cloudflare 控制台 R2 里创建名为 $R2_BUCKET_NAME 的存储桶（位置随选），重跑一次部署即可自动上传。"
+              echo "::warning::原因：bucket 还没建：在 Cloudflare 控制台 R2 里创建名为 $R2_BUCKET_NAME 的存储桶，再重跑部署即可自动上传。"
             else
               echo "::warning::wrangler r2 bucket list 输出如下，按提示处理后重跑部署："
               printf '%s\n' "$BUCKET_LIST" | sed -n '1,20p'
