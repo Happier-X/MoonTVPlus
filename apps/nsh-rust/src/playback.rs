@@ -10,12 +10,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         let alive = alive.clone();
         move || alive.store(false, std::sync::atomic::Ordering::Release)
     });
+    // The page identity is the source+id pair, not the episode: switching
+    // episodes inside this page must not invalidate its own async work.
+    let identity_key = format!("{}+{}", initial.info.source, initial.info.id);
     let current_instance = {
         let alive = alive.clone(); let selection = selection.clone();
         let server = server.clone(); let token = token.clone();
-        let identity = initial.clone(); let site = server.get(); let session = token.get();
+        let identity = identity_key.clone(); let site = server.get(); let session = token.get();
         move || alive.load(std::sync::atomic::Ordering::Acquire)
-            && selection.get() == identity && server.get() == site && token.get() == session
+            && server.get() == site && token.get() == session
+            && { let selected = selection.get();
+                format!("{}+{}", selected.info.source, selected.info.id) == identity }
     };
     let carried = initial.resume.as_ref().filter(|record| {
         record.key == format!("{}+{}", initial.info.source, initial.info.id)
@@ -222,13 +227,66 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let mut last = last_saved.lock().unwrap_or_else(|error| error.into_inner());
             if !force && now - *last < 5.0 { return; }
             *last = now;
-            save_play_record(&save_server.get(), &save_token.get(), &save_selection.get(), save_position.get(), save_duration.get());
+            let selected = save_selection.get();
+            save_play_record(&save_server.get(), &save_token.get(), &selected, save_position.get(), save_duration.get());
+            // Per-episode local progress, as the web keeps before a switch.
+            store_episode_progress(&selected.info, selected.index, save_position.get(), save_duration.get());
         }
+    };
+
+    let rate = signal(1.0_f32);
+    let show_episodes = signal(false);
+    let switch_selection = selection.clone();
+    let switch_server = server.clone();
+    let switch_save = save_progress.clone();
+    let switch_position = position.clone();
+    let switch_duration = duration.clone();
+    let switch_target = seek_target.clone();
+    let switch_issued = seek_issued.clone();
+    let switch_loaded = loaded.clone();
+    let switch_pending = restore_pending.clone();
+    let switch_failed = restore_failed.clone();
+    let switch_error = error.clone();
+    let switch_manual = manual_seek.clone();
+    let switch_restart = restart_attempt.clone();
+    let switch_paused = paused.clone();
+    let switch_episode = move |target_index: usize| -> bool {
+        let selected = switch_selection.get();
+        let info = selected.info.clone();
+        // An unknown episode never switches: no silent wrong-episode start.
+        if target_index >= info.episodes.len() || target_index == selected.index { return false; }
+        let raw = info.episodes[target_index].clone();
+        let url = if raw.starts_with('/') {
+            format!("{}{}", switch_server.get().trim_end_matches('/'), raw)
+        } else { raw };
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            switch_error.set("该集不是可交给现有播放器的 HTTP(S) 地址，请换源".to_owned());
+            return false;
+        }
+        // Keep the outgoing episode's record and local position first.
+        switch_save(true);
+        store_episode_progress(&info, selected.index, switch_position.get(), switch_duration.get());
+        let local = load_episode_progress(&info, target_index);
+        switch_position.set(local.map(|(position, _)| position).unwrap_or(0.0));
+        switch_duration.set(local.map(|(_, duration)| duration).unwrap_or(0.0));
+        switch_target.set(local.map(|(position, _)| position));
+        switch_issued.set(false);
+        switch_loaded.set(false);
+        switch_pending.set(true);
+        switch_failed.set(false);
+        switch_manual.set(false);
+        switch_error.set(String::new());
+        switch_paused.set(false);
+        switch_selection.set(Selection { info, index: target_index, url, resume: None });
+        // A new media generation invalidates the previous episode's callbacks.
+        switch_restart.set(switch_restart.get() + 1);
+        true
     };
 
     let keep_position = position.clone();
     let video_restart = restart_attempt.clone();
     let video_quality = quality.clone();
+    let video_next_episode = switch_episode.clone();
     let make_source_port = port.clone();
     let make_source_selection = selection.clone();
     view().flex_1().p_4().gap_3()
@@ -252,7 +310,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let selected = make_source_selection.get();
             let attempt = generation;
             format!("http://127.0.0.1:{}/a.m3u8?u={}&q={}&r={attempt}", make_source_port.get(), urlencoding::encode(&selected.url), video_quality.get())
-        }).flex_1().controls(false).paused(paused.clone())
+        }).flex_1().controls(false).paused(paused.clone()).rate(rate.clone())
             .element_ref(&ref_handle)
             .on_load({ let valid = valid.clone(); let seek_issued = seek_issued.clone(); let duration = duration.clone(); let loaded = loaded.clone(); let target = seek_target.clone(); let handle = ref_handle.clone();
                 move |info: &nsh_core::element::VideoInfo| {
@@ -282,7 +340,28 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 }
             })
             .on_end({ let valid = valid.clone(); let position = position.clone(); let duration = duration.clone(); let save = save_progress.clone();
-                move || { if !valid() { return; } position.set(duration.get()); save(true); }
+                let next_episode = video_next_episode.clone(); let selection = selection.clone();
+                move || {
+                    if !valid() { return; }
+                    let ended_at = position.get();
+                    let total = duration.get();
+                    position.set(total);
+                    save(true);
+                    // As the web does, an "end" far from the real end is a
+                    // broken timeline, not a reason to jump episodes.
+                    if !(total.is_finite() && total > 0.0 && ended_at >= total - 1.5) { return; }
+                    let next_episode = next_episode.clone();
+                    let selection = selection.clone();
+                    let valid = valid.clone();
+                    let task = spawn(async move {
+                        timer(Duration::from_millis(1000)).await;
+                        if !valid() { return; }
+                        let current = selection.get();
+                        if current.index + 1 >= current.info.episodes.len() { return; }
+                        next_episode(current.index + 1);
+                    });
+                    std::mem::forget(task);
+                }
             })
             .on_error({ let valid = valid.clone(); let error = error.clone(); move |message: &str| { if valid() { error.set(if message.is_empty() { "播放失败".to_owned() } else { message.to_owned() }); } } })
             }
@@ -295,7 +374,57 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     paused.set(next);
                 }}).child(text(move || if paused.get() { "播放" } else { "暂停" })))
             .child(text({ let position = position.clone(); let duration = duration.clone(); move || format!("{} / {}", time(position.get()), time(duration.get())) })
-                .text_color(move || theme().muted_foreground)))
+                .text_color(move || theme().muted_foreground))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                .on_press({ let rates = rate.clone(); move || {
+                    // Same cycle order as the web rate control.
+                    const STEPS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+                    let current = rates.get();
+                    let next = STEPS.iter().position(|step| (step - current).abs() < 0.001)
+                        .map(|index| STEPS[(index + 1) % STEPS.len()]).unwrap_or(1.0);
+                    rates.set(next);
+                }}).child(text({ let rates = rate.clone(); move || format!("{}x", rates.get()) }))))
+        .child(view().flex_row().items_center().gap_2()
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); move || {
+                    let index = selection.get().index;
+                    if index > 0 { switch(index - 1); }
+                }}).child(text("上一集")))
+            .child(text({ let selection = selection.clone(); move || {
+                let selected = selection.get();
+                format!("{} / {}", selected.index + 1, selected.info.episodes.len())
+            }}).text_color(move || theme().muted_foreground))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); move || {
+                    let selected = selection.get();
+                    let next = selected.index + 1;
+                    if next < selected.info.episodes.len() { switch(next); }
+                }}).child(text("下一集")))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(move || theme().muted)
+                .on_press({ let open = show_episodes.clone(); move || open.set(!open.get()) })
+                .child(text({ let open = show_episodes.clone(); move || if open.get() { "收起选集".to_owned() } else { "选集".to_owned() } }))))
+        .child(when({ let open = show_episodes.clone(); move || open.get() }, move || {
+            let selection = selection.clone();
+            let switch = switch_episode.clone();
+            view().flex_row().flex_wrap().gap_2().child(each(
+                move || {
+                    let info = selection.get().info;
+                    (0..info.episodes.len()).map(|index| (index,
+                        info.episode_titles.get(index).filter(|title| !title.is_empty()).cloned()
+                            .unwrap_or_else(|| format!("第 {} 集", index + 1)))).collect::<Vec<_>>()
+                },
+                |item: &(usize, String)| item.0,
+                move |item: ReadSignal<(usize, String)>, _| {
+                    let switch = switch.clone();
+                    let selection = selection.clone();
+                    let index = item.get().0;
+                    view().px_3().py_2().rounded(px(8.0))
+                        .bg(move || if selection.get().index == index { BRAND } else { theme().muted })
+                        .on_press(move || { switch(index); })
+                        .child(text(move || item.get().1))
+                }
+            ))
+        }))
         .child(view().relative().h(px(28.0))
             .child(view().absolute().inset_0().h(px(28.0)).rounded(px(4.0)).bg(move || theme().muted)
                 .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0)))
@@ -365,6 +494,28 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 })
             )
         }))
+}
+
+fn progress_key(info: &detail::Info, index: usize) -> String {
+    format!("ep_progress:{}+{}:{}", info.source, info.id, index)
+}
+
+fn store_episode_progress(info: &detail::Info, index: usize, position: f64, duration: f64) {
+    if info.source.is_empty() || info.id.is_empty() { return; }
+    if !position.is_finite() || !duration.is_finite()
+        || position <= 1.0 || duration <= 0.0 || position >= duration { return; }
+    let _ = Storage::set_item(&progress_key(info, index), &format!("{position}|{duration}"));
+}
+
+fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64)> {
+    if info.source.is_empty() || info.id.is_empty() { return None; }
+    let text = Storage::get_item(&progress_key(info, index))?;
+    let (position, duration) = text.split_once('|')?;
+    let position = position.parse::<f64>().ok()?;
+    let duration = duration.parse::<f64>().ok()?;
+    if !position.is_finite() || !duration.is_finite()
+        || position <= 1.0 || duration <= 0.0 || position >= duration { return None; }
+    Some((position, duration))
 }
 
 fn time(seconds: f64) -> String {
