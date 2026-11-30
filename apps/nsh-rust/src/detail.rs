@@ -38,6 +38,25 @@ pub struct Selection {
     pub resume: Option<History>,
 }
 
+/// One Douban short review; `rating` is 0 (unrated) or 1..=5 stars.
+#[derive(Clone, PartialEq, Default)]
+pub struct Comment {
+    pub name: String,
+    pub rating: i64,
+    pub content: String,
+    pub time: String,
+    pub votes: i64,
+}
+
+/// One Douban "related" title; opening it searches the same title like any
+/// catalogue card.
+#[derive(Clone, PartialEq, Default)]
+pub struct Reco {
+    pub title: String,
+    pub poster: String,
+    pub rating: String,
+}
+
 #[derive(Clone)]
 pub struct Controller {
     pub info: Signal<Info>,
@@ -70,6 +89,13 @@ pub struct Controller {
     /// `(title, stills, directors, actors)` — switching sources of the same
     /// title reuses the last TMDB result instead of searching again.
     stills_cache: Signal<Option<(String, Vec<String>, Vec<String>, Vec<String>)>>,
+    /// Douban short reviews, appended page by page (20 at a time).
+    pub comments: Signal<Vec<Comment>>,
+    pub comments_more: Signal<bool>,
+    pub comments_loading: Signal<bool>,
+    pub comments_error: Signal<String>,
+    /// Douban's "related titles" strip; empty hides it.
+    pub recos: Signal<Vec<Reco>>,
     server: Signal<String>,
     token: Signal<String>,
     username: Signal<String>,
@@ -90,6 +116,9 @@ impl Controller {
             generation: signal(0), request: signal(0), pending_resume: signal(None),
             last_index: signal(None), switch_from: signal(None),
             stills_cache: signal(None),
+            comments: signal(Vec::new()), comments_more: signal(false),
+            comments_loading: signal(false), comments_error: signal(String::new()),
+            recos: signal(Vec::new()),
             server, token, username, page, port }
     }
 
@@ -128,6 +157,11 @@ impl Controller {
         self.favorite_error.set(String::new());
         self.record_notice.set(String::new());
         self.migrate_retry.set(None);
+        self.comments.set(Vec::new());
+        self.comments_more.set(false);
+        self.comments_loading.set(false);
+        self.comments_error.set(String::new());
+        self.recos.set(Vec::new());
         self.loading.set(false);
         self.discovering.set(false);
         self.tab.set("episodes");
@@ -367,6 +401,13 @@ impl Controller {
                         this.merge_douban(&value);
                     }
                 }
+                let path = format!("/api/douban-recommendations?id={}",
+                    urlencoding::encode(&douban_id));
+                let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, false).await;
+                if this.generation.get() != generation || this.request.get() != request { return; }
+                if let Ok((200, body, _)) = result {
+                    this.recos.set(parse_recos(&body));
+                }
             }
             // The cast is only a fallback for titles Douban does not know, so
             // it is fetched together with the stills and merged when empty.
@@ -382,6 +423,47 @@ impl Controller {
             if info.directors.is_empty() { info.directors = directors; }
             if info.actors.is_empty() { info.actors = actors; }
             this.info.set(info);
+        });
+    }
+
+    /// Appends the next page of Douban short reviews; the first page is only
+    /// fetched when the user asks, as the web does.
+    pub fn load_comments(&self) {
+        let douban_id = self.info.get().douban_id;
+        if douban_id.is_empty() || self.comments_loading.get() { return; }
+        self.comments_loading.set(true);
+        self.comments_error.set(String::new());
+        let this = self.clone();
+        let start = self.comments.get().len();
+        let generation = self.generation.get();
+        bg_bounded(async move {
+            let path = format!("/api/douban-comments?id={}&start={start}&limit=20",
+                urlencoding::encode(&douban_id));
+            let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, false).await;
+            if this.generation.get() != generation { return; }
+            this.comments_loading.set(false);
+            match result {
+                Ok((200, body, _)) => {
+                    let (mut page, more) = parse_comments(&body);
+                    let mut all = this.comments.get();
+                    all.append(&mut page);
+                    this.comments.set(all);
+                    this.comments_more.set(more);
+                }
+                Ok((status, _, _)) => {
+                    this.comments_error.set(format!("评论加载失败（HTTP {status}），请重试"));
+                }
+                Err(error) => {
+                    let message = this.failure(error);
+                    this.comments_error.set(message);
+                }
+            }
+        }, {
+            let timeout = self.clone();
+            move || {
+                timeout.comments_loading.set(false);
+                timeout.comments_error.set(format!("评论加载{TIMEOUT_ERROR}"));
+            }
         });
     }
 
@@ -764,6 +846,31 @@ fn strings(value: &serde_json::Value) -> Vec<String> {
     value.as_array().map(|items| items.iter().map(|item| item.as_str().unwrap_or_default().to_owned()).collect()).unwrap_or_default()
 }
 
+fn parse_comments(body: &str) -> (Vec<Comment>, bool) {
+    let value = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let comments = value["comments"].as_array().map(|items| items.iter().map(|item| Comment {
+        name: item["userName"].as_str().unwrap_or_default().trim().to_owned(),
+        rating: item["rating"].as_i64().unwrap_or(0),
+        content: item["content"].as_str().unwrap_or_default().trim().to_owned(),
+        time: item["time"].as_str().unwrap_or_default().trim().to_owned(),
+        votes: item["votes"].as_i64().unwrap_or(0),
+    }).filter(|comment| !comment.content.is_empty()).collect()).unwrap_or_default();
+    (comments, value["hasMore"].as_bool().unwrap_or(false))
+}
+
+fn parse_recos(body: &str) -> Vec<Reco> {
+    let value = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    value["recommendations"].as_array().map(|items| items.iter().filter_map(|item| {
+        let title = item["title"].as_str().unwrap_or_default().trim().to_owned();
+        if title.is_empty() { return None; }
+        Some(Reco {
+            title,
+            poster: item["poster"].as_str().unwrap_or_default().to_owned(),
+            rating: item["rating"].as_str().unwrap_or_default().trim().to_owned(),
+        })
+    }).collect()).unwrap_or_default()
+}
+
 pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
     port: u16, site: String, scale: f32) -> impl IntoElement {
     let retry = controller.clone();
@@ -910,6 +1017,132 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                                     }
                                 },
                             )),
+                        ))
+                }
+            },
+        ))
+        .child(when(
+            { let c = controller.clone(); move || !c.recos.get().is_empty() },
+            {
+                let c = controller.clone();
+                let reco_site = stills_site.clone();
+                move || {
+                    let site = reco_site.clone();
+                    super::view().gap(px(6.0 * scale))
+                        .child(text("相关推荐").text_size(px(13.0 * scale)))
+                        .child(scroll().horizontal().child(
+                            super::view().flex_row().gap(px(8.0 * scale)).child(each(
+                                { let c = c.clone(); move || c.recos.get() },
+                                |item: &Reco| item.title.clone(),
+                                {
+                                    let c = c.clone();
+                                    let site = site.clone();
+                                    move |item: ReadSignal<Reco>, _| {
+                                        let open = c.clone();
+                                        let click = item.clone();
+                                        let site = site.clone();
+                                        super::view().w(px(100.0 * scale)).gap(px(4.0 * scale))
+                                            .on_press(move || {
+                                                let reco = click.get();
+                                                open.open(
+                                                    Movie { title: reco.title.clone(),
+                                                        poster: reco.poster.clone(),
+                                                        ..Default::default() },
+                                                    None, Vec::new());
+                                            })
+                                            .child(image({
+                                                let item = item.clone();
+                                                let site = site.clone();
+                                                move || image_url(port, &site, &item.get().poster)
+                                            }).w(px(100.0 * scale)).aspect_ratio(2.0 / 3.0)
+                                                .rounded(px(6.0 * scale)).bg(move || theme().muted))
+                                            .child(text({ let item = item.clone(); move || item.get().title })
+                                                .text_size(px(11.0 * scale)).number_of_lines(2))
+                                            .child(when(
+                                                { let item = item.clone(); move || !item.get().rating.is_empty() },
+                                                {
+                                                    let item = item.clone();
+                                                    move || text({ let item = item.clone(); move || item.get().rating })
+                                                        .text_size(px(11.0 * scale)).text_color(rgb(0xF5A623))
+                                                },
+                                            ))
+                                    }
+                                },
+                            )),
+                        ))
+                }
+            },
+        ))
+        .child(when(
+            { let c = controller.clone(); move || !c.info.get().douban_id.is_empty() },
+            {
+                let c = controller.clone();
+                move || {
+                    super::view().gap(px(6.0 * scale))
+                        .child(text("豆瓣短评").text_size(px(13.0 * scale)))
+                        .child(when(
+                            { let c = c.clone(); move || c.comments.get().is_empty() && !c.comments_loading.get() },
+                            {
+                                let c = c.clone();
+                                move || {
+                                    let press = c.clone();
+                                    plain_button("查看评论", scale, move || press.load_comments())
+                                }
+                            },
+                        ))
+                        .child(when(
+                            { let c = c.clone(); move || c.comments_loading.get() },
+                            move || text("评论加载中…").text_size(px(11.0 * scale))
+                                .text_color(move || theme().muted_foreground),
+                        ))
+                        .child(text({ let c = c.clone(); move || c.comments_error.get() })
+                            .text_size(px(11.0 * scale)).text_color(rgb(0xcc2222)))
+                        .child(super::view().gap(px(6.0 * scale)).child(each(
+                            { let c = c.clone(); move || c.comments.get() },
+                            |comment: &Comment| format!("{}|{}", comment.name, comment.content),
+                            move |comment: ReadSignal<Comment>, _| {
+                                super::view().gap(px(3.0 * scale)).p(px(8.0 * scale))
+                                    .rounded(px(8.0 * scale)).bg(move || theme().muted)
+                                    .child(super::view().flex_row().items_center().gap(px(6.0 * scale))
+                                        .child(text({ let comment = comment.clone(); move || comment.get().name })
+                                            .text_size(px(12.0 * scale)))
+                                        .child(when(
+                                            { let comment = comment.clone(); move || comment.get().rating > 0 },
+                                            {
+                                                let comment = comment.clone();
+                                                move || text({ let comment = comment.clone(); move || {
+                                                    let rating = comment.get().rating;
+                                                    format!("{}{}", "★".repeat(rating as usize),
+                                                        "☆".repeat((5 - rating) as usize))
+                                                }}).text_size(px(11.0 * scale)).text_color(rgb(0xF5A623))
+                                            },
+                                        ))
+                                        .child(text({ let comment = comment.clone(); move || comment.get().time })
+                                            .text_size(px(10.0 * scale))
+                                            .text_color(move || theme().muted_foreground)))
+                                    .child(text({ let comment = comment.clone(); move || comment.get().content })
+                                        .text_size(px(12.0 * scale)))
+                                    .child(when(
+                                        { let comment = comment.clone(); move || comment.get().votes > 0 },
+                                        {
+                                            let comment = comment.clone();
+                                            move || text({ let comment = comment.clone();
+                                                move || format!("{} 人有用", comment.get().votes) })
+                                                .text_size(px(10.0 * scale))
+                                                .text_color(move || theme().muted_foreground)
+                                        },
+                                    ))
+                            },
+                        )))
+                        .child(when(
+                            { let c = c.clone(); move || c.comments_more.get() && !c.comments_loading.get() },
+                            {
+                                let c = c.clone();
+                                move || {
+                                    let press = c.clone();
+                                    plain_button("加载更多评论", scale, move || press.load_comments())
+                                }
+                            },
                         ))
                 }
             },
