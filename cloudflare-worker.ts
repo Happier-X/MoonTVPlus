@@ -44,6 +44,11 @@ interface R2BucketLike {
     key: string,
     options?: { range?: { offset: number; length: number } }
   ): Promise<R2ObjectBodyLike | null>;
+  put(
+    key: string,
+    value: ReadableStream | ArrayBuffer | string,
+    options?: { httpMetadata?: { contentType?: string; cacheControl?: string } }
+  ): Promise<unknown>;
 }
 
 // R2 里的候选键，按优先级读；部署时上传的是第 1 个（apk/ 前缀的版本键）
@@ -101,6 +106,7 @@ async function serveApkFromR2(
     try {
       const head = await bucket.head(key);
       if (!head) continue;
+      console.log('[apk] 命中 R2：' + key);
 
       const headers = new Headers({
         'Content-Type': head.httpMetadata?.contentType || APK_CONTENT_TYPE,
@@ -156,7 +162,12 @@ async function serveApkFromR2(
   return null;
 }
 
-async function serveLatestApk(request: Request, env: Env, url: URL): Promise<Response> {
+async function serveLatestApk(
+  request: Request,
+  env: Env,
+  url: URL,
+  ctx: ExecutionContext
+): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
   }
@@ -172,7 +183,7 @@ async function serveLatestApk(request: Request, env: Env, url: URL): Promise<Res
   const fromBucket = await serveApkFromR2(request, env, manifest.version);
   if (fromBucket) return fromBucket;
   console.warn(
-    '[apk] R2 未命中，回退到 GitHub Release 转发：client-v' + manifest.version
+    '[apk] 未命中 R2，回源 GitHub：client-v' + manifest.version
   );
 
   const headers = new Headers();
@@ -180,13 +191,59 @@ async function serveLatestApk(request: Request, env: Env, url: URL): Promise<Res
   if (range) headers.set('Range', range);
   headers.set('User-Agent', 'MoonTVPlus-Android-Updater');
 
-  const assetUrl =
-    'https://github.com/Happier-X/MoonTVPlus/releases/download/client-v' + manifest.version +
-    '/moontvplus-phone-' + manifest.version + '-release-signed.apk';
+  const assetUrl = apkAssetUrl(manifest.version);
   const upstream = await fetch(assetUrl, { method: request.method, headers, redirect: 'follow' });
   const responseHeaders = new Headers(upstream.headers);
   responseHeaders.set('Cache-Control', 'public, max-age=300');
+
+  // 回源成功就顺手把包写进 R2，下次直接命中。
+  // 不缓存 Range 请求（那是半截包）；写失败只告警，不影响本次响应。
+  if (!range && upstream.ok && env.APK_BUCKET) {
+    ctx.waitUntil(cacheApkToR2(env, manifest.version, assetUrl));
+  }
+
   return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+}
+
+function apkAssetUrl(version: string): string {
+  return (
+    'https://github.com/Happier-X/MoonTVPlus/releases/download/client-v' + version +
+    '/moontvplus-phone-' + version + '-release-signed.apk'
+  );
+}
+
+// 后台把 GitHub 的包流式写进 R2（不需要任何 token，用 Worker 自己的绑定）。
+async function cacheApkToR2(
+  env: Env,
+  version: string,
+  assetUrl: string
+): Promise<void> {
+  const bucket = env.APK_BUCKET;
+  if (!bucket) return;
+  const key = apkKeyCandidates(version)[0];
+  try {
+    if (await bucket.head(key)) return;
+    const upstream = await fetch(assetUrl, {
+      headers: { 'User-Agent': 'MoonTVPlus-Android-Updater' },
+      redirect: 'follow',
+    });
+    if (!upstream.ok || !upstream.body) {
+      console.warn('[apk] 回源失败，跳过 R2 缓存：' + upstream.status);
+      return;
+    }
+    await bucket.put(key, upstream.body, {
+      httpMetadata: {
+        contentType: upstream.headers.get('content-type') || APK_CONTENT_TYPE,
+        cacheControl: 'public, max-age=300',
+      },
+    });
+    console.log('[apk] 已写入 R2：' + key);
+  } catch (error) {
+    console.warn(
+      '[apk] 写入 R2 失败（不影响下载）：' + key,
+      error instanceof Error ? error.message : error
+    );
+  }
 }
 
 export default {
@@ -196,7 +253,7 @@ export default {
     // 站点 APK 下载：Cloudflare 静态资产单文件上限 25 MiB，这里从 Release 流式转发。
     // 保持 200/206 直出，避免 302 到 GitHub CDN —— 老版更新器只认站点和 github.com。
     if (url.pathname === '/downloads/moontvplus-phone-latest.apk') {
-      return serveLatestApk(request, env, url);
+      return serveLatestApk(request, env, url, ctx);
     }
 
     // 观影室的 Socket.IO 连接：整体交给 hub DO。

@@ -28,10 +28,9 @@ tag = "v1"
 new_sqlite_classes = ["WatchRoomHub"]
 
 # 站点 APK 的 R2 存储：国内直连下载用。
-# cloudflare-worker.ts 的 /downloads/moontvplus-phone-latest.apk 先读这里，
-# 未命中或读取失败才回退到原来的 GitHub Release 转发（状态码语义不变）。
-# 需要在 Cloudflare 侧建同名 bucket，并让 CLOUDFLARE_API_TOKEN 具备
-# Workers R2 Storage 的编辑权限，否则部署仍会成功但会打警告并继续走回退。
+# cloudflare-worker.ts 的 /downloads/moontvplus-phone-latest.apk 先读这里；
+# 未命中时照常回源 GitHub，并在后台把包流式写进本桶（不需要任何 API token，
+# 写入失败只告警），下次请求就直接从 R2 出包。
 [[r2_buckets]]
 binding = "APK_BUCKET"
 bucket_name = "moontvplus-apk"
