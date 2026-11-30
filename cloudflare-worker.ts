@@ -46,11 +46,14 @@ interface R2BucketLike {
   ): Promise<R2ObjectBodyLike | null>;
 }
 
-// R2 里的键：版本键与 GitHub Release 资产同名（Worker 只读它）。
-// 部署时还会在 R2 里放一份固定键 latest/moontvplus-phone-latest.apk，
-// 仅供运维/手动下载；Worker 不读它。
-const apkVersionedKey = (version: string) =>
-  `apk/moontvplus-phone-${version}-release-signed.apk`;
+// R2 里的候选键，按优先级读；部署时上传的是第 1 个（apk/ 前缀的版本键）
+// 与最后一个（latest/ 稳定键）。其余前缀留给手工/历史布局。
+const apkKeyCandidates = (version: string) => [
+  `apk/moontvplus-phone-${version}-release-signed.apk`,
+  `moontvplus-phone-${version}-release-signed.apk`,
+  `latest/moontvplus-phone-${version}-release-signed.apk`,
+  'latest/moontvplus-phone-latest.apk',
+];
 const APK_CONTENT_TYPE = 'application/vnd.android.package-archive';
 
 // 'full' 表示 Range 写坏了，按整包直出；'unsatisfiable' 才是 416。
@@ -94,60 +97,63 @@ async function serveApkFromR2(
   const bucket = env.APK_BUCKET;
   if (!bucket) return null;
 
-  const key = apkVersionedKey(version);
-  try {
-    const head = await bucket.head(key);
-    if (!head) return null;
+  for (const key of apkKeyCandidates(version)) {
+    try {
+      const head = await bucket.head(key);
+      if (!head) continue;
 
-    const headers = new Headers({
-      'Content-Type': head.httpMetadata?.contentType || APK_CONTENT_TYPE,
-      'Accept-Ranges': 'bytes',
-      // latest 路径的内容随版本变化，不能长缓存。
-      'Cache-Control': 'public, max-age=300',
-    });
-
-    if (request.method === 'HEAD') {
-      headers.set('Content-Length', String(head.size));
-      return new Response(null, { status: 200, headers });
-    }
-
-    const range = parseByteRange(request.headers.get('Range'), head.size);
-    if (range === 'unsatisfiable') {
-      return new Response(null, {
-        status: 416,
-        headers: {
-          'Content-Range': `bytes */${head.size}`,
-          'Accept-Ranges': 'bytes',
-          'Cache-Control': 'public, max-age=300',
-        },
+      const headers = new Headers({
+        'Content-Type': head.httpMetadata?.contentType || APK_CONTENT_TYPE,
+        'Accept-Ranges': 'bytes',
+        // latest 路径的内容随版本变化，不能长缓存。
+        'Cache-Control': 'public, max-age=300',
       });
-    }
 
-    if (range !== 'full') {
-      const length = range.end - range.start + 1;
-      const object = await bucket.get(key, {
-        range: { offset: range.start, length },
-      });
-      if (!object) return null;
-      headers.set('Content-Length', String(length));
-      headers.set(
-        'Content-Range',
-        `bytes ${range.start}-${range.end}/${head.size}`
+      if (request.method === 'HEAD') {
+        headers.set('Content-Length', String(head.size));
+        return new Response(null, { status: 200, headers });
+      }
+
+      const range = parseByteRange(request.headers.get('Range'), head.size);
+      if (range === 'unsatisfiable') {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            'Content-Range': `bytes */${head.size}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'public, max-age=300',
+          },
+        });
+      }
+
+      if (range !== 'full') {
+        const length = range.end - range.start + 1;
+        const object = await bucket.get(key, {
+          range: { offset: range.start, length },
+        });
+        if (!object) continue;
+        headers.set('Content-Length', String(length));
+        headers.set(
+          'Content-Range',
+          `bytes ${range.start}-${range.end}/${head.size}`
+        );
+        return new Response(object.body, { status: 206, headers });
+      }
+
+      const object = await bucket.get(key);
+      if (!object) continue;
+      headers.set('Content-Length', String(object.size));
+      return new Response(object.body, { status: 200, headers });
+    } catch (error) {
+      console.warn(
+        '[apk] R2 读取失败，回退到 GitHub 转发：' + key,
+        error instanceof Error ? error.message : error
       );
-      return new Response(object.body, { status: 206, headers });
+      return null;
     }
-
-    const object = await bucket.get(key);
-    if (!object) return null;
-    headers.set('Content-Length', String(object.size));
-    return new Response(object.body, { status: 200, headers });
-  } catch (error) {
-    console.warn(
-      '[apk] R2 读取失败，回退到 GitHub 转发：' + key,
-      error instanceof Error ? error.message : error
-    );
-    return null;
   }
+
+  return null;
 }
 
 async function serveLatestApk(request: Request, env: Env, url: URL): Promise<Response> {
