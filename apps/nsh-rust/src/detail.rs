@@ -83,6 +83,12 @@ pub struct Controller {
     /// Episode the user last opened from this detail page, kept across a source
     /// switch so the new source can continue the same episode.
     last_index: Signal<Option<usize>>,
+    /// `(index, position, total)` waiting for the next source to finish loading:
+    /// the picture failed, and the same episode should continue elsewhere.
+    continue_play: Signal<Option<(usize, f64, f64)>>,
+    /// Sources already attempted for this title, so an automatic switch never
+    /// returns to one that just failed.
+    pub tried: Signal<Vec<String>>,
     /// `(source, id, index)` of the source being left, consumed by the next
     /// successful `load`.
     switch_from: Signal<Option<(String, String, usize)>>,
@@ -115,6 +121,7 @@ impl Controller {
             migrate_retry: signal(None),
             generation: signal(0), request: signal(0), pending_resume: signal(None),
             last_index: signal(None), switch_from: signal(None),
+            continue_play: signal(None), tried: signal(Vec::new()),
             stills_cache: signal(None),
             comments: signal(Vec::new()), comments_more: signal(false),
             comments_loading: signal(false), comments_error: signal(String::new()),
@@ -168,6 +175,8 @@ impl Controller {
         self.page.set("detail");
         self.last_index.set(None);
         self.switch_from.set(None);
+        self.continue_play.set(None);
+        self.tried.set(Vec::new());
         self.pending_resume.set(movie.resume.clone());
         if let Some(record) = movie.resume {
             let Some((source, id)) = record.key.split_once('+').filter(|(source, id)| !source.is_empty() && !id.is_empty()) else {
@@ -281,7 +290,10 @@ impl Controller {
             let path = format!("/api/detail?source={}&id={}",
                 urlencoding::encode(&item.source), urlencoding::encode(&item.id));
             let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, true).await;
-            if this.request.get() != request || this.page.get() != "detail"
+            // A source switch started from the player must land while the
+            // player is still the page on screen.
+            if this.request.get() != request
+                || (this.page.get() != "detail" && this.page.get() != "play")
                 || this.server.get() != request_server || this.token.get() != request_token
                 || this.username.get() != request_username { return; }
             this.loading.set(false);
@@ -292,6 +304,7 @@ impl Controller {
                     if status != 200 {
                         let message = value["error"].as_str().unwrap_or("片源加载失败");
                         this.error.set(format!("{message}（HTTP {status}），请重试或换源"));
+                        this.continue_play.set(None);
                         return;
                     }
                     let mut info = this.info.get();
@@ -318,6 +331,27 @@ impl Controller {
                     this.info.set(info);
                     this.check_favorite();
                     this.enrich(request, douban_id);
+                    // An automatic source switch continues the episode that
+                    // failed instead of starting the title over.
+                    if let Some((index, position, total)) = this.continue_play.get() {
+                        this.continue_play.set(None);
+                        let count = this.info.get().episodes.len();
+                        if count > 0 {
+                            let target = index.min(count - 1);
+                            if total.is_finite() && total > 0.0 {
+                                let info = this.info.get();
+                                this.pending_resume.set(Some(History {
+                                    key: format!("{}+{}", info.source, info.id),
+                                    title: info.title.clone(), cover: info.poster.clone(),
+                                    year: info.year.clone(), index: (target + 1) as f64,
+                                    play_time: position.clamp(0.0, total), total_time: total,
+                                    save_time: 0.0, source_name: info.source_name.clone(),
+                                }));
+                            } else {
+                                this.play(target);
+                            }
+                        }
+                    }
                     // Carry the episode (and, for the same episode, the local
                     // progress) into the new source before consuming any
                     // pending continuation record.
@@ -366,6 +400,7 @@ impl Controller {
             if timeout.request.get() != request { return; }
             // A timed-out switch is retried as a plain reload of that source.
             timeout.switch_from.set(None);
+            timeout.continue_play.set(None);
             timeout.loading.set(false);
             timeout.error.set(format!("加载片源{TIMEOUT_ERROR}，或切换片源"));
         });
@@ -519,6 +554,10 @@ impl Controller {
         // A continuation record belonging to the previous source must never
         // auto-play after a switch; only progress carried by `switch_from` may.
         self.pending_resume.set(None);
+        // A source the user picked by hand starts the automatic switching
+        // over, and cancels one that was waiting for its source to load.
+        self.continue_play.set(None);
+        self.tried.set(Vec::new());
         self.switch_from.set(from);
         self.record_notice.set(String::new());
         self.migrate_retry.set(None);
@@ -604,6 +643,40 @@ impl Controller {
         if let Some(item) = self.sources.get().into_iter()
             .find(|item| item.source == info.source && item.id == info.id) { self.load(item); }
         else { self.discover(); }
+    }
+
+    /// Moves the picture to the next source of the same title that has not been
+    /// tried, keeping the episode and how far into it playback was. Returns the
+    /// new source's key and label, or why there is nowhere to go.
+    pub fn fallback(&self, index: usize, position: f64, total: f64) -> Result<(String, String), String> {
+        let info = self.info.get();
+        if info.source.is_empty() || info.id.is_empty() {
+            return Err("没有可切换的片源".to_owned());
+        }
+        let current = format!("{}+{}", info.source, info.id);
+        let mut tried = self.tried.get();
+        if !tried.iter().any(|key| key == &current) { tried.push(current.clone()); }
+        // Three switches is enough: past that the title itself is the problem,
+        // and the user should choose rather than watch us guess.
+        if tried.len() >= 4 {
+            self.tried.set(tried);
+            return Err("已自动尝试多个片源".to_owned());
+        }
+        let next = self.sources.get().into_iter().find(|item| {
+            let key = format!("{}+{}", item.source, item.id);
+            key != current && !tried.iter().any(|seen| seen == &key)
+        });
+        let Some(item) = next else {
+            self.tried.set(tried);
+            return Err("没有其他片源可换".to_owned());
+        };
+        let key = format!("{}+{}", item.source, item.id);
+        let label = c_source_label(&item);
+        tried.push(key.clone());
+        self.tried.set(tried);
+        self.continue_play.set(Some((index, position, total)));
+        self.load(item);
+        Ok((key, label))
     }
 
     fn favorite_key(info: &Info) -> String {

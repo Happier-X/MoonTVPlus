@@ -1776,14 +1776,31 @@ pub fn App() -> impl IntoElement {
                                     details.tab.set("sources");
                                     page.set("detail");
                                 }),
+                                fallback: std::rc::Rc::new({
+                                    let details = details.clone();
+                                    move |index: usize, position: f64, total: f64| {
+                                        details.fallback(index, position, total)
+                                    }
+                                }),
                             }
                         };
-                        move || playback::page(port.clone(), server.clone(), token.clone(), selection.clone(), back.clone(), playback::Actions {
-                            favorite: actions.favorite.clone(),
-                            favorite_busy: actions.favorite_busy.clone(),
-                            toggle_favorite: actions.toggle_favorite.clone(),
-                            switch_source: actions.switch_source.clone(),
-                        })
+                        // Keyed by the source and title: when the player moves to
+                        // another source, the page starts again from that one
+                        // instead of keeping the state of the source that failed.
+                        let key = {
+                            let selection = selection.clone();
+                            move || vec![format!("{}+{}",
+                                selection.get().info.source, selection.get().info.id)]
+                        };
+                        let build = {
+                            let port = port.clone(); let server = server.clone();
+                            let token = token.clone(); let selection = selection.clone();
+                            let back = back.clone(); let actions = actions.clone();
+                            move |_: ReadSignal<String>, _| playback::page(
+                                port.clone(), server.clone(), token.clone(),
+                                selection.clone(), back.clone(), actions.clone())
+                        };
+                        move || each(key.clone(), |key: &String| key.clone(), build.clone())
                     },
                 )),
         )

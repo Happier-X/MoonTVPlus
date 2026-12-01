@@ -5,16 +5,20 @@ use detail::Selection;
 /// What the page offers besides playing. The detail page owns both: it holds
 /// the favorite state of the source being played, and the list of sources this
 /// title is available from.
+#[derive(Clone)]
 pub struct Actions {
     pub favorite: Signal<bool>,
     pub favorite_busy: Signal<bool>,
     pub toggle_favorite: std::rc::Rc<dyn Fn()>,
     /// Leaves the page for the source list, as the web player's「换源」does.
     pub switch_source: std::rc::Rc<dyn Fn()>,
+    /// Plays the same episode from another source after one fails; returns the
+    /// new source's key and label, or why there is nowhere to go.
+    pub fallback: std::rc::Rc<dyn Fn(usize, f64, f64) -> Result<(String, String), String>>,
 }
 
 pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static, actions: Actions) -> impl IntoElement {
-    let Actions { favorite, favorite_busy, toggle_favorite, switch_source } = actions;
+    let Actions { favorite, favorite_busy, toggle_favorite, switch_source, fallback } = actions;
     // Two faces, two owners: the error panel and the column below the picture.
     let switch_for_error = switch_source.clone();
     let switch_for_page = switch_source;
@@ -595,7 +599,25 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     std::mem::forget(task);
                 }
             })
-            .on_error({ let valid = valid.clone(); let error = error.clone(); move |message: &str| { if valid() { error.set(if message.is_empty() { "播放失败".to_owned() } else { message.to_owned() }); } } })
+            .on_error({ let valid = valid.clone(); let error = error.clone(); let notice = notice.clone();
+                let selection = selection.clone(); let position = position.clone();
+                let duration = duration.clone(); let fallback = fallback.clone();
+                move |message: &str| {
+                    if !valid() { return; }
+                    let text = if message.is_empty() { "播放失败".to_owned() } else { message.to_owned() };
+                    // The web tries another source before telling anyone the
+                    // picture will not play; so does this.
+                    let selected = selection.get();
+                    match fallback(selected.index, position.get(), duration.get()) {
+                        Ok((_, label)) => {
+                            error.set(String::new());
+                            notice.set(format!("{text}，正在改播「{label}」"));
+                        }
+                        Err(reason) => {
+                            error.set(if reason.is_empty() { text } else { format!("{text}（{reason}）") });
+                        }
+                    }
+                } })
             }
         }))
         // Brightness is a black veil over the picture, as the web player dims
