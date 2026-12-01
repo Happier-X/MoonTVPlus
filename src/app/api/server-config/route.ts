@@ -47,6 +47,7 @@ export async function GET(request: NextRequest) {
       WatchRoom: watchRoomConfig,
       EnableOfflineDownload: process.env.NEXT_PUBLIC_ENABLE_OFFLINE_DOWNLOAD === 'true',
       DanmakuAutoLoadDefault: true,
+      EnableComments: false,
       LiveEnabled: liveEnabled,
       WebLiveEnabled: webLiveEnabled,
       EnableTelegramLogin: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_BOT_USERNAME && process.env.TELEGRAM_LOGIN_ENABLED !== 'false'),
@@ -79,6 +80,8 @@ export async function GET(request: NextRequest) {
     ),
     TelegramBotUsername: config.TelegramConfig?.botUsername || process.env.TELEGRAM_BOT_USERNAME || '',
     DanmakuAutoLoadDefault: config.SiteConfig.DanmakuAutoLoadDefault !== false,
+    // The clients hide 豆瓣短评 and 相关推荐 when this is off, as the web does.
+    EnableComments: config.SiteConfig.EnableComments === true,
     LiveEnabled: liveEnabled,
     WebLiveEnabled: webLiveEnabled,
     loginBackgroundImage: config.ThemeConfig?.loginBackgroundImage || '',
