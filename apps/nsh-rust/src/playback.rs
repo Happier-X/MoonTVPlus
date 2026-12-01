@@ -4,6 +4,9 @@ use detail::Selection;
 
 pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static) -> impl IntoElement {
     let paused = signal(false);
+    // Landscape is the player's own full screen: a phone in a rotation lock
+    // still turns when asked, and back leaves it before leaving the page.
+    let landscape = signal(false);
     let initial = selection.get();
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     nsh_core::element::reactive::cleanup({
@@ -420,8 +423,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let save = save_progress.clone();
             let back = back.clone();
             let controls = controls_visible.clone();
+            let landscape = landscape.clone();
             move || {
-                if controls.get() { controls.set(false); } else { save(true); back(); }
+                if controls.get() {
+                    controls.set(false);
+                } else if landscape.get() {
+                    // Back out of full screen before leaving the episode.
+                    landscape.set(false);
+                } else {
+                    save(true);
+                    back();
+                }
             }
         })
         .child(
@@ -430,6 +442,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             view().size_full().relative().bg(rgba(0x000000FF))
                 // The picture is on screen: the system must not sleep it.
                 .child(super::keep_awake::element())
+                .child(super::orientation::element(landscape.clone()))
                 .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
             let save_progress = save_progress.clone(); let current_instance = current_instance.clone();
             move |attempt: ReadSignal<u64>, _| {
@@ -798,13 +811,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             move || format!("{} / {}", time(position.get()), time(duration.get())) })
                             .text_color(rgba(0xFFFFFFFF))
                     }))
+                    // 24 dp stays the touch area; the line itself is thin, as a
+                    // player's is, and only the knob is visible.
                     .child(view().relative().h(px(24.0))
-                        .child(view().absolute().inset_0().h(px(24.0)).rounded(px(3.0)).bg(rgba(0xFFFFFF3D))
-                            .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0)))
-                        .child(view().absolute().left_0().top_0().h(px(24.0)).rounded(px(3.0)).bg(BRAND)
-                            .w(move || px(bar_width.get() * ratio(position.get(), duration.get()))))
-                        .child(view().absolute().top_0().h(px(24.0)).w(px(14.0)).rounded(px(3.0)).bg(rgba(0xFFFFFFFF))
-                            .left(move || px((bar_width.get() * ratio(position.get(), duration.get()) - 7.0).max(0.0))))
+                        .child(view().absolute().inset_0().items_center()
+                            .child(view().relative().w_full().h(px(4.0)).rounded(px(2.0)).bg(rgba(0xFFFFFF3D))
+                                .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0))
+                                .child(view().absolute().left_0().top_0().h(px(4.0)).rounded(px(2.0)).bg(BRAND)
+                                    .w(move || px(bar_width.get() * ratio(position.get(), duration.get()))))
+                                .child(view().absolute().top(px(-4.0)).h(px(12.0)).w(px(12.0)).rounded(px(6.0)).bg(rgba(0xFFFFFFFF))
+                                    .left(move || px((bar_width.get() * ratio(position.get(), duration.get()) - 6.0).max(0.0))))))
                         .on_press_down({ let drag_start = drag_start.clone(); let dragging = dragging_d.clone();
                             move |event: &nsh_core::PressEvent| {
                                 drag_start.set(event.position.x.0);
@@ -833,6 +849,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             }
                         }))
                     .child(view().flex_row().items_center().gap_3()
+                        .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
+                            .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = bar_poke.clone(); move || {
+                                let selected = selection.get();
+                                if selected.index > 0 { switch(selected.index - 1); }
+                                poke();
+                            }})
+                            .child(image(super::ICON_PREV).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                         .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
                             .on_press({ let paused = paused.clone(); let save = save_progress.clone(); let poke = pause_poke.clone(); move || {
                                 let next = !paused.get();
@@ -878,7 +901,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                 panel.set(if open { "" } else { "episodes" });
                                 poke();
                             }})
-                            .child(text("选集").text_color(rgba(0xFFFFFFFF))))))
+                            .child(text("选集").text_color(rgba(0xFFFFFFFF)))))
+                        .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
+                            .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
+                                landscape.set(!landscape.get());
+                                poke();
+                            }})
+                            .child(when({ let landscape = landscape.clone(); move || landscape.get() },
+                                || image(super::ICON_FULLSCREEN_EXIT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
+                            .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
+                                || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))))
                 // One panel at a time, above the bar.
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "speed" }, move || {
                     let rates = rate_e.clone(); let probe = rate_probe_e.clone(); let failures = rate_failures_e.clone();

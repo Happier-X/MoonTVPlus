@@ -7,6 +7,7 @@ mod install;
 mod keep_awake;
 mod library;
 mod notifications;
+mod orientation;
 mod playback;
 mod proxy;
 mod search;
@@ -31,6 +32,7 @@ const DEFAULT_SERVER: &str = "https://tv.370125.xyz";
 #[nsh_core::element::native_components(android)]
 fn android_components(components: &nsh::Components) {
     components.register("keep-awake", keep_awake::factory());
+    components.register("orientation", orientation::factory());
 }
 
 /// Runs `future` as a background task that no page owns.
@@ -129,6 +131,9 @@ const ICON_PLAY: ImageAsset = asset!("icons/play.svg");
 const ICON_PAUSE: ImageAsset = asset!("icons/pause.svg");
 const ICON_NEXT: ImageAsset = asset!("icons/next.svg");
 const ICON_BACK: ImageAsset = asset!("icons/back.svg");
+const ICON_PREV: ImageAsset = asset!("icons/prev.svg");
+const ICON_FULLSCREEN: ImageAsset = asset!("icons/fullscreen.svg");
+const ICON_FULLSCREEN_EXIT: ImageAsset = asset!("icons/fullscreen_exit.svg");
 
 /// The web layout is drawn for 390dp; each screen scales from that.
 const BASE_WIDTH: f32 = 390.0;
