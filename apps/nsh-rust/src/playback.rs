@@ -64,6 +64,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let loaded = signal(false);
     // 跳过片头片尾: the site keeps an intro offset and a negative outro offset
     // per title, and the web player honours them while it plays.
+    let skip_on = signal(false);
     let skip_intro = signal(0.0_f64);
     let skip_outro = signal(0.0_f64);
     let intro_skipped = signal(false);
@@ -72,6 +73,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         let server = server.clone(); let token = token.clone();
         let valid = current_instance.clone();
         let intro = skip_intro.clone(); let outro = skip_outro.clone();
+        let switch_on = skip_on.clone();
         let source = initial.info.source.clone(); let id = initial.info.id.clone();
         if !source.is_empty() && !id.is_empty() {
             bg_bounded(async move {
@@ -81,8 +83,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 if !valid() { return; }
                 let Ok((200, body, _)) = result else { return; };
                 let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else { return; };
+                let on = value["enable"].as_bool().unwrap_or(false);
+                switch_on.set(on);
                 // Offsets only mean something with the switch on, as on the web.
-                if !value["enable"].as_bool().unwrap_or(false) { return; }
+                if !on { return; }
                 intro.set(value["intro_time"].as_f64().unwrap_or(0.0).max(0.0));
                 outro.set(value["outro_time"].as_f64().unwrap_or(0.0).min(0.0));
             }, || {});
@@ -358,6 +362,41 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             std::mem::forget(task);
         }
     };
+    // 跳过片头片尾 lives on the site per title, so the app writes the same
+    // document the web player does.
+    let save_skip = {
+        let server = server.clone(); let token = token.clone(); let selection = selection.clone();
+        let on = skip_on.clone(); let intro = skip_intro.clone(); let outro = skip_outro.clone();
+        let intro_done = intro_skipped.clone(); let outro_done = outro_skipped.clone();
+        let notice = notice.clone(); let flash = flash.clone();
+        std::rc::Rc::new(move |enable: bool, intro_seconds: f64, outro_seconds: f64| {
+            let selected = selection.get();
+            if selected.info.source.is_empty() || selected.info.id.is_empty() { return; }
+            let key = format!("{}+{}", selected.info.source, selected.info.id);
+            on.set(enable);
+            intro.set(intro_seconds);
+            outro.set(outro_seconds);
+            intro_done.set(false);
+            outro_done.set(false);
+            flash(if enable { "片头片尾设置已保存".to_owned() } else { "已关闭跳过片头片尾".to_owned() });
+            let body = serde_json::json!({ "key": key, "config": {
+                "enable": enable, "intro_time": intro_seconds, "outro_time": outro_seconds,
+            }}).to_string();
+            let server = server.clone(); let token = token.clone(); let notice = notice.clone();
+            bg_bounded(async move {
+                match api(&server.get(), &token.get(), "/api/skipconfigs", "POST", Some(body), true).await {
+                    Ok((200..=299, _, _)) => {}
+                    _ => notice.set("片头片尾设置未保存".to_owned()),
+                }
+            }, || {});
+        })
+    };
+    let skip_panel = save_skip.clone();
+    let skip_on_panel = skip_on.clone();
+    let skip_intro_panel = skip_intro.clone();
+    let skip_outro_panel = skip_outro.clone();
+    let skip_position_panel = position.clone();
+    let skip_duration_panel = duration.clone();
     let switch_notice = save_notice.clone();
     let switch_snapshot = last_save.clone();
     let switch_selection = selection.clone();
@@ -1029,6 +1068,36 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             move || format!("{} / {}", time(position.get()), time(duration.get())) })
                             .text_size(px(12.0)).text_color(rgba(0xFFFFFFB3)))
                         .child(view().flex_1())
+                        .child(when({ let landscape = landscape.clone(); move || landscape.get() }, {
+                            let position = position.clone(); let duration = duration.clone();
+                            let target = seek_target.clone(); let issued = seek_issued.clone();
+                            let save = save_progress.clone(); let flash = flash.clone();
+                            let poke = bar_poke.clone(); let handle = active_handle.clone();
+                            let manual = manual_seek.clone();
+                            move || {
+                            // Fresh faces each build: the press handler takes them.
+                            let position = position.clone(); let duration = duration.clone();
+                            let target = target.clone(); let issued = issued.clone();
+                            let save = save.clone(); let flash = flash.clone();
+                            let poke = poke.clone(); let handle = handle.clone();
+                            let manual = manual.clone();
+                            view().px_2().py_2()
+                                .on_press(move || {
+                                    let total = duration.get();
+                                    let now = target.get().unwrap_or(position.get());
+                                    let next = if total.is_finite() && total > 0.0 {
+                                        (now + 90.0).min((total - 0.5).max(now))
+                                    } else { now + 90.0 };
+                                    if next <= now + 0.5 { return; }
+                                    manual.set(true);
+                                    target.set(Some(next)); issued.set(true);
+                                    handle.get().seek(next); position.set(next); save(true);
+                                    flash("快进 90 秒".to_owned());
+                                    poke();
+                                })
+                                .child(text("+90s").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                            }
+                        }))
                         .child(view().px_2().py_2()
                             .on_press({ let panel = panel_d.clone(); let poke = speed_poke.clone(); move || {
                                 let open = panel.get() == "speed";
@@ -1115,7 +1184,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             }
                         ))
                 }))
-                .child(when({ let panel = panel_d.clone(); move || panel.get() == "episodes" }, move || {
+                .child(when({ let panel = panel_d.clone(); move || panel.get() == "episodes" }, {
+                    let skip = skip_panel.clone();
+                    let skip_on_face = skip_on_panel.clone();
+                    let skip_intro_face = skip_intro_panel.clone();
+                    let skip_outro_face = skip_outro_panel.clone();
+                    let skip_position = skip_position_panel.clone();
+                    let skip_duration = skip_duration_panel.clone();
+                    move || {
                     let selection = selection_d.clone();
                     let switch = switch_episode_d.clone();
                     let panel = panel_d.clone();
@@ -1144,6 +1220,55 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                     .child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
                             }
                         ))))
+                        // 跳过片头片尾, marked where the picture is now.
+                        .child(view().flex_col().gap_2().pt_2()
+                            .child(text({
+                                let intro = skip_intro_face.clone(); let outro = skip_outro_face.clone();
+                                move || format!("片头 {}   片尾 {}", time(intro.get()), time(-outro.get()))
+                            }).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6)))
+                            .child(view().flex_row().flex_wrap().gap_2()
+                                .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                                    .on_press({
+                                        let skip = skip.clone(); let position = skip_position.clone();
+                                        let outro = skip_outro_face.clone();
+                                        move || {
+                                            let now = position.get();
+                                            if now < 1.0 { return; }
+                                            skip(true, now, outro.get());
+                                        }
+                                    })
+                                    .child(text("设为片头").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
+                                .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                                    .on_press({
+                                        let skip = skip.clone(); let position = skip_position.clone();
+                                        let duration = skip_duration.clone(); let intro = skip_intro_face.clone();
+                                        move || {
+                                            let total = duration.get();
+                                            let now = position.get();
+                                            if !total.is_finite() || total <= 0.0 || now <= 0.0 { return; }
+                                            let tail = (total - now).max(0.0);
+                                            if tail < 1.0 { return; }
+                                            skip(true, intro.get(), -tail);
+                                        }
+                                    })
+                                    .child(text("设为片尾").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
+                                .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                                    .on_press({
+                                        let skip = skip.clone(); let on = skip_on_face.clone();
+                                        let intro = skip_intro_face.clone(); let outro = skip_outro_face.clone();
+                                        move || skip(!on.get(), intro.get(), outro.get())
+                                    })
+                                    .child(text({
+                                        let on = skip_on_face.clone();
+                                        move || if on.get() { "关闭跳过" } else { "开启跳过" }
+                                    }).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
+                                .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1A))
+                                    .on_press({
+                                        let skip = skip.clone();
+                                        move || skip(false, 0.0, 0.0)
+                                    })
+                                    .child(text("清除").text_size(px(12.0)).text_color(rgba(0xFFFFFFB3))))))
+                    }
                 }))
             }
         }))
