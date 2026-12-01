@@ -732,7 +732,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let speed_poke = poke.clone();
             view().absolute().inset_0().flex_col().p_safe_area()
                 // The top bar carries the way out and what is playing.
-                .child(view().flex_row().items_center().gap_3().px_3().py_2().bg(rgba(0x00000080))
+                .child(view().flex_row().items_center().gap_3().px_3().py_2()
+                    .bg_linear(deg(180.0))
+                    .gradient_from(rgba(0x000000E6))
+                    .gradient_to(rgba(0x00000000))
                     .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
                         .on_press({
                             let save = save_top.clone();
@@ -740,10 +743,12 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             move || { save(true); back(); }
                         })
                         .child(image(super::ICON_BACK).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
-                    .child(text({ let selection = selection.clone(); move || {
-                        let item = selection.get();
-                        format!("{} · 第 {} 集", item.info.title, item.index + 1)
-                    }}).flex_1().text_color(rgba(0xFFFFFFE6))))
+                    .child(view().flex_1().flex_col()
+                        .child(text({ let selection = selection.clone(); move || selection.get().info.title })
+                            .text_size(px(15.0)).text_color(rgba(0xFFFFFFFF)))
+                        .child(text({ let selection = selection.clone(); move || {
+                            format!("第 {} 集", selection.get().index + 1)
+                        }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6)))))
                 // The picture itself: a tap shows and hides, and whatever a
                 // gesture just changed is said here, centred, for a moment.
                 .child(view().flex_1().flex_col().items_center().justify_center().gap_3()
@@ -803,7 +808,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     })))
                 // The bar under the picture: how far along it is, then the
                 // controls that change how it plays.
-                .child(view().flex_col().gap_2().px_3().pb_2().pt_1().bg(rgba(0x000000B3))
+                .child(view().flex_col().gap_2().px_3().pb_2().pt_2()
+                    .bg_linear(deg(0.0))
+                    .gradient_from(rgba(0x00000000))
+                    .gradient_to(rgba(0x000000E6))
                     .child(when({ let dragging = dragging_d.clone(); move || dragging.get() }, move || {
                         let position = position_e.clone();
                         let duration = duration_e.clone();
@@ -877,16 +885,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             .child(image(super::ICON_NEXT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                         .child(text({ let position = position.clone(); let duration = duration.clone();
                             move || format!("{} / {}", time(position.get()), time(duration.get())) })
-                            .text_color(rgba(0xFFFFFFCC)))
+                            .text_size(px(12.0)).text_color(rgba(0xFFFFFFB3)))
                         .child(view().flex_1())
-                        .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
+                        .child(view().px_2().py_2()
                             .on_press({ let panel = panel_d.clone(); let poke = speed_poke.clone(); move || {
                                 let open = panel.get() == "speed";
                                 panel.set(if open { "" } else { "speed" });
                                 poke();
                             }})
-                            .child(text({ let rates = rate_e.clone(); move || format!("{}x", rates.get()) }).text_color(rgba(0xFFFFFFFF))))
-                        .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
+                            .child(text({ let rates = rate_e.clone(); move || format!("{}x", rates.get()) })
+                                .text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
+                        .child(view().px_2().py_2()
                             .on_press({ let panel = panel_d.clone(); let poke = bar_poke.clone(); move || {
                                 let open = panel.get() == "quality";
                                 panel.set(if open { "" } else { "quality" });
@@ -894,14 +903,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             }})
                             .child(text({ let qualities = qualities_e.clone(); let current = quality_e.clone(); move || {
                                 qualities.get().get(current.get()).cloned().unwrap_or_else(|| "自动".to_owned())
-                            }}).text_color(rgba(0xFFFFFFFF))))
-                        .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
+                            }}).text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
+                        .child(view().px_2().py_2()
                             .on_press({ let panel = panel_d.clone(); let poke = bar_poke.clone(); move || {
                                 let open = panel.get() == "episodes";
                                 panel.set(if open { "" } else { "episodes" });
                                 poke();
                             }})
-                            .child(text("选集").text_color(rgba(0xFFFFFFFF)))))
+                            .child(text("选集").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))))
                         .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
                             .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
                                 landscape.set(!landscape.get());
