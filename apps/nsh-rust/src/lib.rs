@@ -659,6 +659,7 @@ pub fn App() -> impl IntoElement {
         history.clone(),
         rows.clone(),
         confirm.clone(),
+        message.clone(),
     );
     let notifications = notifications::Controller::new(server.clone(), token.clone(), page.clone());
     let update_notice = signal(String::new());
@@ -1687,6 +1688,42 @@ pub fn App() -> impl IntoElement {
                 .child(when(
                     {
                         let page = page.clone();
+                        move || page.get() == "password"
+                    },
+                    {
+                        let library = library.clone();
+                        let scale = scale.clone();
+                        let page = page.clone();
+                        move || {
+                            let back = {
+                                let page = page.clone();
+                                move || page.set("me")
+                            };
+                            library::password_page(library.clone(), back, scale.get())
+                        }
+                    },
+                ))
+                .child(when(
+                    {
+                        let page = page.clone();
+                        move || page.get() == "devices"
+                    },
+                    {
+                        let library = library.clone();
+                        let scale = scale.clone();
+                        let page = page.clone();
+                        move || {
+                            let back = {
+                                let page = page.clone();
+                                move || page.set("me")
+                            };
+                            library::devices_page(library.clone(), back, scale.get())
+                        }
+                    },
+                ))
+                .child(when(
+                    {
+                        let page = page.clone();
                         move || page.get() == "favorites"
                     },
                     {
@@ -1846,6 +1883,10 @@ pub fn App() -> impl IntoElement {
                         "favorites" => library.clear_favorites(),
                         "records" => library.clear_records(),
                         "logout" => logout(),
+                        "logout_all" => {
+                            library.logout_all();
+                            logout();
+                        }
                         _ => {}
                     }
                     kind.set("");
@@ -2116,6 +2157,7 @@ fn confirm_dialog(
                     "favorites" => "确定清空全部收藏？",
                     "records" => "确定清空全部播放记录？",
                     "logout" => "确定退出登录？",
+                    "logout_all" => "确定在所有设备上退出登录？",
                     _ => "",
                 };
                 let sc = scale.get();

@@ -94,6 +94,19 @@ pub struct Controller {
     pub confirm: Signal<&'static str>,
     /// Page the favorites/history screens were opened from.
     pub origin: Signal<&'static str>,
+    // 修改密码
+    pub new_password: Signal<String>,
+    pub repeat_password: Signal<String>,
+    pub password_busy: Signal<bool>,
+    pub password_error: Signal<String>,
+    // 登录设备
+    pub devices: Signal<Vec<Device>>,
+    pub devices_loading: Signal<bool>,
+    pub devices_error: Signal<String>,
+    /// Token id being revoked, so that row alone shows the wait.
+    pub revoking: Signal<String>,
+    /// The app-wide toast.
+    message: Signal<String>,
     server: Signal<String>,
     token: Signal<String>,
     username: Signal<String>,
@@ -114,6 +127,7 @@ impl Controller {
         home_history: Signal<Vec<History>>,
         home_rows: Signal<Vec<Row>>,
         confirm: Signal<&'static str>,
+        message: Signal<String>,
     ) -> Self {
         Self {
             favorites: signal(Vec::new()),
@@ -124,6 +138,15 @@ impl Controller {
             records_error: signal(String::new()),
             clearing: signal(false),
             confirm,
+            new_password: signal(String::new()),
+            repeat_password: signal(String::new()),
+            password_busy: signal(false),
+            password_error: signal(String::new()),
+            devices: signal(Vec::new()),
+            devices_loading: signal(false),
+            devices_error: signal(String::new()),
+            revoking: signal(String::new()),
+            message,
             origin: signal("home"),
             server,
             token,
@@ -178,9 +201,161 @@ impl Controller {
         self.records_error.set(String::new());
         self.confirm.set("");
         self.origin.set("home");
+        self.new_password.set(String::new());
+        self.repeat_password.set(String::new());
+        self.password_error.set(String::new());
+        self.devices.set(Vec::new());
+        self.devices_error.set(String::new());
+        self.revoking.set(String::new());
         self.home_history.set(Vec::new());
         self.home_rows
             .set(self.home_rows.get().into_iter().filter(|row| row.kind != "history").collect());
+    }
+
+    pub fn open_password(&self) {
+        self.page.set("password");
+        self.confirm.set("");
+        self.new_password.set(String::new());
+        self.repeat_password.set(String::new());
+        self.password_error.set(String::new());
+    }
+
+    /// `POST /api/change-password { newPassword }`. The site signs every other
+    /// device of this account out on success, so the app says so.
+    pub fn submit_password(&self) {
+        if self.password_busy.get() {
+            return;
+        }
+        let password = self.new_password.get();
+        let repeat = self.repeat_password.get();
+        if password.len() < 6 {
+            self.password_error.set("新密码至少 6 位".to_owned());
+            return;
+        }
+        if password != repeat {
+            self.password_error.set("两次输入的新密码不一致".to_owned());
+            return;
+        }
+        self.password_error.set(String::new());
+        self.password_busy.set(true);
+        let this = self.clone();
+        bg_bounded(async move {
+            let body = serde_json::json!({ "newPassword": password }).to_string();
+            let result = api(
+                &this.server.get(),
+                &this.token.get(),
+                "/api/change-password",
+                "POST",
+                Some(body),
+                true,
+            )
+            .await;
+            this.password_busy.set(false);
+            match result {
+                Ok((200..=299, _, next)) => {
+                    this.accept_token(next);
+                    this.new_password.set(String::new());
+                    this.repeat_password.set(String::new());
+                    this.page.set("me");
+                    this.message.set("密码已修改，其他设备已退出登录".to_owned());
+                }
+                Ok((status, body, _)) => {
+                    let reason = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| {
+                            value.get("error").and_then(|it| it.as_str()).map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| format!("修改失败（HTTP {status}）"));
+                    this.password_error.set(reason);
+                }
+                Err(_) => this.password_error.set("网络异常，请稍后重试".to_owned()),
+            }
+        }, || {});
+    }
+
+    pub fn open_devices(&self) {
+        self.page.set("devices");
+        self.confirm.set("");
+        self.devices.set(Vec::new());
+        self.load_devices();
+    }
+
+    /// `GET /api/auth/devices`.
+    pub fn load_devices(&self) {
+        if self.devices_loading.get() {
+            return;
+        }
+        self.devices_loading.set(true);
+        self.devices_error.set(String::new());
+        let this = self.clone();
+        bg_bounded(async move {
+            let result = api(
+                &this.server.get(),
+                &this.token.get(),
+                "/api/auth/devices",
+                "GET",
+                None,
+                true,
+            )
+            .await;
+            this.devices_loading.set(false);
+            match result {
+                Ok((200, body, next)) => {
+                    this.accept_token(next);
+                    this.devices.set(parse_devices(&body));
+                }
+                Ok((401, _, _)) => this.devices_error.set("登录已过期，请重新登录".to_owned()),
+                Ok((status, _, _)) => this.devices_error.set(format!("加载失败（HTTP {status}）")),
+                Err(_) => this.devices_error.set("网络异常，请稍后重试".to_owned()),
+            }
+        }, || {});
+    }
+
+    /// `DELETE /api/auth/devices { tokenId }`.
+    pub fn revoke_device(&self, token_id: String) {
+        if !self.revoking.get().is_empty() {
+            return;
+        }
+        self.revoking.set(token_id.clone());
+        let this = self.clone();
+        bg_bounded(async move {
+            let body = serde_json::json!({ "tokenId": token_id }).to_string();
+            let result = api(
+                &this.server.get(),
+                &this.token.get(),
+                "/api/auth/devices",
+                "DELETE",
+                Some(body),
+                true,
+            )
+            .await;
+            this.revoking.set(String::new());
+            match result {
+                Ok((200..=299, _, next)) => {
+                    this.accept_token(next);
+                    this.load_devices();
+                }
+                Ok((status, _, _)) => this.devices_error.set(format!("撤销失败（HTTP {status}）")),
+                Err(_) => this.devices_error.set("网络异常，请稍后重试".to_owned()),
+            }
+        }, || {});
+    }
+
+    /// `POST /api/auth/devices` signs every device out; the caller then drops
+    /// this session locally.
+    pub fn logout_all(&self) {
+        let this = self.clone();
+        bg_bounded(async move {
+            let _ = api(
+                &this.server.get(),
+                &this.token.get(),
+                "/api/auth/devices",
+                "POST",
+                None,
+                true,
+            )
+            .await;
+        }, || {});
     }
 
     fn remember_origin(&self) {
@@ -512,6 +687,65 @@ impl Controller {
 
 /// Favorites keyed `source+id`, newest first; the matching play record adds
 /// the episode number the web list shows.
+/// One signed-in device, from `/api/auth/devices`.
+#[derive(Clone, PartialEq, Default)]
+pub struct Device {
+    pub token_id: String,
+    pub info: String,
+    /// Milliseconds since the epoch.
+    pub last_used: i64,
+    pub current: bool,
+}
+
+/// `{ devices: [{ tokenId, deviceInfo, lastUsed, isCurrent }] }`.
+fn parse_devices(body: &str) -> Vec<Device> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(items) = value.get("devices").and_then(|it| it.as_array()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let token_id = item.get("tokenId").and_then(|it| it.as_str())?.trim().to_owned();
+            if token_id.is_empty() {
+                return None;
+            }
+            let info = item
+                .get("deviceInfo")
+                .and_then(|it| it.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            Some(Device {
+                token_id,
+                info: if info.is_empty() { "未知设备".to_owned() } else { info },
+                last_used: item.get("lastUsed").and_then(|it| it.as_i64()).unwrap_or(0),
+                current: item.get("isCurrent").and_then(|it| it.as_bool()).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// "刚刚使用 / 3 小时前使用 / 2 天前使用" for a device.
+fn device_when(last_used: i64) -> String {
+    if last_used <= 0 {
+        return String::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|it| it.as_millis() as i64)
+        .unwrap_or(0);
+    let minutes = (now - last_used).max(0) / 60_000;
+    match minutes {
+        0 => "刚刚使用".to_owned(),
+        m if m < 60 => format!("{m} 分钟前使用"),
+        m if m < 60 * 24 => format!("{} 小时前使用", m / 60),
+        m => format!("{} 天前使用", m / (60 * 24)),
+    }
+}
+
 fn parse_favorites(favorites: &str, records: &str) -> Vec<FavoriteItem> {
     let Ok(json) = serde_json::from_str::<serde_json::Value>(favorites) else {
         return Vec::new();
@@ -1174,6 +1408,20 @@ pub fn me_page(
                 },
                 scale,
             ))
+            .child(action_row("修改密码", String::new, {
+                let c = controller.clone();
+                move || c.open_password()
+            }, scale))
+            .child(action_row("登录设备", {
+                let c = controller.clone();
+                move || match c.devices.get().len() {
+                    0 => "查看".to_owned(),
+                    n => format!("{n} 台"),
+                }
+            }, {
+                let c = controller.clone();
+                move || c.open_devices()
+            }, scale))
             .child(section_title("内容", scale))
             .child(me_entry(
                 ICON_LIST,
@@ -1310,6 +1558,259 @@ fn section_title(title: &'static str, scale: f32) -> impl IntoElement {
         .pt(px(8.0 * scale))
         .text_size(px(12.0 * scale))
         .text_color(move || theme().muted_foreground)
+}
+
+/// 修改密码, the site's own account page in miniature.
+pub fn password_page(
+    controller: Controller,
+    back: impl Fn() + Clone + 'static,
+    scale: f32,
+) -> impl IntoElement {
+    let c = controller;
+    let typing = c.clone();
+    let repeating = c.clone();
+    let submit = c.clone();
+    scroll().flex_1().child(
+        view()
+            .gap(px(10.0 * scale))
+            .pb(px(24.0 * scale))
+            .child(page_header("修改密码", back, scale))
+            .child(
+                text("修改后，其他已登录设备和网页会被退出登录。")
+                    .mx(px(16.0 * scale))
+                    .text_size(px(12.0 * scale))
+                    .text_color(move || theme().muted_foreground),
+            )
+            .child(
+                view()
+                    .mx(px(16.0 * scale))
+                    .p(px(12.0 * scale))
+                    .rounded(px(10.0 * scale))
+                    .bg(move || theme().muted)
+                    .child(
+                        input()
+                            .value({
+                                let c = typing.clone();
+                                move || c.new_password.get()
+                            })
+                            .masked(true)
+                            .on_change({
+                                let c = typing.clone();
+                                move |value: &str| c.new_password.set(value.to_owned())
+                            })
+                            .placeholder("新密码，至少 6 位"),
+                    ),
+            )
+            .child(
+                view()
+                    .mx(px(16.0 * scale))
+                    .p(px(12.0 * scale))
+                    .rounded(px(10.0 * scale))
+                    .bg(move || theme().muted)
+                    .child(
+                        input()
+                            .value({
+                                let c = repeating.clone();
+                                move || c.repeat_password.get()
+                            })
+                            .masked(true)
+                            .on_change({
+                                let c = repeating.clone();
+                                move |value: &str| c.repeat_password.set(value.to_owned())
+                            })
+                            .placeholder("再次输入新密码"),
+                    ),
+            )
+            .child(
+                text({
+                    let c = c.clone();
+                    move || c.password_error.get()
+                })
+                .mx(px(16.0 * scale))
+                .text_size(px(12.0 * scale))
+                .text_color(rgb(0xCC2222)),
+            )
+            .child(
+                view()
+                    .mx(px(16.0 * scale))
+                    .py(px(12.0 * scale))
+                    .rounded(px(10.0 * scale))
+                    .items_center()
+                    .bg({
+                        let c = c.clone();
+                        move || if c.password_busy.get() { theme().border } else { BRAND }
+                    })
+                    .on_press(move || submit.submit_password())
+                    .child(
+                        text({
+                            let c = c.clone();
+                            move || if c.password_busy.get() { "保存中…".to_owned() } else { "保存新密码".to_owned() }
+                        })
+                        .text_size(px(15.0 * scale))
+                        .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff)),
+                    ),
+            ),
+    )
+}
+
+/// 登录设备: every signed-in device of this account, each one revocable.
+pub fn devices_page(
+    controller: Controller,
+    back: impl Fn() + Clone + 'static,
+    scale: f32,
+) -> impl IntoElement {
+    let c = controller;
+    let list = c.clone();
+    let retry = c.clone();
+    let empty = c.clone();
+    let all = c.clone();
+    scroll().flex_1().child(
+        view()
+            .gap(px(10.0 * scale))
+            .pb(px(24.0 * scale))
+            .child(page_header("登录设备", back, scale))
+            .child(when(
+                {
+                    let c = c.clone();
+                    move || c.devices_loading.get() && c.devices.get().is_empty()
+                },
+                {
+                    let scale = scale;
+                    move || state_note(|| "加载中…".to_owned(), scale)
+                },
+            ))
+            .child(when(
+                {
+                    let c = c.clone();
+                    move || !c.devices_error.get().is_empty()
+                },
+                {
+                    let retry = retry;
+                    move || {
+                        view()
+                            .items_center()
+                            .gap(px(10.0 * scale))
+                            .child(
+                                text({
+                                    let c = retry.clone();
+                                    move || c.devices_error.get()
+                                })
+                                .text_size(px(12.0 * scale))
+                                .text_color(rgb(0xCC2222)),
+                            )
+                            .child(retry_button({
+                                let c = retry.clone();
+                                move || c.load_devices()
+                            }, scale))
+                    }
+                },
+            ))
+            .child(
+                view()
+                    .gap(px(8.0 * scale))
+                    .child(each(
+                        {
+                            let list = list.clone();
+                            move || list.devices.get()
+                        },
+                        |device: &Device| device.token_id.clone(),
+                        {
+                            let rows = c.clone();
+                            move |item: ReadSignal<Device>, _| {
+                                let revoke = rows.clone();
+                                let device = item.get();
+                                let when = device_when(device.last_used);
+                                let busy = !device.current && device.token_id == rows.revoking.get();
+                                let row = view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0 * scale))
+                                    .mx(px(16.0 * scale))
+                                    .px(px(14.0 * scale))
+                                    .py(px(12.0 * scale))
+                                    .rounded(px(10.0 * scale))
+                                    .bg(move || theme().muted)
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .gap(px(2.0 * scale))
+                                            .child(
+                                                text(device.info.clone())
+                                                    .text_size(px(14.0 * scale))
+                                                    .number_of_lines(1),
+                                            )
+                                            .child(
+                                                text({
+                                                    let tag = when.clone();
+                                                    move || tag.clone()
+                                                })
+                                                .text_size(px(12.0 * scale))
+                                                .text_color(move || theme().muted_foreground),
+                                            ),
+                                    );
+                                if device.current {
+                                    row.child(
+                                        text("当前")
+                                            .px(px(8.0 * scale))
+                                            .py(px(4.0 * scale))
+                                            .rounded(px(6.0 * scale))
+                                            .text_size(px(11.0 * scale))
+                                            .text_color(rgb(0xffffff))
+                                            .bg(BRAND),
+                                    )
+                                } else {
+                                    let id = device.token_id.clone();
+                                    row.child(
+                                        view()
+                                            .px(px(10.0 * scale))
+                                            .py(px(6.0 * scale))
+                                            .rounded(px(8.0 * scale))
+                                            .bg(move || theme().border)
+                                            .on_press(move || {
+                                                if !busy {
+                                                    revoke.revoke_device(id.clone());
+                                                }
+                                            })
+                                            .child(
+                                                text(if busy { "撤销中…" } else { "退出该设备" })
+                                                    .text_size(px(12.0 * scale))
+                                                    .text_color(rgb(0xCC2222)),
+                                            ),
+                                    )
+                                }
+                            }
+                        },
+                    )),
+            )
+            .child(when(
+                {
+                    let c = empty.clone();
+                    move || !c.devices.get().is_empty()
+                },
+                {
+                    let c = all;
+                    move || {
+                        view()
+                            .mx(px(16.0 * scale))
+                            .py(px(12.0 * scale))
+                            .rounded(px(10.0 * scale))
+                            .items_center()
+                            .bg(move || theme().muted)
+                            .on_press({
+                                let c = c.clone();
+                                move || c.request_clear("logout_all")
+                            })
+                            .child(
+                                text("退出所有设备")
+                                    .text_size(px(15.0 * scale))
+                                    .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xCC2222)),
+                            )
+                    }
+                },
+            )),
+    )
 }
 
 /// Like [`info_row`], but the whole row opens something.
