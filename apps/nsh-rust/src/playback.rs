@@ -62,6 +62,32 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let position = signal(initial_position);
     let duration = signal(initial_total);
     let loaded = signal(false);
+    // 跳过片头片尾: the site keeps an intro offset and a negative outro offset
+    // per title, and the web player honours them while it plays.
+    let skip_intro = signal(0.0_f64);
+    let skip_outro = signal(0.0_f64);
+    let intro_skipped = signal(false);
+    let outro_skipped = signal(false);
+    {
+        let server = server.clone(); let token = token.clone();
+        let valid = current_instance.clone();
+        let intro = skip_intro.clone(); let outro = skip_outro.clone();
+        let source = initial.info.source.clone(); let id = initial.info.id.clone();
+        if !source.is_empty() && !id.is_empty() {
+            bg_bounded(async move {
+                let path = format!("/api/skipconfigs?source={}&id={}",
+                    urlencoding::encode(&source), urlencoding::encode(&id));
+                let result = api(&server.get(), &token.get(), &path, "GET", None, true).await;
+                if !valid() { return; }
+                let Ok((200, body, _)) = result else { return; };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else { return; };
+                // Offsets only mean something with the switch on, as on the web.
+                if !value["enable"].as_bool().unwrap_or(false) { return; }
+                intro.set(value["intro_time"].as_f64().unwrap_or(0.0).max(0.0));
+                outro.set(value["outro_time"].as_f64().unwrap_or(0.0).min(0.0));
+            }, || {});
+        }
+    }
     let error = signal(String::new());
     let qualities = signal(Vec::<String>::new());
     let quality = signal(0_usize);
@@ -348,6 +374,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let switch_manual = manual_seek.clone();
     let switch_restart = restart_attempt.clone();
     let switch_paused = paused.clone();
+    let switch_intro_done = intro_skipped.clone();
+    let switch_outro_done = outro_skipped.clone();
     let switch_episode = move |target_index: usize| -> bool {
         let selected = switch_selection.get();
         let info = selected.info.clone();
@@ -383,6 +411,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         switch_manual.set(false);
         switch_error.set(String::new());
         switch_paused.set(false);
+        switch_intro_done.set(false);
+        switch_outro_done.set(false);
         switch_selection.set(Selection { info, index: target_index, url, resume: None });
         // A new media generation invalidates the previous episode's callbacks.
         switch_restart.set(switch_restart.get() + 1);
@@ -527,6 +557,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             .on_progress({ let valid = valid.clone(); let target = seek_target.clone(); let issued = seek_issued.clone(); let position = position.clone(); let duration = duration.clone(); let save = save_progress.clone();
                 let rate = rate.clone(); let probe = rate_probe.clone(); let failures = rate_failures.clone();
                 let notice = notice.clone(); let paused = paused.clone();
+                let intro = skip_intro.clone(); let outro = skip_outro.clone();
+                let intro_done = intro_skipped.clone(); let outro_done = outro_skipped.clone();
+                let handle = ref_handle.clone(); let flash = flash.clone();
+                let next_episode = video_next_episode.clone(); let selection = selection.clone();
                 move |info: &nsh_core::element::VideoProgress| {
                     if !valid() { return; }
                     let total = info.duration as f64;
@@ -541,6 +575,35 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         error.set(String::new());
                     }
                     if current.is_finite() && current >= 0.0 { position.set(current); }
+                    // 跳过片头片尾: once per episode, and only when the site has
+                    // offsets for this title — never against a position the
+                    // viewer chose afterwards.
+                    // A restore that is still being confirmed owns the position;
+                    // skipping on top of it would fight the seek.
+                    if current.is_finite() && current > 0.5 && target.get().is_none() {
+                        if !intro_done.get() {
+                            let offset = intro.get();
+                            if offset > 1.0 && current < offset - 1.0 {
+                                intro_done.set(true);
+                                handle.seek(offset);
+                                flash(format!("已跳过片头 {}", time(offset)));
+                            }
+                        }
+                        if !outro_done.get() {
+                            let offset = outro.get();
+                            if offset < -1.0 && total.is_finite() && total > 0.0
+                                && current > total + offset {
+                                outro_done.set(true);
+                                flash(format!("已跳过片尾 {}", time(-offset)));
+                                let selected = selection.get();
+                                if selected.index + 1 < selected.info.episodes.len() {
+                                    next_episode(selected.index + 1);
+                                } else {
+                                    paused.set(true);
+                                }
+                            }
+                        }
+                    }
                     // Measure real advance: a rate the platform ignores must not
                     // leave a rate label that disagrees with playback.
                     let asked = rate.get();
