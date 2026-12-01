@@ -1759,8 +1759,31 @@ pub fn App() -> impl IntoElement {
                         let token = token.clone();
                         let selection = details.selection.clone();
                         let page = page.clone();
-                        let back = move || page.set("detail");
-                        move || playback::page(port.clone(), server.clone(), token.clone(), selection.clone(), back.clone())
+                        let back = { let page = page.clone(); move || page.set("detail") };
+                        // The source list lives on the detail page, so「换源」
+                        // goes back there with that list already open.
+                        let actions = {
+                            let details = details.clone();
+                            let page = page.clone();
+                            playback::Actions {
+                                favorite: details.favorite.clone(),
+                                favorite_busy: details.favorite_busy.clone(),
+                                toggle_favorite: std::rc::Rc::new({
+                                    let details = details.clone();
+                                    move || details.toggle_favorite()
+                                }),
+                                switch_source: std::rc::Rc::new(move || {
+                                    details.tab.set("sources");
+                                    page.set("detail");
+                                }),
+                            }
+                        };
+                        move || playback::page(port.clone(), server.clone(), token.clone(), selection.clone(), back.clone(), playback::Actions {
+                            favorite: actions.favorite.clone(),
+                            favorite_busy: actions.favorite_busy.clone(),
+                            toggle_favorite: actions.toggle_favorite.clone(),
+                            switch_source: actions.switch_source.clone(),
+                        })
                     },
                 )),
         )

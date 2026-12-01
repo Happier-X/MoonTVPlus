@@ -2,7 +2,22 @@
 use super::*;
 use detail::Selection;
 
-pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static) -> impl IntoElement {
+/// What the page offers besides playing. The detail page owns both: it holds
+/// the favorite state of the source being played, and the list of sources this
+/// title is available from.
+pub struct Actions {
+    pub favorite: Signal<bool>,
+    pub favorite_busy: Signal<bool>,
+    pub toggle_favorite: std::rc::Rc<dyn Fn()>,
+    /// Leaves the page for the source list, as the web player's「换源」does.
+    pub switch_source: std::rc::Rc<dyn Fn()>,
+}
+
+pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static, actions: Actions) -> impl IntoElement {
+    let Actions { favorite, favorite_busy, toggle_favorite, switch_source } = actions;
+    // Two faces, two owners: the error panel and the column below the picture.
+    let switch_for_error = switch_source.clone();
+    let switch_for_page = switch_source;
     let paused = signal(false);
     // Landscape is the player's own full screen: a phone in a rotation lock
     // still turns when asked, and back leaves it before leaving the page.
@@ -739,6 +754,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let paused_a = paused.clone();
             let restart_a = restart_attempt.clone();
             let record_failed_a = record_failed.clone();
+            let switch_a = switch_for_error.clone();
             let record_retry_a = record_retry.clone();
             let restore_failed_a = restore_failed.clone();
             let loaded_a = loaded.clone();
@@ -799,7 +815,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         let position = keep_a.clone(); let target = target_a.clone(); let paused = paused_a.clone();
                         view().flex_col().items_center().gap_2()
                             .child(text({ let error = error_a.clone(); move || error.get() }).text_color(rgba(0xFFFFFFCC)))
-                            .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                            .child(view().flex_row().items_center().gap_2()
+                              .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
                                 .on_press({ let error = error_a.clone(); let restart = restart_a.clone();
                                     let position = position.clone(); let target = target.clone();
                                     let paused = paused.clone();
@@ -818,6 +835,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                         restart.set(restart.get() + 1);
                                     }
                                 }).child(text("重试").text_color(rgba(0xFFFFFFFF))))
+                                .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1A))
+                                    .on_press({ let switch = switch_a.clone(); move || switch() })
+                                    .child(text("换源").text_color(rgba(0xFFFFFFFF)))))
                     }))
                     .child(when({ let notice = notice_b.clone(); move || !notice.get().is_empty() }, move || {
                         let notice = notice_b.clone();
@@ -1046,6 +1066,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 // Portrait: what is playing, and the episodes to pick from.
                 .child(when({ let landscape = landscape.clone(); move || !landscape.get() }, {
                     let selection = selection.clone();
+                    let favorite = favorite.clone();
+                    let favorite_busy = favorite_busy.clone();
+                    let toggle_favorite = toggle_favorite.clone();
+                    let switch_out = switch_for_page.clone();
                     move || {
                         // A fresh one per build: each episode button takes it.
                         let switch = std::rc::Rc::new(switch_below.clone());
@@ -1066,6 +1090,28 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                 .child(when({ let meta = meta.clone(); move || !meta.is_empty() }, move || {
                                     text(meta.clone()).text_size(px(12.0)).text_color(rgba(0xFFFFFF99))
                                 }))
+                                .child(view().flex_row().items_center().gap_2()
+                                    .child(view().px_3().py_2().rounded(px(8.0))
+                                        .bg({
+                                            let busy = favorite_busy.clone();
+                                            move || if busy.get() {
+                                                AdaptiveColor::from(rgba(0xFFFFFF0F))
+                                            } else {
+                                                AdaptiveColor::from(rgba(0xFFFFFF1F))
+                                            }
+                                        })
+                                        .on_press({
+                                            let toggle = toggle_favorite.clone();
+                                            let busy = favorite_busy.clone();
+                                            move || { if !busy.get() { toggle(); } }
+                                        })
+                                        .child(text({
+                                            let saved = favorite.clone();
+                                            move || if saved.get() { "已收藏" } else { "收藏" }.to_owned()
+                                        }).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
+                                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
+                                        .on_press({ let switch = switch_out.clone(); move || switch() })
+                                        .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
                                 .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
                                 .child(view().flex_row().flex_wrap().gap_2().child(each(
                                     {
