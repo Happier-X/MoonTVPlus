@@ -7,6 +7,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     // Landscape is the player's own full screen: a phone in a rotation lock
     // still turns when asked, and back leaves it before leaving the page.
     let landscape = signal(false);
+    // The root's own size: portrait keeps the picture in a screen's shape and
+    // leaves the rest for what is playing.
+    let page_size = signal((0.0_f32, 0.0_f32));
     let initial = selection.get();
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     nsh_core::element::reactive::cleanup({
@@ -378,6 +381,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     // room from the picture.
     let controls_visible = signal(true);
     let hide_generation = signal(0_u64);
+    // The controls column owns one clone of the switcher; the column below the
+    // picture needs its own.
+    let switch_below = switch_episode.clone();
     let poke = {
         let controls = controls_visible.clone();
         let generation = hide_generation.clone();
@@ -439,11 +445,42 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         .child(
             // The modal node is the window (the root of its own layout): the
             // picture fills all of it, and nothing here pads it.
-            view().size_full().relative().bg(rgba(0x000000FF))
+            view().size_full().flex_col().bg(rgba(0x000000FF))
+                .on_layout({
+                    let page = page_size.clone();
+                    move |bounds: &nsh_core::Bounds<nsh_core::Points>| {
+                        let next = (bounds.size.width.0, bounds.size.height.0);
+                        let (was_w, was_h) = page.get();
+                        // Only a real change: writing every layout pass would
+                        // make the height it feeds loop forever.
+                        if (was_w - next.0).abs() > 0.5 || (was_h - next.1).abs() > 0.5 {
+                            page.set(next);
+                        }
+                    }
+                })
                 // The picture is on screen: the system must not sleep it.
                 .child(super::keep_awake::element())
                 .child(super::orientation::element(landscape.clone()))
-                .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
+                // The stage: the picture and its controls. Full screen takes
+                // all of it; portrait keeps 16:9 and leaves room below.
+                .child(view().relative().w_full()
+                    .h({
+                        let page = page_size.clone();
+                        let landscape = landscape.clone();
+                        move || {
+                            if landscape.get() {
+                                relative(1.0)
+                            } else {
+                                let (width, height) = page.get();
+                                if height > 1.0 {
+                                    relative((width * 9.0 / 16.0 / height).clamp(0.05, 1.0))
+                                } else {
+                                    relative(0.3)
+                                }
+                            }
+                        }
+                    })
+                    .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
             let save_progress = save_progress.clone(); let current_instance = current_instance.clone();
             move |attempt: ReadSignal<u64>, _| {
             let generation = attempt.get();
@@ -1005,6 +1042,74 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 }))
             }
         }))
+                )
+                // Portrait: what is playing, and the episodes to pick from.
+                .child(when({ let landscape = landscape.clone(); move || !landscape.get() }, {
+                    let selection = selection.clone();
+                    move || {
+                        // A fresh one per build: each episode button takes it.
+                        let switch = std::rc::Rc::new(switch_below.clone());
+                        let info = selection.get().info;
+                        let meta = [info.source_name.clone(), info.year.clone(), info.remarks.clone()]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let title = if info.rating.is_empty() {
+                            info.title.clone()
+                        } else {
+                            format!("{}  {}", info.title, info.rating)
+                        };
+                        scroll().flex_1().child(
+                            view().flex_col().gap_4().p_4()
+                                .child(text(title).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
+                                .child(when({ let meta = meta.clone(); move || !meta.is_empty() }, move || {
+                                    text(meta.clone()).text_size(px(12.0)).text_color(rgba(0xFFFFFF99))
+                                }))
+                                .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
+                                .child(view().flex_row().flex_wrap().gap_2().child(each(
+                                    {
+                                        let selection = selection.clone();
+                                        move || {
+                                            let info = selection.get().info;
+                                            (0..info.episodes.len())
+                                                .map(|index| {
+                                                    (index, info.episode_titles.get(index)
+                                                        .filter(|title| !title.is_empty())
+                                                        .cloned()
+                                                        .unwrap_or_else(|| format!("第 {} 集", index + 1)))
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }
+                                    },
+                                    |item: &(usize, String)| item.0,
+                                    move |item: ReadSignal<(usize, String)>, _| {
+                                        let switch = switch.clone();
+                                        let selection = selection.clone();
+                                        let index = item.get().0;
+                                        view().px_3().py_2().rounded(px(8.0))
+                                            .bg(move || if selection.get().index == index {
+                                                BRAND
+                                            } else {
+                                                AdaptiveColor::from(rgba(0xFFFFFF1F))
+                                            })
+                                            .on_press(move || {
+                                                if selection.get().index != index { switch(index); }
+                                            })
+                                            .child(text(move || item.get().1).text_size(px(13.0))
+                                                .text_color(rgba(0xFFFFFFFF)))
+                                    }
+                                )))
+                                .child(when({ let info = info.clone(); move || !info.description.is_empty() }, move || {
+                                    let info = info.clone();
+                                    view().flex_col().gap_2()
+                                        .child(text("简介").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
+                                        .child(text({ let info = info.clone(); move || info.description.clone() })
+                                            .text_size(px(13.0)).text_color(rgba(0xFFFFFFA6)))
+                                }))
+                        )
+                    }
+                }))
         )
 }
 
