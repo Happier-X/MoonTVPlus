@@ -641,7 +641,11 @@ pub fn App() -> impl IntoElement {
     let suggest_revision = signal(0_u64);
     let modules = signal(Vec::<(String, bool)>::new());
     let home_loading = signal(false);
-    let details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(), proxy_port.clone());
+    // The site's 评论 switch, and whether the app already asked for it.
+    let comments_on = signal(true);
+    let config_asked = signal(false);
+    let mut details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(), proxy_port.clone());
+    details.comments_enabled = comments_on.clone();
     let detail_origin = signal("home");
     let browse = browse::Controller::new(server.clone(), token.clone(), page.clone());
     let short_drama = duanju::Controller::new(server.clone(), token.clone(), page.clone());
@@ -934,6 +938,34 @@ pub fn App() -> impl IntoElement {
             });
         }
     };
+
+    // 豆瓣短评 and 相关推荐 are the site's to switch off; the web detail page
+    // hides both, so the app asks once and passes the answer on.
+    if !config_asked.get() && !token.get().is_empty() {
+        config_asked.set(true);
+        let site = server.clone();
+        let session = token.clone();
+        let on = comments_on.clone();
+        bg_bounded(async move {
+            let result = api(
+                &site.get(),
+                &session.get(),
+                "/api/server-config",
+                "GET",
+                None,
+                true,
+            )
+            .await;
+            if let Ok((200, body, _)) = result {
+                if let Some(flag) = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("EnableComments").and_then(|it| it.as_bool()))
+                {
+                    on.set(flag);
+                }
+            }
+        }, || {});
+    }
 
     // Started here, before any image URL is built: the port is stable for the
     // session and images cannot wait for a later update.
@@ -1260,6 +1292,9 @@ pub fn App() -> impl IntoElement {
             modules.set(Vec::new());
             rows.set(Vec::new());
             library.reset();
+            // Another account may have a different 评论 setting.
+            config_asked.set(false);
+            comments_on.set(true);
             message.set("已退出登录".to_owned());
         }
     };

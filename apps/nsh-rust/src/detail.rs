@@ -102,6 +102,9 @@ pub struct Controller {
     pub comments_error: Signal<String>,
     /// Douban's "related titles" strip; empty hides it.
     pub recos: Signal<Vec<Reco>>,
+    /// The site's 豆瓣评论 switch. Off hides both the reviews and the
+    /// related titles, exactly as the web detail page does.
+    pub comments_enabled: Signal<bool>,
     server: Signal<String>,
     token: Signal<String>,
     username: Signal<String>,
@@ -126,6 +129,7 @@ impl Controller {
             comments: signal(Vec::new()), comments_more: signal(false),
             comments_loading: signal(false), comments_error: signal(String::new()),
             recos: signal(Vec::new()),
+            comments_enabled: signal(true),
             server, token, username, page, port }
     }
 
@@ -1095,7 +1099,10 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             },
         ))
         .child(when(
-            { let c = controller.clone(); move || !c.recos.get().is_empty() },
+            {
+                let c = controller.clone();
+                move || c.comments_enabled.get() && !c.recos.get().is_empty()
+            },
             {
                 let c = controller.clone();
                 let reco_site = stills_site.clone();
@@ -1147,7 +1154,10 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             },
         ))
         .child(when(
-            { let c = controller.clone(); move || !c.info.get().douban_id.is_empty() },
+            {
+                let c = controller.clone();
+                move || c.comments_enabled.get() && !c.info.get().douban_id.is_empty()
+            },
             {
                 let c = controller.clone();
                 move || {
