@@ -1,6 +1,7 @@
 //! MoonTVPlus pure-Rust app: batches 1–8 (playback, library, settings and updates).
 
 mod browse;
+mod danmaku;
 mod detail;
 mod duanju;
 mod install;

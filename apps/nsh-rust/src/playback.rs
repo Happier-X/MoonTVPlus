@@ -23,6 +23,20 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let switch_for_error = switch_source.clone();
     let switch_for_page = switch_source;
     let paused = signal(false);
+    // 弹幕：一次播放页一个控制器，选集一变就重新按标题取这一集的弹幕。
+    let danmaku = super::danmaku::Controller::new(server.clone());
+    {
+        let danmaku = danmaku.clone();
+        let selection = selection.clone();
+        effect(move || {
+            let selected = selection.get();
+            danmaku.open(
+                selected.info.title.clone(),
+                selected.info.year.clone(),
+                selected.index,
+            );
+        });
+    }
     // Landscape is the player's own full screen: a phone in a rotation lock
     // still turns when asked, and back leaves it before leaving the page.
     let landscape = signal(false);
@@ -31,9 +45,18 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let page_size = signal((0.0_f32, 0.0_f32));
     let initial = selection.get();
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let danmaku = danmaku.clone();
+        let paused = paused.clone();
+        effect(move || danmaku.set_paused(paused.get()));
+    }
     nsh_core::element::reactive::cleanup({
         let alive = alive.clone();
-        move || alive.store(false, std::sync::atomic::Ordering::Release)
+        let danmaku = danmaku.clone();
+        move || {
+            alive.store(false, std::sync::atomic::Ordering::Release);
+            danmaku.clear();
+        }
     });
     // The page identity is the source+id pair, not the episode: switching
     // episodes inside this page must not invalidate its own async work.
@@ -460,6 +483,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
 
     let keep_position = position.clone();
     let video_restart = restart_attempt.clone();
+    let danmaku_progress = danmaku.clone();
+    let danmaku_overlay = danmaku.clone();
+    let danmaku_toggle = danmaku.clone();
     let video_quality = quality.clone();
     let video_next_episode = switch_episode.clone();
     let make_source_port = port.clone();
@@ -499,8 +525,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let toggle_controls = {
         let controls = controls_visible.clone();
         let poke = poke.clone();
+        let panel = panel.clone();
         move || {
-            if controls.get() { controls.set(false); } else { poke(); }
+            if panel.get() == "danmaku" {
+                panel.set("");
+                poke();
+            } else if controls.get() {
+                controls.set(false);
+            } else {
+                poke();
+            }
         }
     };
 
@@ -518,8 +552,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let back = back.clone();
             let controls = controls_visible.clone();
             let landscape = landscape.clone();
+            let panel = panel.clone();
+            let poke = poke.clone();
             move || {
-                if controls.get() {
+                if panel.get() == "danmaku" {
+                    panel.set("");
+                    poke();
+                } else if controls.get() {
                     controls.set(false);
                 } else if landscape.get() {
                     // Back out of full screen before leaving the episode.
@@ -599,6 +638,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 let intro = skip_intro.clone(); let outro = skip_outro.clone();
                 let intro_done = intro_skipped.clone(); let outro_done = outro_skipped.clone();
                 let handle = ref_handle.clone(); let flash = flash.clone();
+                let danmaku = danmaku_progress.clone();
                 let next_episode = video_next_episode.clone(); let selection = selection.clone();
                 move |info: &nsh_core::element::VideoProgress| {
                     if !valid() { return; }
@@ -614,6 +654,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         error.set(String::new());
                     }
                     if current.is_finite() && current >= 0.0 { position.set(current); }
+                    danmaku.sync(current);
                     // 跳过片头片尾: once per episode, and only when the site has
                     // offsets for this title — never against a position the
                     // viewer chose afterwards.
@@ -731,6 +772,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                 rgba(dark)
             }
         }))
+        // 弹幕铺在画面之上、手势之下：它不接收触摸，播放器的手势照旧。
+        .child(super::danmaku::overlay(&danmaku_overlay))
         // The picture's own gestures, as a player is used: a tap shows the
         // controls, a double tap pauses, a horizontal drag seeks, a vertical one
         // sets the volume (right half) or the brightness (left half), and a held
@@ -907,6 +950,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let bar_poke = poke.clone();
             let pause_poke = poke.clone();
             let speed_poke = poke.clone();
+            let settings_poke = poke.clone();
+            let danmaku_settings = danmaku_toggle.clone();
             view().absolute().inset_0().flex_col().p_safe_area()
                 // The top bar carries the way out and what is playing.
                 .child(view().flex_row().items_center().gap_3().px_3().py_2()
@@ -925,7 +970,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             .text_size(px(15.0)).text_color(rgba(0xFFFFFFFF)))
                         .child(text({ let selection = selection.clone(); move || {
                             format!("第 {} 集", selection.get().index + 1)
-                        }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6)))))
+                        }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6))))
+                    .child(super::danmaku::toggle_button(&danmaku_toggle))
+                    .child(view().px_2().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                        .on_press({ let panel = panel_d.clone(); move || {
+                            panel.set(if panel.get() == "danmaku" { "" } else { "danmaku" });
+                            settings_poke();
+                        }})
+                        .child(text("设置").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))))
                 // The picture itself: a tap shows and hides, and whatever a
                 // gesture just changed is said here, centred, for a moment.
                 .child(view().flex_1().flex_col().items_center().justify_center().gap_3()
@@ -1131,6 +1183,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                 || image(super::ICON_FULLSCREEN_EXIT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                             .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
                                 || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))))
+                .child(when({ let panel = panel_d.clone(); move || panel.get() == "danmaku" }, move || {
+                    view().absolute().right(px(12.0)).top(px(56.0))
+                        .child(super::danmaku::settings_panel(&danmaku_settings))
+                }))
                 // One panel at a time, above the bar.
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "speed" }, move || {
                     let rates = rate_e.clone(); let probe = rate_probe_e.clone(); let failures = rate_failures_e.clone();
