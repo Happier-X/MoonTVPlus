@@ -16,9 +16,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let current_instance = {
         let alive = alive.clone(); let selection = selection.clone();
         let server = server.clone(); let token = token.clone();
-        let identity = identity_key.clone(); let site = server.get(); let session = token.get();
+        let identity = identity_key.clone(); let site = server.get();
+        // The session token is not part of this page's identity: the site
+        // rotates it whenever any request refreshes, and a page that treated
+        // the old value as "no longer me" stopped saving progress mid-episode.
+        // A signed-out app still ends the page.
         move || alive.load(std::sync::atomic::Ordering::Acquire)
-            && server.get() == site && token.get() == session
+            && server.get() == site && !token.get().is_empty()
             && { let selected = selection.get();
                 format!("{}+{}", selected.info.source, selected.info.id) == identity }
     };
@@ -63,8 +67,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             let task = spawn(async move {
                 timer(PAGE_TIMEOUT).await;
                 if valid() && seek_generation.get() == generation && target.get().is_some() {
+                    // Give the seek up instead of holding it forever: a target
+                    // that never confirms freezes the clock and the save path.
+                    target.set(None);
                     restore_failed.set(true);
-                    error.set("恢复播放位置超时，原记录已保留，请重试".to_owned());
+                    error.set("恢复播放位置超时，已从当前位置继续".to_owned());
                 }
             });
             std::mem::forget(task);
@@ -228,14 +235,37 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         if !current_instance() { return; }
         let selected = save_selection.get();
         if selected.url.is_empty() { return; }
-        if restore_failed.get() || restore_pending.get() || save_target.get().is_some() || !save_loaded.get() || save_position.get() <= 0.5 { return; }
+        // Reading the old record and writing a new one are separate jobs, but
+        // the read must finish first: until it does, the clock still shows the
+        // start of the episode and would overwrite a real record with it. A
+        // read that failed never blocks writes — that used to lose the whole
+        // episode after one bad answer.
+        if restore_pending.get() || !save_loaded.get() { return; }
+        // A seek that is not confirmed yet means the user asked for that spot:
+        // save where they are going, not where the picture still is.
+        let position = save_target.get().unwrap_or_else(|| save_position.get());
+        if position <= 0.5 { return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_secs_f64()).unwrap_or(0.0);
             let mut last = last_saved.lock().unwrap_or_else(|error| error.into_inner());
             if !force && now - *last < 5.0 { return; }
             *last = now;
-            let position = save_position.get();
-            let duration = save_duration.get();
+            let duration = {
+                let known = save_duration.get();
+                if known.is_finite() && known > 0.0 {
+                    known
+                } else {
+                    // Some sources never report a total. The record that brought
+                    // the user here already knows it, so keep that instead of
+                    // discarding the new position for lack of one number.
+                    selected
+                        .resume
+                        .as_ref()
+                        .map(|record| record.total_time)
+                        .filter(|total| total.is_finite() && *total > 0.0)
+                        .unwrap_or(0.0)
+                }
+            };
             snapshot.set(Some((selected.clone(), position, duration)));
             save_play_record(&save_server.get(), &save_token.get(), &selected, position, duration, notice.clone());
             // Per-episode local progress, as the web keeps before a switch.
