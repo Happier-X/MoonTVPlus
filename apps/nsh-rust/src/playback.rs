@@ -674,7 +674,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             if is_direct_file(&selected) {
                 return selected.url;
             }
-            format!("http://127.0.0.1:{}/a.m3u8?u={}&q={}&r={attempt}", make_source_port.get(), urlencoding::encode(&selected.url), video_quality.get())
+            format!("{}&r={attempt}", proxy::playback_source(make_source_port.get(), &selected.url, video_quality.get()))
         }).flex_1().controls(false).paused(paused.clone()).rate(rate.clone())
             .volume(volume.clone())
             .element_ref(&ref_handle)
@@ -1496,7 +1496,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 .child({
                                     let selection = selection.clone();
                                     let paused = paused.clone();
-                                    when(move || shown.get(), move || cast::panel(selection.clone(), paused.clone()))
+                                    when(move || shown.get(), move || cast::panel(selection.clone(), paused.clone(), port.clone(), quality.clone(), server.clone()))
                                 })
                                 .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
                                 .child(view().grid().grid_cols(4u16).gap_2().child(each(
@@ -1617,12 +1617,10 @@ fn ratio(position: f64, duration: f64) -> f32 {
     if duration <= 0.0 { 0.0 } else { (position / duration).clamp(0.0, 1.0) as f32 }
 }
 
-fn is_direct_file(selected: &Selection) -> bool {
-    standalone(selected)
-        && url::Url::parse(&selected.url)
-            .is_ok_and(|url| !url.path().to_ascii_lowercase().ends_with(".m3u8"))
+pub(super) fn is_direct_file(selected: &Selection) -> bool {
+    proxy::direct_file(&selected.info.source, &selected.url)
 }
 
 fn standalone(selected: &Selection) -> bool {
-    matches!(selected.info.source.as_str(), "directplay" | "live" | "web-live" | "offline-download")
+    proxy::standalone_source(&selected.info.source)
 }
