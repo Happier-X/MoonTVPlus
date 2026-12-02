@@ -17,24 +17,29 @@ pub struct Actions {
     pub fallback: std::rc::Rc<dyn Fn(usize, f64, f64) -> Result<(String, String), String>>,
 }
 
-pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static, actions: Actions) -> impl IntoElement {
+pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, danmaku_default: Signal<bool>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static, actions: Actions, room: watch_room::Controller, offline: offline::Controller) -> impl IntoElement {
     let Actions { favorite, favorite_busy, toggle_favorite, switch_source, fallback } = actions;
     // Two faces, two owners: the error panel and the column below the picture.
     let switch_for_error = switch_source.clone();
     let switch_for_page = switch_source;
     let paused = signal(false);
+    let rate = signal(1.0_f32);
     // 弹幕：一次播放页一个控制器，选集一变就重新按标题取这一集的弹幕。
-    let danmaku = super::danmaku::Controller::new(server.clone());
+    let danmaku = super::danmaku::Controller::new(
+        server.clone(), token.clone(), danmaku_default.get_untracked(),
+    );
+    {
+        let danmaku = danmaku.clone();
+        effect(move || danmaku.set_default(danmaku_default.get()));
+    }
     {
         let danmaku = danmaku.clone();
         let selection = selection.clone();
         effect(move || {
             let selected = selection.get();
-            danmaku.open(
-                selected.info.title.clone(),
-                selected.info.year.clone(),
-                selected.index,
-            );
+            if !standalone(&selected) {
+                danmaku.open(&selected);
+            }
         });
     }
     // Landscape is the player's own full screen: a phone in a rotation lock
@@ -44,11 +49,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     // leaves the rest for what is playing.
     let page_size = signal((0.0_f32, 0.0_f32));
     let initial = selection.get();
+    let standalone_mode = standalone(&initial);
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     {
         let danmaku = danmaku.clone();
         let paused = paused.clone();
-        effect(move || danmaku.set_paused(paused.get()));
+        let rate = rate.clone();
+        effect(move || danmaku.set_transport(paused.get(), f64::from(rate.get())));
     }
     nsh_core::element::reactive::cleanup({
         let alive = alive.clone();
@@ -85,6 +92,40 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     let position = signal(initial_position);
     let duration = signal(initial_total);
     let loaded = signal(false);
+    if !standalone_mode {
+        let notify = room.clone();
+        nsh_core::element::reactive::cleanup(move || notify.owner_left_player());
+        effect({
+            let selection = selection.clone();
+            let position = position.clone();
+            let paused = paused.clone();
+            let rate = rate.clone();
+            let loaded = loaded.clone();
+            let previous = std::cell::RefCell::new(
+                None::<(std::time::Instant, (String, String, usize), bool, f32, f64)>
+            );
+            move || {
+                if !room.owns_room() || !loaded.get() { return; }
+                let selected = selection.get();
+                let time = position.get();
+                let paused = paused.get();
+                let rate = rate.get();
+                let now = std::time::Instant::now();
+                let key = (selected.info.source.clone(), selected.info.id.clone(), selected.index);
+                let mut last = previous.borrow_mut();
+                let change = last.as_ref().is_none_or(|(_, prior, _, _, _)| prior != &key);
+                if let Some((at, _, was_paused, old_rate, old_time)) = last.as_ref() {
+                    if !change && *was_paused == paused && *old_rate == rate
+                        && (time - *old_time).abs() < 3.0
+                        && now.duration_since(*at) < Duration::from_secs(1) {
+                        return;
+                    }
+                }
+                room.publish(&selected, time, !paused, rate, change);
+                *last = Some((now, key, paused, rate, time));
+            }
+        });
+    }
     // 跳过片头片尾: the site keeps an intro offset and a negative outro offset
     // per title, and the web player honours them while it plays.
     let skip_on = signal(false);
@@ -124,7 +165,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
     // Target remains pending until native progress confirms the seek.
     let seek_issued = signal(false);
     let manual_seek = signal(false);
-    let restore_pending = signal(initial.resume.is_none());
+    let restore_pending = signal(!standalone_mode && initial.resume.is_none());
     let restore_failed = signal(false);
     let seek_generation = signal(0_u64);
     let restart_attempt = signal(0_u64);
@@ -172,7 +213,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         let selected = resume_selection.get();
         // A carried record initializes state before Video mounts: no late GET
         // may overwrite the user's subsequent seek or newly saved position.
-        if selected.resume.is_some() { return; }
+        if standalone_mode || selected.resume.is_some() { return; }
         restore_pending.set(true);
         record_failed.set(false);
         let key = format!("{}+{}", selected.info.source, selected.info.id);
@@ -254,7 +295,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         let quality_request_port = quality_port.get();
         if quality_request_port == 0 { return; }
         let port = quality_request_port;
-        if selected.url.is_empty() { return; }
+        if selected.url.is_empty() || is_direct_file(&selected) { return; }
         let url = format!("http://127.0.0.1:{port}/qualities?u={}", urlencoding::encode(&selected.url));
         let state = quality_state.clone();
         let selected_quality = selected_quality.clone();
@@ -312,7 +353,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         move |force: bool| {
         if !current_instance() { return; }
         let selected = save_selection.get();
-        if selected.url.is_empty() { return; }
+        if selected.url.is_empty() || standalone(&selected) { return; }
         // Reading the old record and writing a new one are separate jobs, but
         // the read must finish first: until it does, the clock still shows the
         // start of the episode and would overwrite a real record with it. A
@@ -355,7 +396,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         }
     };
 
-    let rate = signal(1.0_f32);
     let rate_probe = signal(None::<(f64, f64, f32)>);
     let rate_failures = signal(0_u32);
     // Bilibili-style controls: what a gesture is changing, the one panel the
@@ -616,9 +656,23 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
             active_handle.set(ref_handle);
             loaded.set(false);
             seek_issued.set(false);
+            {
+                let valid = valid.clone();
+                let loaded = loaded.clone();
+                let error = error.clone();
+                bg(async move {
+                    timer(Duration::from_secs(20)).await;
+                    if valid() && !loaded.get_untracked() && error.get_untracked().is_empty() {
+                        error.set("播放线路响应超时，请重试或换源".into());
+                    }
+                });
+            }
             video(move || {
             let selected = make_source_selection.get();
             let attempt = generation;
+            if is_direct_file(&selected) {
+                return selected.url;
+            }
             format!("http://127.0.0.1:{}/a.m3u8?u={}&q={}&r={attempt}", make_source_port.get(), urlencoding::encode(&selected.url), video_quality.get())
         }).flex_1().controls(false).paused(paused.clone()).rate(rate.clone())
             .volume(volume.clone())
@@ -628,6 +682,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     if !valid() { return; }
                     let total = info.duration as f64;
                     if total.is_finite() && total > 0.0 { duration.set(total); }
+                    if error.get_untracked() == "播放线路响应超时，请重试或换源" {
+                        error.set(String::new());
+                    }
                     loaded.set(true);
                     if let Some(seconds) = target.get() { handle.seek(seconds); seek_issued.set(true); }
                 }
@@ -751,6 +808,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                     // The web tries another source before telling anyone the
                     // picture will not play; so does this.
                     let selected = selection.get();
+                    if standalone(&selected) {
+                        error.set(text);
+                        return;
+                    }
                     match fallback(selected.index, position.get(), duration.get()) {
                         Ok((_, label)) => {
                             error.set(String::new());
@@ -971,13 +1032,29 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         .child(text({ let selection = selection.clone(); move || {
                             format!("第 {} 集", selection.get().index + 1)
                         }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6))))
-                    .child(super::danmaku::toggle_button(&danmaku_toggle))
-                    .child(view().px_2().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
-                        .on_press({ let panel = panel_d.clone(); move || {
+                    .child(when(move || !standalone_mode, {
+                        let danmaku_toggle = danmaku_toggle.clone();
+                        let panel = panel_d.clone();
+                        let poke = settings_poke.clone();
+                        move || {
+                            let panel = panel.clone();
+                            let poke = poke.clone();
+                            super::danmaku::toggle_button(danmaku_toggle.clone(), move || {
+                                panel.set("danmaku");
+                                poke();
+                            })
+                        }
+                    }))
+                    .child(when(move || !standalone_mode, {
+                        let panel = panel_d.clone();
+                        let settings_poke = settings_poke.clone();
+                        move || view().px_2().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
+                        .on_press({ let panel = panel.clone(); let settings_poke = settings_poke.clone(); move || {
                             panel.set(if panel.get() == "danmaku" { "" } else { "danmaku" });
                             settings_poke();
                         }})
-                        .child(text("设置").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))))
+                        .child(text("设置").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                    })))
                 // The picture itself: a tap shows and hides, and whatever a
                 // gesture just changed is said here, centred, for a moment.
                 .child(view().flex_1().flex_col().items_center().justify_center().gap_3()
@@ -987,7 +1064,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                         view().px_4().py_2().rounded(px(20.0)).bg(rgba(0x000000B3))
                             .child(text({ let hint = hint.clone(); move || hint.get() }).text_color(rgba(0xFFFFFFFF)))
                     }))
-                    .child(when({ let error = error_a.clone(); move || !error.get().is_empty() }, move || {
+                    .child(when({ let error = error_a.clone(); move || !error.get().is_empty() }, {
+                      let back_top = back_top.clone();
+                      move || {
                         let position = keep_a.clone(); let target = target_a.clone(); let paused = paused_a.clone();
                         view().flex_col().items_center().gap_2()
                             .child(text({ let error = error_a.clone(); move || error.get() }).text_color(rgba(0xFFFFFFCC)))
@@ -1012,8 +1091,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                     }
                                 }).child(text("重试").text_color(rgba(0xFFFFFFFF))))
                                 .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1A))
-                                    .on_press({ let switch = switch_a.clone(); move || switch() })
-                                    .child(text("换源").text_color(rgba(0xFFFFFFFF)))))
+                                    .on_press({
+                                        let switch = switch_a.clone();
+                                        let back = back_top.clone();
+                                        move || if standalone_mode { back() } else { switch() }
+                                    })
+                                    .child(text(if standalone_mode { "返回" } else { "换源" }).text_color(rgba(0xFFFFFFFF)))))
+                      }
                     }))
                     .child(when({ let notice = notice_b.clone(); move || !notice.get().is_empty() }, move || {
                         let notice = notice_b.clone();
@@ -1184,8 +1268,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                             .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
                                 || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))))
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "danmaku" }, move || {
-                    view().absolute().right(px(12.0)).top(px(56.0))
-                        .child(super::danmaku::settings_panel(&danmaku_settings))
+                    view().absolute().left(px(12.0)).right(px(12.0)).top(px(56.0)).bottom(px(48.0))
+                        .child(scroll().child(super::danmaku::settings_panel(&danmaku_settings)))
                 }))
                 // One panel at a time, above the bar.
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "speed" }, move || {
@@ -1330,12 +1414,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
         }))
                 )
                 // Portrait: what is playing, and the episodes to pick from.
-                .child(when({ let landscape = landscape.clone(); move || !landscape.get() }, {
+                .child(when({ let landscape = landscape.clone(); move || !standalone_mode && !landscape.get() }, {
                     let selection = selection.clone();
                     let favorite = favorite.clone();
                     let favorite_busy = favorite_busy.clone();
                     let toggle_favorite = toggle_favorite.clone();
                     let switch_out = switch_for_page.clone();
+                    let offline = offline.clone();
+                    let paused = paused.clone();
                     move || {
                         // A fresh one per build: each episode button takes it.
                         let switch = std::rc::Rc::new(switch_below.clone());
@@ -1378,6 +1464,32 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, se
                                     .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
                                         .on_press({ let switch = switch_out.clone(); move || switch() })
                                         .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
+                                .child(when({
+                                    let offline = offline.clone();
+                                    let selection = selection.clone();
+                                    move || offline.enabled.get() && offline::Controller::eligible(&selection.get())
+                                }, {
+                                    let offline = offline.clone();
+                                    let selection = selection.clone();
+                                    move || {
+                                        let status = offline.feedback();
+                                        view().gap_2()
+                                            .child(plain_button("提交本集到站点离线下载", 1.0, {
+                                                let offline = offline.clone();
+                                                let selection = selection.clone();
+                                                move || offline.enqueue(&selection.get_untracked())
+                                            }))
+                                            .child(text(move || status.get()).text_color(rgba(0xFFFFFFFF)))
+                                    }
+                                }))
+                                .child({
+                                    let shown = signal(false);
+                                    let selection = selection.clone();
+                                    let paused = paused.clone();
+                                    view().gap_2()
+                                        .child(plain_button("投屏", 1.0, move || shown.set(!shown.get_untracked())))
+                                        .child(when(move || shown.get(), move || cast::panel(selection.clone(), paused.clone())))
+                                })
                                 .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
                                 .child(view().flex_row().flex_wrap().gap_2().child(each(
                                     {
@@ -1495,4 +1607,14 @@ fn time(seconds: f64) -> String {
 
 fn ratio(position: f64, duration: f64) -> f32 {
     if duration <= 0.0 { 0.0 } else { (position / duration).clamp(0.0, 1.0) as f32 }
+}
+
+fn is_direct_file(selected: &Selection) -> bool {
+    standalone(selected)
+        && url::Url::parse(&selected.url)
+            .is_ok_and(|url| !url.path().to_ascii_lowercase().ends_with(".m3u8"))
+}
+
+fn standalone(selected: &Selection) -> bool {
+    matches!(selected.info.source.as_str(), "directplay" | "live" | "web-live" | "offline-download")
 }

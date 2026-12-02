@@ -2135,6 +2135,7 @@ name = "nsh-app-moontvplus-rust"
 version = "0.1.0"
 dependencies = [
  "env_logger",
+ "fancy-regex 0.20.2",
  "futures-util",
  "nsh-base",
  "nsh-core",
@@ -2142,8 +2143,11 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "regex",
  "serde_json",
  "sha2",
+ "tokio",
+ "tokio-tungstenite",
  "ureq 2.12.1",
  "url",
  "urlencoding",

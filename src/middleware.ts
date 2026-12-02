@@ -3,7 +3,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { isAccessTokenInvalidated } from '@/lib/access-token-invalidation';
-import { getAuthInfoFromCookie } from '@/lib/auth';
+import { getAuthInfoFromCookie, verifySignature } from '@/lib/auth';
 import { TOKEN_CONFIG } from '@/lib/refresh-token';
 import { isTVModeEnabled, resolveLoginPath } from '@/lib/tv-mode';
 
@@ -101,52 +101,6 @@ export async function middleware(request: NextRequest) {
 }
 
 // 验证签名
-async function verifySignature(
-  username: string,
-  role: string,
-  timestamp: number,
-  signature: string,
-  secret: string
-): Promise<boolean> {
-  const encoder = new TextEncoder();
-  const keyData = encoder.encode(secret);
-
-  // 构造与生成签名时相同的数据结构
-  const dataToSign = JSON.stringify({
-    username,
-    role,
-    timestamp
-  });
-  const messageData = encoder.encode(dataToSign);
-
-  try {
-    // 导入密钥
-    const key = await crypto.subtle.importKey(
-      'raw',
-      keyData,
-      { name: 'HMAC', hash: 'SHA-256' },
-      false,
-      ['verify']
-    );
-
-    // 将十六进制字符串转换为Uint8Array
-    const signatureBuffer = new Uint8Array(
-      signature.match(/.{1,2}/g)?.map((byte) => parseInt(byte, 16)) || []
-    );
-
-    // 验证签名
-    return await crypto.subtle.verify(
-      'HMAC',
-      key,
-      signatureBuffer,
-      messageData
-    );
-  } catch (error) {
-    console.error('签名验证失败:', error);
-    return false;
-  }
-}
-
 // 处理认证失败的情况
 function handleAuthFailure(
   request: NextRequest,

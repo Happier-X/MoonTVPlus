@@ -124,7 +124,7 @@ export async function GET(request: NextRequest) {
 
     // 检查是否有错误
     if (error) {
-      console.error('OIDC认证错误:', error);
+      console.error('OIDC认证未完成');
       return NextResponse.redirect(
         new URL(`/login?error=${encodeURIComponent('OIDC认证失败')}`, origin)
       );
@@ -173,7 +173,7 @@ export async function GET(request: NextRequest) {
     });
 
     if (!tokenResponse.ok) {
-      console.error('获取token失败:', await tokenResponse.text());
+      console.error('OIDC令牌交换失败，HTTP状态:', tokenResponse.status);
       return NextResponse.redirect(
         new URL('/login?error=' + encodeURIComponent('获取token失败'), origin)
       );
@@ -197,7 +197,7 @@ export async function GET(request: NextRequest) {
     });
 
     if (!userInfoResponse.ok) {
-      console.error('获取用户信息失败:', await userInfoResponse.text());
+      console.error('OIDC用户信息请求失败，HTTP状态:', userInfoResponse.status);
       return NextResponse.redirect(
         new URL('/login?error=' + encodeURIComponent('获取用户信息失败'), origin)
       );
@@ -280,8 +280,8 @@ export async function GET(request: NextRequest) {
     response.cookies.delete('oidc_state');
 
     return response;
-  } catch (error) {
-    console.error('OIDC回调处理失败:', error);
+  } catch {
+    console.error('OIDC回调处理失败');
     const origin = process.env.SITE_BASE || request.nextUrl.origin;
     return NextResponse.redirect(
       new URL('/login?error=' + encodeURIComponent('服务器错误'), origin)

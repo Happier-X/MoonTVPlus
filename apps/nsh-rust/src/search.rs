@@ -3,6 +3,7 @@
 //! a plain thread with `ureq` and drained into the UI through a shared queue.
 
 use std::{
+    collections::{BTreeMap, HashSet},
     io::{BufRead, BufReader},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -64,6 +65,136 @@ impl SearchSnapshot {
     }
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub struct DisplayOptions {
+    pub all: bool,
+    pub list: bool,
+    pub exact: bool,
+    pub order: YearOrder,
+    source: String,
+    title: String,
+    year: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum YearOrder {
+    #[default]
+    Default,
+    Newest,
+    Oldest,
+}
+
+impl YearOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "默认顺序",
+            Self::Newest => "年份从新到旧",
+            Self::Oldest => "年份从旧到新",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Newest,
+            Self::Newest => Self::Oldest,
+            Self::Oldest => Self::Default,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Filter {
+    Source,
+    Title,
+    Year,
+}
+
+impl Filter {
+    pub fn value(self, options: &DisplayOptions) -> &str {
+        match self {
+            Self::Source => &options.source,
+            Self::Title => &options.title,
+            Self::Year => &options.year,
+        }
+    }
+
+    pub fn set(self, options: &mut DisplayOptions, value: String) {
+        match self {
+            Self::Source => options.source = value,
+            Self::Title => options.title = value,
+            Self::Year => options.year = value,
+        }
+    }
+
+    fn item_value(self, item: &SearchItem) -> &str {
+        match self {
+            Self::Source => &item.source,
+            Self::Title => &item.title,
+            Self::Year => item.year.trim(),
+        }
+    }
+
+    pub fn choices(self, snapshot: &SearchSnapshot) -> Vec<(String, String)> {
+        let mut choices = BTreeMap::new();
+        for item in snapshot.groups.iter().flat_map(|group| &group.items) {
+            let key = self.item_value(item);
+            if key.is_empty() || (matches!(self, Self::Year) && key.parse::<u16>().is_err()) {
+                continue;
+            }
+            let label = if matches!(self, Self::Source) && !item.source_name.is_empty() {
+                &item.source_name
+            } else {
+                key
+            };
+            choices.entry(key.to_owned()).or_insert_with(|| label.to_owned());
+        }
+        let mut choices: Vec<_> = choices.into_iter().collect();
+        if matches!(self, Self::Year) {
+            choices.sort_by_key(|(year, _)| std::cmp::Reverse(year.parse::<u16>().unwrap_or(0)));
+        } else {
+            choices.sort_by(|a, b| a.1.cmp(&b.1));
+        }
+        choices
+    }
+}
+
+impl DisplayOptions {
+    pub fn clear_filters(&mut self) {
+        self.source.clear();
+        self.title.clear();
+        self.year.clear();
+    }
+
+    pub fn items<'a>(&self, snapshot: &'a SearchSnapshot) -> Vec<&'a SearchItem> {
+        let query = snapshot.query.trim().to_lowercase();
+        let mut seen = HashSet::new();
+        let mut seen_items = HashSet::new();
+        let mut items: Vec<_> = snapshot.groups.iter().flat_map(|group| &group.items)
+            .filter(|item| !self.exact || item.title.to_lowercase().contains(&query))
+            .filter(|item| [Filter::Source, Filter::Title, Filter::Year].into_iter().all(|filter| {
+                filter.value(self).is_empty() || filter.value(self) == filter.item_value(item)
+            }))
+            .filter(|&item| seen_items.insert((item.source.as_str(), item.id.as_str())))
+            .filter(|item| self.all || seen.insert((item.title.trim(), item.year.trim())))
+            .collect();
+        if self.order != YearOrder::Default {
+            items.sort_by_key(|item| {
+                let year = item.year.trim().parse::<i32>().ok().filter(|year| (1000..=9999).contains(year));
+                let rank = year.map(|year| if self.order == YearOrder::Newest { -year } else { year });
+                (rank.is_none(), rank.unwrap_or_default(), item.title.trim() != snapshot.query.trim())
+            });
+        }
+        items
+    }
+
+    pub fn rows(&self, snapshot: &SearchSnapshot) -> Vec<Vec<SearchItem>> {
+        let columns = if self.list { 1 } else { 3 };
+        self.items(snapshot).chunks(columns)
+            .map(|row| row.iter().map(|item| (*item).clone()).collect())
+            .collect()
+    }
+}
+
 pub enum Msg {
     Start(usize),
     Group(SearchGroup),
@@ -94,19 +225,20 @@ impl Drop for Handle {
 }
 
 struct CacheEntry {
-    key: String,
+    key: (String, [u8; 32], String),
     at: Instant,
     snapshot: SearchSnapshot,
 }
 
 static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
 
-fn cache_key(query: &str) -> String {
-    query.trim().to_lowercase()
+fn cache_key(site: &str, token: &str, query: &str) -> (String, [u8; 32], String) {
+    use sha2::{Digest, Sha256};
+    (site.to_owned(), Sha256::digest(token.as_bytes()).into(), query.trim().to_lowercase())
 }
 
-pub fn cache_get(query: &str) -> Option<SearchSnapshot> {
-    let key = cache_key(query);
+pub fn cache_get(site: &str, token: &str, query: &str) -> Option<SearchSnapshot> {
+    let key = cache_key(site, token, query);
     let cache = CACHE.lock().unwrap();
     cache
         .iter()
@@ -114,8 +246,8 @@ pub fn cache_get(query: &str) -> Option<SearchSnapshot> {
         .map(|entry| entry.snapshot.clone())
 }
 
-pub fn cache_put(query: &str, snapshot: &SearchSnapshot) {
-    let key = cache_key(query);
+pub fn cache_put(site: &str, token: &str, snapshot: &SearchSnapshot) {
+    let key = cache_key(site, token, &snapshot.query);
     let mut cache = CACHE.lock().unwrap();
     cache.retain(|entry| entry.key != key && entry.at.elapsed() < CACHE_TTL);
     cache.insert(

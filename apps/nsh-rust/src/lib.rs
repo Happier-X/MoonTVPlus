@@ -1,18 +1,25 @@
 //! MoonTVPlus pure-Rust app: batches 1–8 (playback, library, settings and updates).
 
+mod account;
+mod admin_users;
 mod browse;
+mod cast;
 mod danmaku;
 mod detail;
 mod duanju;
 mod install;
 mod keep_awake;
 mod library;
+mod live;
 mod notifications;
 mod orientation;
+mod offline;
 mod playback;
+mod recommendations;
 mod proxy;
 mod search;
 mod update;
+mod watch_room;
 use std::future::Future;
 use std::pin::pin;
 use std::time::Duration;
@@ -46,6 +53,12 @@ pub fn bg<F: Future<Output = ()> + 'static>(future: F) {
     Owner::detached().run(move || {
         spawn(future);
     });
+}
+
+fn take_signal<T: Clone + PartialEq + 'static>(value: Signal<Option<T>>) -> Option<T> {
+    let current = value.get_untracked();
+    value.set(None);
+    current
 }
 
 const PAGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -636,6 +649,9 @@ pub fn App() -> impl IntoElement {
     let history = signal(Vec::<History>::new());
     let search_query = signal(Storage::get_item("last_search").unwrap_or_default());
     let search_state = signal(search::SearchSnapshot::default());
+    let mut initial_search_display = search::DisplayOptions::default();
+    initial_search_display.list = Storage::get_item("search_result_display").as_deref() == Some("list");
+    let search_display = signal(initial_search_display);
     let search_running = signal(false);
     let search_history = search::History::new(server.clone(), token.clone());
     let search_suggestions = signal(Vec::<String>::new());
@@ -644,12 +660,29 @@ pub fn App() -> impl IntoElement {
     let home_loading = signal(false);
     // The site's 评论 switch, and whether the app already asked for it.
     let comments_on = signal(true);
+    let announcement = signal(None::<(String, Option<String>)>);
+    let session_announcements = signal(std::collections::HashSet::<String>::new());
+    let danmaku_default = signal(true);
+    let direct_entry = signal(false);
+    let registration = signal(false);
+    let telegram_sign_in = signal(false);
+    let recommendations_on = signal(false);
+    let tvbox = signal(false);
+    let admin = admin_users::Controller::new(server.clone(), token.clone(), username.clone());
+    let offline = offline::Controller::new(server.clone(), token.clone());
+    let watch_room = watch_room::Controller::new(server.clone(), token.clone(), username.clone());
+    let live_on = signal(false);
+    let live = live::Controller::new(server.clone(), token.clone(), false);
+    let web_live_on = signal(false);
+    let web_live = live::Controller::new(server.clone(), token.clone(), true);
+    let recommendations = recommendations::Controller::new(server.clone(), token.clone());
     let config_asked = signal(false);
     let mut details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(), proxy_port.clone());
     details.comments_enabled = comments_on.clone();
     let detail_origin = signal("home");
     let browse = browse::Controller::new(server.clone(), token.clone(), page.clone());
-    let short_drama = duanju::Controller::new(server.clone(), token.clone(), page.clone());
+    let short_drama = duanju::Controller::new(server.clone(), token.clone(), page.clone(), "duanju");
+    let source_catalog = duanju::Controller::new(server.clone(), token.clone(), page.clone(), "source-search");
     let stage = signal("idle".to_owned());
     let refreshing = signal(false);
     let rows = signal(Vec::<Row>::new());
@@ -804,8 +837,10 @@ pub fn App() -> impl IntoElement {
             bg_bounded(async move {
                 stage_inner.set("start".to_owned());
                 // Layout settings are optional: a 401 or a closed sync keeps defaults.
-                if let Ok((200, text, _)) =
-                    api(&server_value, &token_value, "/api/local-settings-sync", "GET", None, true).await
+                if let Ok(Ok((200, text, _))) = bounded(
+                    api(&server_value, &token_value, "/api/local-settings-sync", "GET", None, true),
+                    timer(Duration::from_secs(5)),
+                ).await
                 {
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                         if let Some(items) = json["payload"]["data"]["homeModules"].as_str() {
@@ -839,10 +874,13 @@ pub fn App() -> impl IntoElement {
                     let server = server_value.clone();
                     let token = token_value.clone();
                     async move {
-                        api(&server, &token, path, "GET", None, true)
-                            .await
-                            .map(|(_, text, _)| text)
-                            .unwrap_or_default()
+                        match bounded(
+                            api(&server, &token, path, "GET", None, true),
+                            timer(Duration::from_secs(12)),
+                        ).await {
+                            Ok(Ok((200, text, _))) => text,
+                            _ => String::new(),
+                        }
                     }
                 };
 
@@ -856,8 +894,10 @@ pub fn App() -> impl IntoElement {
                     get("/api/douban/categories?kind=tv&category=show&type=show&limit=24"),
                     get("/api/tmdb/upcoming"),
                 ]);
-                let records_future =
-                    api(&server_value, &token_value, "/api/playrecords", "GET", None, true);
+                let records_future = bounded(
+                    api(&server_value, &token_value, "/api/playrecords", "GET", None, true),
+                    timer(Duration::from_secs(12)),
+                );
                 let (texts, records) = join(rows_future, records_future).await;
                 movies.set(parse_movies(&texts[0]));
                 duanju.set(parse_duanju(&texts[1]));
@@ -867,7 +907,7 @@ pub fn App() -> impl IntoElement {
                 upcoming.set(parse_upcoming(&texts[5]));
                 stage_inner.set("rows done".to_owned());
                 match records {
-                    Ok((status, text, next)) => {
+                    Ok(Ok((status, text, next))) => {
                         if status == 401 {
                             error.set("登录已过期，请重新登录".to_owned());
                         } else {
@@ -878,16 +918,20 @@ pub fn App() -> impl IntoElement {
                             let _ = Storage::set_item("token", &next);
                         }
                     }
-                    Err(ApiError::AuthExpired) => {
+                    Ok(Err(ApiError::AuthExpired)) => {
                         clear_session();
                         token.set(String::new());
                         proxy_port.set(0);
                         page.set("login");
                         error.set("登录已过期，请重新登录".to_owned());
                     }
-                    Err(ApiError::Network(reason)) => {
+                    Ok(Err(ApiError::Network(reason))) => {
                         error.set(format!("网络错误：{reason}"));
                     }
+                    Err(()) => error.set("继续观看加载超时，可刷新重试".into()),
+                }
+                if texts.iter().all(String::is_empty) && error.get_untracked().is_empty() {
+                    error.set("暂时无法加载首页内容，可刷新重试".into());
                 }
 
                 if proxy_port.get() == 0 {
@@ -946,23 +990,58 @@ pub fn App() -> impl IntoElement {
         config_asked.set(true);
         let site = server.clone();
         let session = token.clone();
+        let account = username.clone();
         let on = comments_on.clone();
+        let announcement = announcement.clone();
+        let seen = session_announcements.clone();
+        let danmaku = danmaku_default.clone();
+        let advanced = recommendations_on.clone();
+        let subscribe = tvbox.clone();
+        let role = admin.role.clone();
+        let offline_gate = offline.enabled.clone();
+        let rooms = watch_room.clone();
+        let media_details = details.clone();
+        let live = live_on.clone();
+        let web_live = web_live_on.clone();
         bg_bounded(async move {
-            let result = api(
-                &site.get(),
-                &session.get(),
-                "/api/server-config",
-                "GET",
-                None,
-                true,
-            )
-            .await;
+            let target = site.get_untracked();
+            let identity = account.get_untracked();
+            let auth = session.get_untracked();
+            let result = api(&target, &auth, "/api/server-config", "GET", None, true).await;
+            if session.get_untracked() != auth || site.get_untracked() != target
+                || account.get_untracked() != identity {
+                return;
+            }
             if let Ok((200, body, _)) = result {
-                if let Some(flag) = serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|value| value.get("EnableComments").and_then(|it| it.as_bool()))
-                {
-                    on.set(flag);
+                if let Ok(config) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(flag) = config["EnableComments"].as_bool() {
+                        on.set(flag);
+                    }
+                    if let Some(content) = config["Announcement"].as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                        use sha2::{Digest, Sha256};
+                        let digest = Sha256::new().chain_update(target.as_bytes())
+                            .chain_update([0]).chain_update(content.as_bytes()).finalize();
+                        let key = format!("announcement_{digest:x}");
+                        let every = config["AnnouncementDisplayMode"].as_str() == Some("every");
+                        let already_seen = if every {
+                            seen.get_untracked().contains(&target)
+                        } else {
+                            Storage::get_item(&key).as_deref() == Some("seen")
+                        };
+                        if !already_seen {
+                            announcement.set(Some((content.to_owned(), (!every).then_some(key))));
+                            seen.update(|sites| { sites.insert(target.clone()); });
+                        }
+                    }
+                    danmaku.set(config["DanmakuAutoLoadDefault"].as_bool().unwrap_or(true));
+                    advanced.set(config["AdvancedRecommendationEnabled"].as_bool().unwrap_or(false));
+                    rooms.configure(&config["WatchRoom"]);
+                    media_details.set_tmdb_image_base(config["TMDBImageBaseUrl"].as_str().unwrap_or_default());
+                    subscribe.set(config["TvboxSubscribeEnabled"].as_bool().unwrap_or(false));
+                    role.set(config["ManageUsersRole"].as_str().unwrap_or_default().to_owned());
+                    offline_gate.set(config["CanManageOfflineDownload"].as_bool().unwrap_or(false));
+                    live.set(config["CanWatchLive"].as_bool().unwrap_or(false));
+                    web_live.set(config["CanWatchWebLive"].as_bool().unwrap_or(false));
                 }
             }
         }, || {});
@@ -1024,8 +1103,9 @@ pub fn App() -> impl IntoElement {
     let duanju_open = {
         let details = details.clone();
         let origin = detail_origin.clone();
+        let page = page.clone();
         move |movie: Movie, source: String, source_name: String| {
-            origin.set("duanju");
+            origin.set(page.get_untracked());
             // The card already refused empty ids; the source comes from the
             // selected short-drama provider, not from the shared model.
             let item = search::SearchItem {
@@ -1052,6 +1132,7 @@ pub fn App() -> impl IntoElement {
         let token = token.clone();
         let query = search_query.clone();
         let state = search_state.clone();
+        let display = search_display.clone();
         let running = search_running.clone();
         let history = search_history.clone();
         let suggestions = search_suggestions.clone();
@@ -1064,8 +1145,13 @@ pub fn App() -> impl IntoElement {
             let request = revision.get();
             let _ = Storage::set_item("last_search", &value);
             suggestions.set(Vec::new());
+            if state.get_untracked().query != value {
+                display.update(search::DisplayOptions::clear_filters);
+            }
             history.add(&value);
-            if let Some(mut snapshot) = search::cache_get(&value) {
+            let site = server.get_untracked();
+            let session = token.get_untracked();
+            if let Some(mut snapshot) = search::cache_get(&site, &session, &value) {
                 snapshot.cached = true;
                 state.set(snapshot);
                 running.set(false);
@@ -1077,7 +1163,7 @@ pub fn App() -> impl IntoElement {
             });
             running.set(true);
             let started = std::time::Instant::now();
-            let handle = search::start(&server.get(), &token.get(), &value);
+            let handle = search::start(&site, &session, &value);
             let state = state.clone();
             let running = running.clone();
             let cache_key = value.clone();
@@ -1121,7 +1207,7 @@ pub fn App() -> impl IntoElement {
                     if finished {
                         running.set(false);
                         if snapshot.error.is_empty() {
-                            search::cache_put(&cache_key, &snapshot);
+                            search::cache_put(&site, &session, &snapshot);
                         }
                         break;
                     }
@@ -1202,6 +1288,7 @@ pub fn App() -> impl IntoElement {
     let user_input = username.clone();
     let password_input = password.clone();
     let login_page = page.clone();
+    let registration_button = registration.clone();
     let busy_login = busy.clone();
     let login_message = message.clone();
     let login_error = error.clone();
@@ -1276,16 +1363,34 @@ pub fn App() -> impl IntoElement {
     };
     let logout = {
         let token = token.clone();
+        let danmaku_default = danmaku_default.clone();
+        let recommendations_on = recommendations_on.clone();
+        let recommendations = recommendations.clone();
+        let watch_room = watch_room.clone();
+        let offline = offline.clone();
+        let admin = admin.clone();
+        let tvbox = tvbox.clone();
+        let live_on = live_on.clone();
+        let web_live_on = web_live_on.clone();
+        let web_live = web_live.clone();
+        let short_drama = short_drama.clone();
+        let source_catalog = source_catalog.clone();
+        let live = live.clone();
         let page = page.clone();
         let message = message.clone();
         let proxy_port = proxy_port.clone();
         let modules = modules.clone();
         let rows = rows.clone();
         let library = library.clone();
+        let media_details = details.clone();
         move || {
             // clear_session stops the proxy and drops token/username.
             clear_session();
             token.set(String::new());
+            search_revision.set(search_revision.get_untracked() + 1);
+            search_state.set(search::SearchSnapshot::default());
+            search_running.set(false);
+            search_display.update(search::DisplayOptions::clear_filters);
             // Leave the login page first, so the proxy effect cannot restart
             // with the empty token.
             page.set("login");
@@ -1296,6 +1401,22 @@ pub fn App() -> impl IntoElement {
             // Another account may have a different 评论 setting.
             config_asked.set(false);
             comments_on.set(true);
+            announcement.set(None);
+            session_announcements.set(std::collections::HashSet::new());
+            danmaku_default.set(true);
+            recommendations_on.set(false);
+            recommendations.clear();
+            watch_room.clear();
+            media_details.set_tmdb_image_base("");
+            offline.clear();
+            admin.clear();
+            tvbox.set(false);
+            live_on.set(false);
+            web_live_on.set(false);
+            web_live.clear();
+            live.clear();
+            short_drama.clear();
+            source_catalog.clear();
             message.set("已退出登录".to_owned());
         }
     };
@@ -1418,6 +1539,16 @@ pub fn App() -> impl IntoElement {
                                         .text_color(move || theme().primary_foreground),
                                     ),
                             )
+                            .child(plain_button("注册账号", 1.0, {
+                                let show = registration_button.clone();
+                                move || show.set(true)
+                            }))
+                            .child(plain_button("Telegram 登录", 1.0, move || {
+                                if !busy_login.get_untracked() {
+                                    telegram_sign_in.set(true);
+                                }
+                            }))
+                            .child(account::oidc_browser_entry(server_input, busy_login, scale.get()))
                             .child(
                                 text({
                                     let message = login_message.clone();
@@ -1450,6 +1581,17 @@ pub fn App() -> impl IntoElement {
                         let refresh = refresh.clone();
                         let open = open_detail.clone();
                         let browse = open_browse.clone();
+                        let direct_entry = direct_entry.clone();
+                        let source_catalog = source_catalog.clone();
+                        let recommendations_on = recommendations_on.clone();
+                        let recommendations = recommendations.clone();
+                        let watch_room = watch_room.clone();
+                        let offline = offline.clone();
+                        let admin = admin.clone();
+                        let live_on = live_on.clone();
+                        let web_live_on = web_live_on.clone();
+                        let web_live = web_live.clone();
+                        let live = live.clone();
                         let library = library.clone();
                         move || {
                             let sc = scale.get();
@@ -1483,14 +1625,104 @@ pub fn App() -> impl IntoElement {
                                                         .gap(px(8.0 * sc))
                                                         .px(px(12.0 * sc))
                                                         .child(quick_icon(ICON_LINK, sc, {
-                                                            let page = home_page.clone();
-                                                            move || page.set("play")
+                                                            let direct_entry = direct_entry.clone();
+                                                            move || direct_entry.set(true)
                                                         }))
                                                         .child(quick_icon(ICON_LIST, sc, {
-                                                            let page = home_page.clone();
-                                                            move || page.set("search")
+                                                            let source_catalog = source_catalog.clone();
+                                                            move || source_catalog.open()
                                                         })),
                                                 )
+                                                .child(when(
+                                                    { let role = admin.role.clone(); move || !role.get().is_empty() },
+                                                    {
+                                                        let page = home_page.clone();
+                                                        let admin = admin.clone();
+                                                        move || plain_button("站点管理", sc, {
+                                                            let page = page.clone();
+                                                            let admin = admin.clone();
+                                                            move || {
+                                                                admin.open();
+                                                                page.set("admin-users");
+                                                            }
+                                                        })
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    { let allowed = offline.enabled.clone(); move || allowed.get() },
+                                                    {
+                                                        let page = home_page.clone();
+                                                        let offline = offline.clone();
+                                                        move || plain_button("站点离线下载", sc, {
+                                                            let page = page.clone();
+                                                            let offline = offline.clone();
+                                                            move || {
+                                                                offline.refresh();
+                                                                page.set("offline-download");
+                                                            }
+                                                        })
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    { let room = watch_room.clone(); move || room.visible() },
+                                                    {
+                                                        let page = home_page.clone();
+                                                        let room = watch_room.clone();
+                                                        move || plain_button("观影室", sc, {
+                                                            let page = page.clone();
+                                                            let room = room.clone();
+                                                            move || {
+                                                                room.enter();
+                                                                page.set("watch-room");
+                                                            }
+                                                        })
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    { let enabled = live_on.clone(); move || enabled.get() },
+                                                    {
+                                                        let page = home_page.clone();
+                                                        let live = live.clone();
+                                                        move || plain_button("电视直播", sc, {
+                                                            let page = page.clone();
+                                                            let live = live.clone();
+                                                            move || {
+                                                                page.set("live");
+                                                                live.open();
+                                                            }
+                                                        })
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    { let enabled = web_live_on.clone(); move || enabled.get() },
+                                                    {
+                                                        let page = home_page.clone();
+                                                        let web_live = web_live.clone();
+                                                        move || plain_button("网络直播", sc, {
+                                                            let page = page.clone();
+                                                            let web_live = web_live.clone();
+                                                            move || {
+                                                                page.set("web-live");
+                                                                web_live.open();
+                                                            }
+                                                        })
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    { let enabled = recommendations_on.clone(); move || enabled.get() },
+                                                    {
+                                                        let page = home_page.clone();
+                                                        let recommendations = recommendations.clone();
+                                                        move || plain_button("高级推荐", sc, {
+                                                            let page = page.clone();
+                                                            let recommendations = recommendations.clone();
+                                                            move || {
+                                                                page.set("recommendations");
+                                                                recommendations.open();
+                                                            }
+                                                        })
+                                                    },
+                                                ))
                                                 .child(when(
                                                     {
                                                         let loading = loading.clone();
@@ -1585,6 +1817,7 @@ pub fn App() -> impl IntoElement {
                         let back = back_home.clone();
                         let query = search_query.clone();
                         let state = search_state.clone();
+                        let display = search_display.clone();
                         let running = search_running.clone();
                         let run = run_search.clone();
                         let open = open_search_detail.clone();
@@ -1603,6 +1836,7 @@ pub fn App() -> impl IntoElement {
                             search_view(
                                 query.clone(),
                                 state.clone(),
+                                display.clone(),
                                 running.clone(),
                                 history.clone(),
                                 history_error.clone(),
@@ -1640,18 +1874,113 @@ pub fn App() -> impl IntoElement {
                 .child(when(
                     {
                         let page = page.clone();
-                        move || page.get() == "duanju"
+                        move || matches!(page.get(), "duanju" | "source-search")
                     },
                     {
-                        let c = short_drama.clone();
+                        let short_drama = short_drama.clone();
+                        let source_catalog = source_catalog.clone();
+                        let page = page.clone();
                         let open = duanju_open.clone();
                         let port = proxy_port.clone();
                         let site = server.clone();
                         let scale = scale.clone();
                         let back = back_home.clone();
-                        move || duanju::page(c.clone(), open.clone(), {
-                            let back = back.clone(); move || back()
-                        }, port.get(), site.get(), scale.get())
+                        move || {
+                            let catalog = if page.get() == "source-search" { &source_catalog } else { &short_drama };
+                            duanju::page(catalog.clone(), open.clone(), {
+                                let back = back.clone(); move || back()
+                            }, port.get(), site.get(), scale.get())
+                        }
+                    },
+                ))
+                .child(when(
+                    { let shown = page.clone(); move || shown.get() == "admin-users" },
+                    {
+                        let admin = admin.clone();
+                        let back = back_home.clone();
+                        let scale = scale.clone();
+                        move || admin_users::page(admin.clone(), back.clone(), scale.get())
+                    },
+                ))
+                .child(when(
+                    { let page = page.clone(); move || page.get() == "offline-download" },
+                    {
+                        let offline = offline.clone();
+                        let selection = details.selection.clone();
+                        let page = page.clone();
+                        let back = back_home.clone();
+                        let scale = scale.clone();
+                        move || offline::page(offline.clone(), {
+                            let page = page.clone();
+                            let selection = selection.clone();
+                            move |title: String, url: String| {
+                                selection.set(standalone_selection("offline-download", title, url));
+                                page.set("play");
+                            }
+                        }, back.clone(), scale.get())
+                    },
+                ))
+                .child(when(
+                    { let page = page.clone(); move || page.get() == "watch-room" },
+                    {
+                        let room = watch_room.clone();
+                        let port = proxy_port.clone();
+                        let back = back_home.clone();
+                        let scale = scale.clone();
+                        move || watch_room::page(room.clone(), port.clone(), back.clone(), scale.get())
+                    },
+                ))
+                .child(when(
+                    { let page = page.clone(); move || matches!(page.get(), "live" | "web-live") },
+                    {
+                        let live = live.clone();
+                        let web_live = web_live.clone();
+                        let live_room = watch_room.clone();
+                        let selection = details.selection.clone();
+                        let page = page.clone();
+                        let back = back_home.clone();
+                        let scale = scale.clone();
+                        move || {
+                            let source = page.get();
+                            let controller = if source == "web-live" { &web_live } else { &live };
+                            live::page(controller.clone(), {
+                                let selection = selection.clone();
+                                let page = page.clone();
+                                let live_room = live_room.clone();
+                                move |name: String, link: String, id: String, locator: String| {
+                                    if page.get_untracked() != source { return; }
+                                    live_room.publish_live(&id, &name, &locator);
+                                    selection.set(standalone_selection(source, name, link));
+                                    page.set("play");
+                                }
+                            }, back.clone(), scale.get())
+                        }
+                    },
+                ))
+                .child(when(
+                    { let page = page.clone(); move || page.get() == "recommendations" },
+                    {
+                        let controller = recommendations.clone();
+                        let open = {
+                            let details = details.clone();
+                            let origin = detail_origin.clone();
+                            move |item: search::SearchItem| {
+                                origin.set("recommendations");
+                                let movie = Movie {
+                                    title: item.title.clone(), poster: item.poster.clone(),
+                                    year: item.year.clone(), ..Default::default()
+                                };
+                                details.open(movie, Some(item), Vec::new());
+                            }
+                        };
+                        let back = back_home.clone();
+                        let site = server.clone();
+                        let port = proxy_port.clone();
+                        let scale = scale.clone();
+                        move || recommendations::page(
+                            controller.clone(), open.clone(), back.clone(),
+                            site.get(), port.get(), scale.get(),
+                        )
                     },
                 ))
                 .child(when(
@@ -1679,6 +2008,7 @@ pub fn App() -> impl IntoElement {
                             library::me_page(
                                 library.clone(),
                                 notifications.clone(),
+                                tvbox.clone(),
                                 username.clone(),
                                 server.clone(),
                                 dark.read_only(),
@@ -1737,6 +2067,56 @@ pub fn App() -> impl IntoElement {
                             };
                             library::password_page(library.clone(), back, scale.get())
                         }
+                    },
+                ))
+                .child(when(
+                    { let shown = page.clone(); move || shown.get() == "tvbox-settings" },
+                    {
+                        let page = page.clone();
+                        let site = server.clone();
+                        let session = token.clone();
+                        let scale = scale.clone();
+                        move || account::tvbox_settings(site.get_untracked(), session.get_untracked(), {
+                            let page = page.clone();
+                            move || page.set("me")
+                        }, scale.get())
+                    },
+                ))
+                .child(when(
+                    { let shown = page.clone(); move || shown.get() == "tv-login-confirm" },
+                    {
+                        let page = page.clone();
+                        let site = server.clone();
+                        let session = token.clone();
+                        let scale = scale.clone();
+                        move || account::tv_login(site.get_untracked(), session.get_untracked(),
+                            move || page.set("me"), scale.get())
+                    },
+                ))
+                .child(when(
+                    { let shown = page.clone(); move || shown.get() == "telegram-settings" },
+                    {
+                        let page = page.clone();
+                        let site = server.clone();
+                        let session = token.clone();
+                        let scale = scale.clone();
+                        move || account::telegram_settings(site.get_untracked(), session.get_untracked(), {
+                            let page = page.clone();
+                            move || page.set("me")
+                        }, scale.get())
+                    },
+                ))
+                .child(when(
+                    { let page = page.clone(); move || page.get() == "email-settings" },
+                    {
+                        let page = page.clone();
+                        let site = server.clone();
+                        let session = token.clone();
+                        let scale = scale.clone();
+                        move || account::email_settings(site.get_untracked(), session.get_untracked(), {
+                            let page = page.clone();
+                            move || page.set("me")
+                        }, scale.get())
                     },
                 ))
                 .child(when(
@@ -1832,7 +2212,17 @@ pub fn App() -> impl IntoElement {
                         let token = token.clone();
                         let selection = details.selection.clone();
                         let page = page.clone();
-                        let back = { let page = page.clone(); move || page.set("detail") };
+                        let back = {
+                            let page = page.clone();
+                            let selection = selection.clone();
+                            move || page.set(match selection.get_untracked().info.source.as_str() {
+                                "directplay" => "home",
+                                "live" => "live",
+                                "web-live" => "web-live",
+                                "offline-download" => "offline-download",
+                                _ => "detail",
+                            })
+                        };
                         // The source list lives on the detail page, so「换源」
                         // goes back there with that list already open.
                         let actions = {
@@ -1866,12 +2256,14 @@ pub fn App() -> impl IntoElement {
                                 selection.get().info.source, selection.get().info.id)]
                         };
                         let build = {
+                            let room = watch_room.clone();
+                            let offline = offline.clone();
                             let port = port.clone(); let server = server.clone();
                             let token = token.clone(); let selection = selection.clone();
                             let back = back.clone(); let actions = actions.clone();
                             move |_: ReadSignal<String>, _| playback::page(
-                                port.clone(), server.clone(), token.clone(),
-                                selection.clone(), back.clone(), actions.clone())
+                                port.clone(), server.clone(), token.clone(), danmaku_default.clone(),
+                                selection.clone(), back.clone(), actions.clone(), room.clone(), offline.clone())
                         };
                         move || each(key.clone(), |key: &String| key.clone(), build.clone())
                     },
@@ -1905,6 +2297,60 @@ pub fn App() -> impl IntoElement {
                         }
                     })
                 }
+            },
+        ))
+        .child(when(
+            move || page.get() == "home" && announcement.get().is_some(),
+            move || announcement_dialog(announcement, scale.get()),
+        ))
+        .child(when(
+            move || page.get() == "login" && telegram_sign_in.get(),
+            {
+                let load = load_home.clone();
+                move || {
+                    let target = server.get_untracked();
+                    let login_site = target.clone();
+                    let load = load.clone();
+                    account::telegram_login(target, move || telegram_sign_in.set(false),
+                        move |user, auth| {
+                            if page.get_untracked() != "login" || busy.get_untracked()
+                                || server.get_untracked() != login_site {
+                                return;
+                            }
+                            save_session(&login_site, &user, &auth);
+                            username.set(user);
+                            token.set(auth);
+                            password.set(String::new());
+                            telegram_sign_in.set(false);
+                            error.set(String::new());
+                            message.set("登录成功".into());
+                            page.set("home");
+                            load();
+                        },
+                        scale.get())
+                }
+            },
+        ))
+        .child(when(
+            { let shown = registration.clone(); move || shown.get() },
+            {
+                let shown = registration.clone();
+                let server = server.clone();
+                let scale = scale.clone();
+                move || account::registration(server.get_untracked(), {
+                    let shown = shown.clone();
+                    move || shown.set(false)
+                }, scale.get())
+            },
+        ))
+        .child(when(
+            { let shown = direct_entry.clone(); move || shown.get() },
+            {
+                let shown = direct_entry.clone();
+                let selection = details.selection.clone();
+                let page = page.clone();
+                let scale = scale.clone();
+                move || direct_link_dialog(shown.clone(), selection.clone(), page.clone(), scale.get())
             },
         ))
         .child(confirm_dialog(
@@ -2174,6 +2620,91 @@ fn primary_button(label: &'static str, sc: f32, press: impl Fn() + 'static) -> i
         )
 }
 
+fn standalone_selection(source: &str, title: String, url: String) -> detail::Selection {
+    detail::Selection {
+        info: detail::Info {
+            title: title.clone(),
+            source: source.to_owned(),
+            source_name: match source {
+                "live" => "电视直播".into(),
+                "web-live" => "网络直播".into(),
+                _ => "直链".into(),
+            },
+            episodes: vec![url.clone()],
+            episode_titles: vec![title],
+            ..Default::default()
+        },
+        url,
+        ..Default::default()
+    }
+}
+
+fn announcement_dialog(
+    announcement: Signal<Option<(String, Option<String>)>>,
+    scale: f32,
+) -> impl IntoElement {
+    view().absolute().inset_0().items_center().justify_center()
+        .child(view().absolute().inset_0().bg(rgba(0x00000080)))
+        .child(view().w(px(300.0 * scale)).p_4().gap_3().rounded(px(14.0 * scale))
+            .bg(move || theme().background)
+            .child(text("站点公告").text_size(px(17.0 * scale)))
+            .child(scroll().max_h(px(260.0 * scale)).child(text(move || {
+                announcement.get().map(|(content, _)| content).unwrap_or_default()
+            }).text_size(px(14.0 * scale))))
+            .child(primary_button("知道了", scale, move || {
+                if let Some((_, Some(key))) = take_signal(announcement) {
+                    let _ = Storage::set_item(&key, "seen");
+                }
+            })))
+}
+
+fn direct_link_dialog(
+    shown: Signal<bool>,
+    selection: Signal<detail::Selection>,
+    page: Signal<&'static str>,
+    scale: f32,
+) -> impl IntoElement {
+    let draft = signal(String::new());
+    let invalid = signal(false);
+    let cancel = shown.clone();
+    let dismiss = cancel.clone();
+    let submit = {
+        let draft = draft.clone();
+        let invalid = invalid.clone();
+        move || {
+            let raw = draft.get_untracked();
+            let link = url::Url::parse(raw.trim()).ok().filter(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.has_host() && url.username().is_empty() && url.password().is_none()
+            });
+            let Some(link) = link else {
+                invalid.set(true);
+                return;
+            };
+            let link = String::from(link);
+            selection.set(standalone_selection("directplay", "直链播放".into(), link));
+            shown.set(false);
+            page.set("play");
+        }
+    };
+    view().absolute().inset_0().items_center().justify_center()
+        .child(view().absolute().inset_0().bg(rgba(0x00000080)).on_press(move || dismiss.set(false)))
+        .child(view().w(px(280.0 * scale)).p_4().gap_3().rounded(px(14.0))
+            .bg(move || theme().background)
+            .child(text("直链播放").text_size(px(17.0 * scale)))
+            .child(input().h(px(40.0 * scale)).placeholder("输入 HTTP 或 HTTPS 视频地址")
+                .value({ let draft = draft.clone(); move || draft.get() })
+                .on_change({ let invalid = invalid.clone(); move |value: &str| {
+                    draft.set(value.to_owned());
+                    invalid.set(false);
+                }})
+                .on_submit({ let submit = submit.clone(); move |_: &str| submit() }))
+            .child(when(move || invalid.get(), || text("请输入有效的视频地址").text_color(rgb(0xCC2222))))
+            .child(view().flex_row().justify_end().gap_2()
+                .child(plain_button("取消", scale, move || cancel.set(false)))
+                .child(primary_button("开始播放", scale, submit))))
+}
+
 /// The single confirmation dialog behind every destructive action.
 fn confirm_dialog(
     kind: Signal<&'static str>,
@@ -2405,6 +2936,7 @@ fn row_view(
 fn search_view(
     query: Signal<String>,
     state: Signal<search::SearchSnapshot>,
+    display: Signal<search::DisplayOptions>,
     running: Signal<bool>,
     history: Signal<Vec<String>>,
     history_error: Signal<String>,
@@ -2425,6 +2957,8 @@ fn search_view(
     let content = 390.0 * sc - 32.0 * sc;
     let card_w = (content - 16.0 * sc) / 3.0;
     let rows_state = state.clone();
+    let rows_display = display.clone();
+    let card_display = display.clone();
     let rows_site = site.clone();
     view()
         .flex_1()
@@ -2797,8 +3331,15 @@ fn search_view(
                                 }
                             },
                         ))
+                        .child(when(
+                            {
+                                let state = state.clone();
+                                move || state.get().result_count() > 0
+                            },
+                            move || search_controls(state.clone(), display.clone(), sc),
+                        ))
                         .child(each(
-                            move || search_grid_rows(&rows_state.get()),
+                            move || rows_display.get().rows(&rows_state.get()),
                             |row: &Vec<search::SearchItem>| {
                                 row.first()
                                     .map(|item| format!("{}:{}", item.source, item.id))
@@ -2820,14 +3361,20 @@ fn search_view(
                                             {
                                                 let site = site.clone();
                                                 let open = open.clone();
+                                                let display = card_display.clone();
                                                 move |item: ReadSignal<search::SearchItem>, _index| {
-                                                    search_grid_card(
-                                                        item,
-                                                        port,
-                                                        sc,
-                                                        card_w,
-                                                        site.clone(),
-                                                        open.clone(),
+                                                    view().flex_1().child(when(
+                                                        { let display = display.clone(); move || display.get().list },
+                                                        { let item = item.clone(); let open = open.clone(); move || {
+                                                            search_list_row(item.clone(), sc, open.clone())
+                                                        }},
+                                                    )).child(
+                                                        when(
+                                                            { let display = display.clone(); move || !display.get().list },
+                                                            { let site = site.clone(); let open = open.clone(); let display = display.clone(); move || {
+                                                                search_grid_card(item.clone(), display.clone(), port, sc, card_w, site.clone(), open.clone())
+                                                            }},
+                                                        )
                                                     )
                                                 }
                                             },
@@ -2840,25 +3387,126 @@ fn search_view(
         )
 }
 
-/// Flattens the per-source groups into poster rows, one entry per title.
-fn search_grid_rows(snapshot: &search::SearchSnapshot) -> Vec<Vec<search::SearchItem>> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut items: Vec<search::SearchItem> = Vec::new();
-    for group in &snapshot.groups {
-        for item in &group.items {
-            let key = format!("{}|{}", item.title.trim(), item.year.trim());
-            if seen.contains(&key) {
-                continue;
-            }
-            seen.push(key);
-            items.push(item.clone());
-        }
-    }
-    items.chunks(3).map(|chunk| chunk.to_vec()).collect()
+fn search_controls(
+    state: Signal<search::SearchSnapshot>,
+    display: Signal<search::DisplayOptions>,
+    scale: f32,
+) -> impl IntoElement {
+    let list = display.clone();
+    let exact = display.clone();
+    let order = display.clone();
+    let aggregate = display.clone();
+    let reset = display.clone();
+    let count_display = display.clone();
+    let count_state = state.clone();
+    view()
+        .px(px(16.0 * scale))
+        .gap_1()
+        .child(scroll().horizontal().h(px(38.0 * scale)).child(
+            view().flex_row().gap_2()
+                .child(search_option(move || if aggregate.get().all { "全部来源" } else { "聚合结果" }.into(), scale, {
+                    let display = display.clone();
+                    move || display.update(|options| options.all = !options.all)
+                }))
+                .child(search_option(move || if list.get().list { "列表" } else { "海报" }.into(), scale, {
+                    let display = display.clone();
+                    move || {
+                        let is_list = !display.get_untracked().list;
+                        display.update(|options| options.list = is_list);
+                        let _ = Storage::set_item("search_result_display", if is_list { "list" } else { "card" });
+                    }
+                }))
+                .child(search_option(move || if exact.get().exact { "精确匹配：开" } else { "精确匹配：关" }.into(), scale, {
+                    let display = display.clone();
+                    move || display.update(|options| options.exact = !options.exact)
+                }))
+                .child(search_option(move || order.get().order.label().into(), scale, {
+                    let display = display.clone();
+                    move || display.update(|options| options.order = options.order.next())
+                }))
+                .child(plain_button("重置筛选", scale, move || reset.update(search::DisplayOptions::clear_filters))),
+        ))
+        .child(search_filter_row("来源", state.clone(), display.clone(), search::Filter::Source, scale))
+        .child(search_filter_row("片名", state.clone(), display.clone(), search::Filter::Title, scale))
+        .child(search_filter_row("年份", state, display, search::Filter::Year, scale))
+        .child(text(move || {
+            let count = count_display.get().items(&count_state.get()).len();
+            if count == 0 { "当前筛选没有结果".into() } else { format!("显示 {count} 项结果") }
+        }).text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground))
+}
+
+fn search_filter_row(
+    label: &'static str,
+    state: Signal<search::SearchSnapshot>,
+    display: Signal<search::DisplayOptions>,
+    filter: search::Filter,
+    scale: f32,
+) -> impl IntoElement {
+    let all = display.clone();
+    scroll().horizontal().h(px(36.0 * scale)).child(
+        view().flex_row().gap_2()
+            .child(search_option({
+                let display = display.clone();
+                move || if filter.value(&display.get()).is_empty() {
+                    format!("✓ 全部{label}")
+                } else {
+                    format!("全部{label}")
+                }
+            }, scale, move || all.update(|options| filter.set(options, String::new()))))
+            .child(each(
+                move || filter.choices(&state.get()),
+                |entry: &(String, String)| entry.0.clone(),
+                move |entry: ReadSignal<(String, String)>, _| {
+                    let selected = display.clone();
+                    let change = display.clone();
+                    let choice = entry.clone();
+                    search_option(move || {
+                        let (key, title) = entry.get();
+                        if filter.value(&selected.get()) == key { format!("✓ {title}") } else { title }
+                    }, scale, move || {
+                        change.update(|options| filter.set(options, choice.get_untracked().0));
+                    })
+                },
+            )),
+    )
+}
+
+fn search_option(
+    label: impl Fn() -> String + 'static,
+    scale: f32,
+    press: impl Fn() + 'static,
+) -> impl IntoElement {
+    view().px(px(10.0 * scale)).py(px(5.0 * scale)).justify_center().rounded(px(8.0 * scale))
+        .bg(move || theme().muted)
+        .on_press(press)
+        .child(text(label).text_size(px(12.0 * scale)))
+}
+
+fn search_list_row(
+    item: ReadSignal<search::SearchItem>,
+    scale: f32,
+    open: impl Fn(search::SearchItem) + 'static,
+) -> impl IntoElement {
+    let selected = item.clone();
+    let title = item.clone();
+    view()
+        .flex_1()
+        .gap_1()
+        .p_2()
+        .rounded(px(8.0 * scale))
+        .bg(move || theme().muted)
+        .on_press(move || open(selected.get()))
+        .child(text(move || title.get().title).text_size(px(15.0 * scale)))
+        .child(text(move || {
+            let item = item.get();
+            [item.year, item.source_name, item.remarks]
+                .into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+        }).text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground))
 }
 
 fn search_grid_card(
     item: ReadSignal<search::SearchItem>,
+    display: Signal<search::DisplayOptions>,
     port: u16,
     scale: f32,
     card_w: f32,
@@ -2904,11 +3552,19 @@ fn search_grid_card(
                 ),
         )
         .child(
-            text(move || item.get().title.clone())
+            text(move || item.get().title)
                 .text_size(px(14.0 * scale))
                 .font_weight(nsh_core::element::FontWeight::SEMIBOLD)
                 .number_of_lines(1),
         )
+        .child(text(move || {
+            let item = item.get();
+            if display.get().all && !item.source_name.is_empty() {
+                if item.year.is_empty() { item.source_name } else { format!("{} · {}", item.year, item.source_name) }
+            } else {
+                item.year
+            }
+        }).text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground).number_of_lines(1))
 }
 
 fn quick_icon(

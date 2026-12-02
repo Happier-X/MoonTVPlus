@@ -2,7 +2,11 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 
+import { getAuthInfoFromCookie, verifySignature } from '@/lib/auth';
 import { getConfig } from '@/lib/config';
+import { getUserFeatureAccess } from '@/lib/permissions';
+import { listEnabledSourceScripts } from '@/lib/source-script';
+import { TOKEN_CONFIG } from '@/lib/token-config';
 import { CURRENT_VERSION } from '@/lib/version';
 
 export const runtime = 'nodejs';
@@ -19,6 +23,37 @@ export async function GET(request: NextRequest) {
     (source) => !source.disabled
   );
   const webLiveEnabled = publicConfig.WebLiveEnabled ?? false;
+  // This route is public, including for clients discovering sign-in options.
+  // Authenticate before exposing any account-specific feature flags.
+  const headers = { 'Cache-Control': 'private, no-store' };
+  const candidate = getAuthInfoFromCookie(request);
+  const now = Date.now();
+  const password = process.env.PASSWORD || '';
+  let auth = null;
+  if (candidate?.username && password) {
+    if (storageType === 'localstorage') {
+      if (candidate.password === password) auth = candidate;
+    } else if (
+      candidate.role && candidate.signature &&
+      typeof candidate.timestamp === 'number' && Number.isFinite(candidate.timestamp) &&
+      candidate.tokenId && candidate.refreshToken && candidate.refreshExpires &&
+      now < candidate.refreshExpires &&
+      await verifySignature(candidate.username, candidate.role, candidate.timestamp, candidate.signature, password)
+    ) {
+      if (now - candidate.timestamp <= TOKEN_CONFIG.ACCESS_TOKEN_AGE) {
+        auth = candidate;
+      } else if (request.headers.has('authorization')) {
+        return NextResponse.json({ error: 'Access token expired' }, { status: 401, headers });
+      }
+    }
+  }
+  const featureAccess = await getUserFeatureAccess(auth?.username);
+  const canManageOfflineDownload = process.env.NEXT_PUBLIC_ENABLE_OFFLINE_DOWNLOAD === 'true'
+    && Boolean(auth?.username && (auth.role === 'owner' || auth.role === 'admin'));
+  const manageUsersRole = storageType !== 'localstorage' && auth?.username
+    && (auth.role === 'owner' || auth.role === 'admin') ? auth.role : '';
+  const canWatchLive = liveEnabled && featureAccess.live;
+  const canWatchWebLive = webLiveEnabled && featureAccess.web_live;
 
   const isLiteMode = process.env.MOONTV_LITE === 'true';
 
@@ -41,7 +76,11 @@ export async function GET(request: NextRequest) {
   if (storageType === 'localstorage') {
     return NextResponse.json({
       SiteName: process.env.NEXT_PUBLIC_SITE_NAME || 'MoonTVPlus',
+      Announcement: process.env.ANNOUNCEMENT ||
+        '本网站仅提供影视信息搜索服务，所有内容均来自第三方网站。本站不存储任何视频资源，不对任何内容的准确性、合法性、完整性负责。',
+      AnnouncementDisplayMode: process.env.ANNOUNCEMENT_DISPLAY_MODE === 'every' ? 'every' : 'once',
       StorageType: 'localstorage',
+      TvboxSubscribeEnabled: process.env.ENABLE_TVBOX_SUBSCRIBE === 'true',
       Version: CURRENT_VERSION,
       TVModeEnabled: process.env.ENABLE_TV_MODE !== 'false',
       WatchRoom: watchRoomConfig,
@@ -49,17 +88,24 @@ export async function GET(request: NextRequest) {
       DanmakuAutoLoadDefault: true,
       EnableComments: false,
       LiveEnabled: liveEnabled,
+      CanManageOfflineDownload: canManageOfflineDownload,
+      CanWatchLive: canWatchLive,
+      CanWatchWebLive: canWatchWebLive,
       WebLiveEnabled: webLiveEnabled,
       EnableTelegramLogin: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_BOT_USERNAME && process.env.TELEGRAM_LOGIN_ENABLED !== 'false'),
       TelegramBotUsername: process.env.TELEGRAM_BOT_USERNAME || '',
-    });
+    }, { headers });
   }
 
   // 非 localStorage 模式，从数据库读取配置
   const config = await getConfig();
   const result = {
     SiteName: config.SiteConfig.SiteName,
+    TMDBImageBaseUrl: config.SiteConfig.TMDBImageBaseUrl || 'https://image.tmdb.org',
+    Announcement: config.SiteConfig.Announcement || '',
+    AnnouncementDisplayMode: config.SiteConfig.AnnouncementDisplayMode === 'every' ? 'every' : 'once',
     StorageType: storageType,
+    TvboxSubscribeEnabled: process.env.ENABLE_TVBOX_SUBSCRIBE === 'true',
     Version: CURRENT_VERSION,
     TVModeEnabled: process.env.ENABLE_TV_MODE !== 'false',
     WatchRoom: watchRoomConfig,
@@ -83,6 +129,10 @@ export async function GET(request: NextRequest) {
     // The clients hide 豆瓣短评 and 相关推荐 when this is off, as the web does.
     EnableComments: config.SiteConfig.EnableComments === true,
     LiveEnabled: liveEnabled,
+    ManageUsersRole: manageUsersRole,
+    CanManageOfflineDownload: canManageOfflineDownload,
+    CanWatchLive: canWatchLive,
+    CanWatchWebLive: canWatchWebLive,
     WebLiveEnabled: webLiveEnabled,
     loginBackgroundImage: config.ThemeConfig?.loginBackgroundImage || '',
     registerBackgroundImage: config.ThemeConfig?.registerBackgroundImage || '',
@@ -93,6 +143,7 @@ export async function GET(request: NextRequest) {
     progressThumbPresetId: config.ThemeConfig?.progressThumbPresetId || '',
     progressThumbCustomUrl: config.ThemeConfig?.progressThumbCustomUrl || '',
     // AI配置（只暴露功能开关，不暴露API密钥等敏感信息）
+    AdvancedRecommendationEnabled: (await listEnabledSourceScripts()).length > 0,
     AIEnabled: config.AIConfig?.Enabled || false,
     AIEnableHomepageEntry: config.AIConfig?.EnableHomepageEntry || false,
     AIEnableVideoCardEntry: config.AIConfig?.EnableVideoCardEntry || false,
@@ -100,5 +151,5 @@ export async function GET(request: NextRequest) {
     AIDefaultMessageNoVideo: config.AIConfig?.DefaultMessageNoVideo || '',
     AIDefaultMessageWithVideo: config.AIConfig?.DefaultMessageWithVideo || '',
   };
-  return NextResponse.json(result);
+  return NextResponse.json(result, { headers });
 }

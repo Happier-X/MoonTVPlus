@@ -1329,6 +1329,7 @@ pub(crate) fn app_version() -> String {
 pub fn me_page(
     controller: Controller,
     notifications: notifications::Controller,
+    tvbox: Signal<bool>,
     username: Signal<String>,
     server: Signal<String>,
     dark: ReadSignal<bool>,
@@ -1422,6 +1423,25 @@ pub fn me_page(
                 let c = controller.clone();
                 move || c.open_devices()
             }, scale))
+            .child(action_row("邮件通知", String::new, {
+                let c = controller.clone();
+                move || c.page.set("email-settings")
+            }, scale))
+            .child(action_row("Telegram 账号", String::new, {
+                let c = controller.clone();
+                move || c.page.set("telegram-settings")
+            }, scale))
+            .child(action_row("确认电视登录", String::new, {
+                let c = controller.clone();
+                move || c.page.set("tv-login-confirm")
+            }, scale))
+            .child(when(move || tvbox.get(), {
+                let controller = controller.clone();
+                move || action_row("TVBox 订阅", String::new, {
+                    let page = controller.page.clone();
+                    move || page.set("tvbox-settings")
+                }, scale)
+            }))
             .child(section_title("内容", scale))
             .child(me_entry(
                 ICON_LIST,

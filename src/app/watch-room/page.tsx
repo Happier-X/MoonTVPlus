@@ -12,9 +12,18 @@ import PageLayout from '@/components/PageLayout';
 import Toast, { ToastProps } from '@/components/Toast';
 import { useWatchRoomContext } from '@/components/WatchRoomProvider';
 
-import type { Room, RoomType } from '@/types/watch-room';
+import type { LiveState, Room, RoomType } from '@/types/watch-room';
 
 type TabType = 'create' | 'join' | 'list';
+
+function liveRoomPath(state: LiveState): string {
+  const webRoom = /^([a-zA-Z0-9_-]+):(?!\/\/)(.+)$/.exec(state.channelUrl || '');
+  if (webRoom) {
+    const params = new URLSearchParams({ platform: webRoom[1], roomId: webRoom[2] });
+    return `/web-live?${params}`;
+  }
+  return `/live?${new URLSearchParams({ id: state.channelId })}`;
+}
 
 function getScreenShareHostSupportError() {
   if (typeof window === 'undefined') return null;
@@ -227,10 +236,13 @@ function WatchRoomPageContent() {
     }
 
     autoJoinAttemptedRef.current = true;
+    const roomId = linkRoomId.trim().toUpperCase();
     joinRoom({
-      roomId: linkRoomId.trim().toUpperCase(),
+      roomId,
       userName: currentUsername,
     }).catch((error: any) => {
+      setJoinForm((current) => ({ ...current, roomId }));
+      setActiveTab('join');
       showToast(error.message || '加入房间失败', 'error');
     });
   }, [linkRoomId, watchRoom.isConnected, currentRoom, currentUsername, joinRoom]);
@@ -284,16 +296,7 @@ function WatchRoomPageContent() {
 
     const handleLiveChange = (state: any) => {
       if (state.type === 'live') {
-        // 判断是否为 weblive 格式（channelUrl 包含 platform:roomId）
-        if (state.channelUrl && state.channelUrl.includes(':')) {
-          // weblive 格式，导航到 web-live 页面
-          // channelId 是 sourceKey，channelUrl 是 platform:roomId
-          const [platform, roomId] = state.channelUrl.split(':');
-          router.push(`/web-live?platform=${platform}&roomId=${roomId}`);
-        } else {
-          // 普通 live 格式，导航到 live 页面
-          router.push(`/live?id=${state.channelId}`);
-        }
+        router.push(liveRoomPath(state));
       }
     };
 
@@ -403,15 +406,7 @@ function WatchRoomPageContent() {
                       if (state.searchTitle) params.set('stitle', state.searchTitle);
                       router.push(`/play?${params.toString()}`);
                     } else if (state.type === 'live') {
-                      // 判断是否为 weblive 格式（channelUrl 包含 platform:roomId）
-                      if (state.channelUrl && state.channelUrl.includes(':')) {
-                        // weblive 格式，导航到 web-live 页面
-                        const [platform, roomId] = state.channelUrl.split(':');
-                        router.push(`/web-live?platform=${platform}&roomId=${roomId}`);
-                      } else {
-                        // 普通 live 格式，导航到 live 页面
-                        router.push(`/live?id=${state.channelId}`);
-                      }
+                      router.push(liveRoomPath(state));
                     } else if (state.type === 'screen') {
                       router.push('/watch-room/screen');
                     }

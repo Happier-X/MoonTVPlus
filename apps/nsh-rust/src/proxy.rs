@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -203,6 +203,13 @@ fn query_value(path: &str, key: &str) -> Option<String> {
 }
 
 fn fetch_playlist(original: &str, config: &ProxyConfig) -> std::io::Result<(u16, String, Vec<u8>)> {
+    if is_site_url(original, &config.site)
+        && url::Url::parse(original).is_ok_and(|url| url.path() == "/api/web-live/proxy/proxy.m3u8"
+            || (url.path().starts_with("/api/offline-download/local/") && url.path().ends_with("/playlist.m3u8")))
+    {
+        let (status, content_type, _, body) = fetch(original, config, None)?;
+        return Ok((status, content_type, body));
+    }
     let playlist_url = format!(
         "{}/api/proxy-m3u8?url={}&source=directplay",
         config.site,
@@ -319,7 +326,7 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         };
         let (status, content_type, body) = fetch_playlist(&original, &config)?;
         if status != 200 {
-            eprintln!("proxy GET {} -> {} {}", request.path, status, body.len());
+            eprintln!("HLS playlist request failed: HTTP {status}");
             return respond(&mut stream, status, &content_type, &[], &body);
         }
         let mut text = String::from_utf8_lossy(&body).into_owned();
@@ -333,13 +340,12 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
             base = list[picked].url.clone();
             let (status, content_type, body) = fetch_playlist(&base, &config)?;
             if status != 200 {
-                eprintln!("proxy GET {} variant {} -> {} {}", request.path, picked, status, body.len());
+                eprintln!("HLS variant {picked} request failed: HTTP {status}");
                 return respond(&mut stream, status, &content_type, &[], &body);
             }
             text = String::from_utf8_lossy(&body).into_owned();
         }
         let rewritten = rewrite_playlist(&text, &base, &config.site, port);
-        eprintln!("proxy GET {} -> 200 {}", request.path, rewritten.len());
         return respond(
             &mut stream,
             200,
@@ -353,6 +359,13 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         let Some(target) = query_value(&request.path, "u").or_else(|| query_value(&request.path, "url")) else {
             return respond(&mut stream, 400, "text/plain", &[], b"missing url");
         };
+        if is_site_url(&target, &config.site)
+            && Url::parse(&target).is_ok_and(|url| url.path() == "/api/proxy/vod/segment")
+        {
+            if let Some(result) = relay_site_segment(&mut stream, &target, &config, request.range.as_deref()) {
+                return result;
+            }
+        }
         let (mut status, content_type, mut content_range, mut body) =
             fetch(&target, &config, request.range.as_deref())?;
         // Some sources wrap every segment in a JPEG header ("image masking"):
@@ -375,11 +388,158 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         if let Some(value) = content_range {
             extra.push(("Content-Range", value));
         }
-        eprintln!("proxy GET {} range={:?} -> {} {} {}", request.path, request.range, status, segment_type, body.len());
         return respond(&mut stream, status, segment_type, &extra, &body);
     }
 
     respond(&mut stream, 404, "text/plain", &[], b"not found")
+}
+
+/// The VOD endpoint streams bytes. Preserve that property through loopback.
+/// Use the bounded prefix path for JPEG-wrapped MPEG-TS.
+fn relay_site_segment(
+    stream: &mut TcpStream,
+    target: &str,
+    config: &ProxyConfig,
+    range: Option<&str>,
+) -> Option<std::io::Result<()>> {
+    relay_site_segment_range(stream, target, config, range, range)
+}
+
+fn relay_site_segment_range(
+    stream: &mut TcpStream,
+    target: &str,
+    config: &ProxyConfig,
+    upstream_range: Option<&str>,
+    requested_range: Option<&str>,
+) -> Option<std::io::Result<()>> {
+    static MEDIA_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = MEDIA_AGENT.get_or_init(|| ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(10))
+        .build());
+    let mut request = agent.get(target)
+        .set("Authorization", &format!("Bearer {}", config.token))
+        .set("User-Agent", &config.ua)
+        .set("Accept", "*/*")
+        .set("Accept-Encoding", "identity");
+    if let Some(range) = upstream_range {
+        request = request.set("Range", range);
+    }
+    let response = match request.call() {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+        Err(_) => return Some(respond(stream, 502, "text/plain", &[
+            ("X-MoonTV-Stage", "site-headers".into()),
+        ], b"Site media request failed")),
+    };
+    let status = response.status();
+    let upstream = ("X-MoonTV-Upstream-Status", status.to_string());
+    if !matches!(status, 200 | 206) {
+        let stage = if (300..400).contains(&status) { "site-redirect" } else { "site-status" };
+        let code = if (400..600).contains(&status) { status } else { 502 };
+        return Some(respond(stream, code, "text/plain", &[
+            upstream, ("X-MoonTV-Stage", stage.into()),
+        ], b"Site media response failed"));
+    }
+    let segment_type = if response.header("Content-Type").is_some_and(|value| value.contains("mp4")) {
+        "video/mp4"
+    } else {
+        "video/mp2t"
+    };
+    let length = response.header("Content-Length").and_then(|value| value.parse().ok());
+    let mut headers = vec![upstream, ("Accept-Ranges", "bytes".into())];
+    if let Some(value) = response.header("Content-Range") {
+        headers.push(("Content-Range", value.to_owned()));
+    }
+    let mut reader = response.into_reader();
+    let mut prefix = Vec::with_capacity(2);
+    if let Err(error) = reader.by_ref().take(2).read_to_end(&mut prefix) {
+        let code = match error.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => 504,
+            _ => 502,
+        };
+        headers.truncate(1);
+        headers.push(("X-MoonTV-Stage", "site-first-bytes".into()));
+        return Some(respond(stream, code, "text/plain", &headers, b"Site media body unavailable"));
+    }
+    if prefix.starts_with(&[0xFF, 0xD8]) {
+        if status == 206 && upstream_range.is_some() {
+            // The upstream range is measured in the wrapped file, not the TS.
+            drop(reader);
+            return relay_site_segment_range(stream, target, config, None, requested_range);
+        }
+        if status != 200 { return None; }
+        let range_end = match requested_range {
+            None | Some("bytes=0-") => None,
+            Some(range) => match range.strip_prefix("bytes=0-").and_then(|end| end.parse::<u64>().ok()) {
+                Some(end) => Some(end),
+                None => return None,
+            },
+        };
+        headers.truncate(1);
+        return Some(relay_masked_site_segment(stream, reader, prefix, length, requested_range, range_end, headers));
+    }
+    headers.push(("X-MoonTV-Stage", "stream".into()));
+    Some((|| {
+        respond_head(stream, status, segment_type, &headers, length)?;
+        stream.write_all(&prefix)?;
+        std::io::copy(&mut reader, stream)?;
+        stream.flush()
+    })())
+}
+
+fn relay_masked_site_segment(
+    stream: &mut TcpStream,
+    mut reader: impl Read,
+    mut prefix: Vec<u8>,
+    wrapped_length: Option<u64>,
+    requested_range: Option<&str>,
+    range_end: Option<u64>,
+    mut headers: Vec<(&str, String)>,
+) -> std::io::Result<()> {
+    const PREFIX_LIMIT: usize = 4096 + 2 * 188;
+    // Stop reading as soon as three TS sync bytes establish the packet start.
+    let mut chunk = [0; 512];
+    let offset = loop {
+        if let Some(offset) = mpeg_ts_offset(&prefix) { break Some(offset); }
+        let room = (PREFIX_LIMIT - prefix.len()).min(chunk.len());
+        if room == 0 { break None; }
+        match reader.read(&mut chunk[..room]) {
+            Ok(0) => break None,
+            Ok(read) => prefix.extend_from_slice(&chunk[..read]),
+            Err(error) => {
+                let code = match error.kind() {
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => 504,
+                    _ => 502,
+                };
+                headers.push(("X-MoonTV-Stage", "site-masked-prefix".into()));
+                return respond(stream, code, "text/plain", &headers, b"Site media prefix unavailable");
+            }
+        }
+    };
+    let Some(offset) = offset else {
+        headers.push(("X-MoonTV-Stage", "site-masked-prefix".into()));
+        return respond(stream, 502, "text/plain", &headers, b"Masked media did not contain an MPEG-TS prefix");
+    };
+    let length = wrapped_length.and_then(|length| length.checked_sub(offset as u64));
+    let mut status = 200;
+    let mut send_length = length;
+    if let Some(total) = length.filter(|total| *total > 0 && requested_range.is_some()) {
+        let end = range_end.map_or(total - 1, |end| end.min(total - 1));
+        status = 206;
+        send_length = Some(end + 1);
+        headers.push(("Content-Range", format!("bytes 0-{end}/{total}")));
+    }
+    headers.push(("Accept-Ranges", "bytes".into()));
+    headers.push(("X-MoonTV-Stage", "stream-unmasked".into()));
+    respond_head(stream, status, "video/mp2t", &headers, send_length)?;
+    let mut data = (&prefix[offset..]).chain(reader);
+    if let Some(length) = send_length {
+        std::io::copy(&mut data.take(length), stream)?;
+    } else {
+        std::io::copy(&mut data, stream)?;
+    }
+    stream.flush()
 }
 
 fn fetch(
@@ -388,21 +548,20 @@ fn fetch(
     range: Option<&str>,
 ) -> std::io::Result<(u16, String, Option<String>, Vec<u8>)> {
     let mut request = ureq::get(target)
+        .timeout(Duration::from_secs(10))
         .set("User-Agent", &config.ua)
         .set("Accept", "*/*");
-    if target.starts_with(&config.site) {
+    if is_site_url(target, &config.site) {
         request = request.set("Authorization", &format!("Bearer {}", config.token));
     }
     if let Some(value) = range {
         request = request.set("Range", value);
     }
-    let result = request.call();
-    if let Err(ref error) = result { eprintln!("moontv proxy fetch error {target}: {error}"); }
-    let response = match result {
+    let response = match request.call() {
         Ok(response) => response,
         Err(ureq::Error::Status(_, response)) => response,
-        Err(error) => {
-            return Ok((502, "text/plain".to_owned(), None, error.to_string().into_bytes()));
+        Err(_) => {
+            return Ok((502, "text/plain".to_owned(), None, b"Upstream media request failed".to_vec()));
         }
     };
     let status = response.status();
@@ -412,15 +571,28 @@ fn fetch(
         .to_owned();
     let content_range = response.header("content-range").map(|value| value.to_owned());
     let mut body = Vec::new();
-    response.into_reader().read_to_end(&mut body)?;
+    if let Err(error) = response.into_reader().read_to_end(&mut body) {
+        let status = match error.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => 504,
+            _ => 502,
+        };
+        return Ok((status, "text/plain".to_owned(), None, b"Upstream media read failed".to_vec()));
+    }
     Ok((status, content_type, content_range, body))
+}
+
+fn is_site_url(target: &str, site: &str) -> bool {
+    let (Ok(target), Ok(site)) = (url::Url::parse(target), url::Url::parse(site)) else {
+        return false;
+    };
+    target.origin() == site.origin()
 }
 
 fn fetch_image(target: &str, config: &ProxyConfig) -> Option<(String, Vec<u8>)> {
     let mut request = ureq::get(target)
         .set("User-Agent", &config.ua)
         .set("Accept", "image/avif,image/webp,image/*,*/*;q=0.8");
-    if target.starts_with(&config.site) {
+    if is_site_url(target, &config.site) {
         request = request.set("Authorization", &format!("Bearer {}", config.token));
     }
     let referer = referer_for_image(target);
@@ -455,20 +627,21 @@ fn is_image_masked(body: &[u8]) -> bool {
 
 /// Drops the JPEG wrapper and returns the MPEG-TS payload that follows it.
 fn strip_image_prefix(body: Vec<u8>) -> Vec<u8> {
-    const PACKET: usize = 188;
     if !is_image_masked(&body) {
         return body;
     }
-    let limit = body.len().saturating_sub(PACKET * 2).min(4096);
-    for index in 0..limit {
-        if body[index] == 0x47
-            && body[index + PACKET] == 0x47
-            && body[index + PACKET * 2] == 0x47
-        {
-            return body[index..].to_vec();
-        }
+    match mpeg_ts_offset(&body) {
+        Some(offset) => body[offset..].to_vec(),
+        None => body,
     }
-    body
+}
+
+fn mpeg_ts_offset(body: &[u8]) -> Option<usize> {
+    const PACKET: usize = 188;
+    let limit = body.len().saturating_sub(PACKET * 2).min(4096);
+    (0..limit).find(|&index| {
+        body[index] == 0x47 && body[index + PACKET] == 0x47 && body[index + PACKET * 2] == 0x47
+    })
 }
 
 /// Applies a `bytes=start-end` range to an already stripped segment.
@@ -502,6 +675,18 @@ fn respond(
     extra: &[(&str, String)],
     body: &[u8],
 ) -> std::io::Result<()> {
+    respond_head(stream, status, content_type, extra, Some(body.len() as u64))?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn respond_head(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    extra: &[(&str, String)],
+    length: Option<u64>,
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
@@ -513,16 +698,16 @@ fn respond(
         _ => "Error",
     };
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
     );
+    if let Some(length) = length {
+        head.push_str(&format!("Content-Length: {length}\r\n"));
+    }
     for (name, value) in extra {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    stream.write_all(head.as_bytes())
 }
 
 fn absolute(uri: &str, base: &Url) -> String {

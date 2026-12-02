@@ -24,10 +24,41 @@ pub struct Info {
     pub rating_count: i64,
     pub genres: Vec<String>,
     pub countries: Vec<String>,
+    pub languages: Vec<String>,
     pub directors: Vec<String>,
     pub actors: Vec<String>,
     /// TMDB stills as absolute image URLs; empty hides the strip.
     pub stills: Vec<String>,
+    pub(super) tmdb: TmdbMetadata,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct TmdbMetadata {
+    languages: Vec<String>,
+    rating: String,
+    rating_count: u64,
+    directors: Vec<String>,
+    actors: Vec<TmdbActor>,
+    stills: Vec<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct TmdbActor {
+    name: String,
+    character: String,
+    portrait: String,
+}
+
+impl TmdbMetadata {
+    fn merge(self, info: &mut Info) {
+        if info.stills.is_empty() { info.stills = self.stills.clone(); }
+        if info.directors.is_empty() { info.directors = self.directors.clone(); }
+        if info.actors.is_empty() {
+            info.actors = self.actors.iter().map(|actor| actor.name.clone()).collect();
+        }
+        if info.languages.is_empty() { info.languages = self.languages.clone(); }
+        info.tmdb = self;
+    }
 }
 
 #[derive(Clone, PartialEq, Default)]
@@ -92,9 +123,9 @@ pub struct Controller {
     /// `(source, id, index)` of the source being left, consumed by the next
     /// successful `load`.
     switch_from: Signal<Option<(String, String, usize)>>,
-    /// `(title, stills, directors, actors)` — switching sources of the same
-    /// title reuses the last TMDB result instead of searching again.
-    stills_cache: Signal<Option<(String, Vec<String>, Vec<String>, Vec<String>)>>,
+    /// Reuse the last TMDB result when switching sources of the same title.
+    stills_cache: Signal<Option<(String, String, String, TmdbMetadata)>>,
+    tmdb_image_base: Signal<String>,
     /// Douban short reviews, appended page by page (20 at a time).
     pub comments: Signal<Vec<Comment>>,
     pub comments_more: Signal<bool>,
@@ -126,11 +157,24 @@ impl Controller {
             last_index: signal(None), switch_from: signal(None),
             continue_play: signal(None), tried: signal(Vec::new()),
             stills_cache: signal(None),
+            tmdb_image_base: signal(String::new()),
             comments: signal(Vec::new()), comments_more: signal(false),
             comments_loading: signal(false), comments_error: signal(String::new()),
             recos: signal(Vec::new()),
             comments_enabled: signal(true),
             server, token, username, page, port }
+    }
+
+    pub fn set_tmdb_image_base(&self, base: &str) {
+        let base = url::Url::parse(base).ok().filter(|url| {
+            matches!(url.scheme(), "http" | "https") && url.has_host()
+                && url.username().is_empty() && url.password().is_none()
+                && url.query().is_none() && url.fragment().is_none()
+        }).map(|url| url.as_str().trim_end_matches('/').to_owned()).unwrap_or_default();
+        if self.tmdb_image_base.get_untracked() != base {
+            self.tmdb_image_base.set(base);
+            self.stills_cache.set(None);
+        }
     }
 
     fn accept_token(&self, next: Option<String>) {
@@ -195,7 +239,7 @@ impl Controller {
             self.load(item);
             return;
         }
-        let mut candidates = search::cache_get(&movie.title).map(|snapshot| {
+        let mut candidates = search::cache_get(&self.server.get_untracked(), &self.token.get_untracked(), &movie.title).map(|snapshot| {
             snapshot.groups.into_iter().flat_map(|group| group.items).filter(|item| {
                 item.title.trim() == movie.title.trim()
                     && (movie.year.is_empty() || item.year.is_empty() || item.year == movie.year)
@@ -281,9 +325,11 @@ impl Controller {
         info.rating_count = 0;
         info.genres.clear();
         info.countries.clear();
+        info.languages.clear();
         info.directors.clear();
         info.actors.clear();
         info.stills.clear();
+        info.tmdb = TmdbMetadata::default();
         self.info.set(info);
         let this = self.clone();
         let timeout = self.clone();
@@ -418,18 +464,8 @@ impl Controller {
     fn enrich(&self, request: u64, douban_id: String) {
         let title = self.info.get().title.trim().to_owned();
         if title.is_empty() && douban_id.is_empty() { return; }
-        let cached = self.stills_cache.get()
-            .filter(|(key, stills, _, _)| !stills.is_empty() && (title.is_empty() || key == &title));
-        if let Some((_, stills, directors, actors)) = cached.clone() {
-            let mut info = self.info.get();
-            if info.stills.is_empty() { info.stills = stills; }
-            if info.directors.is_empty() { info.directors = directors; }
-            if info.actors.is_empty() { info.actors = actors; }
-            self.info.set(info);
-        }
         let this = self.clone();
         let generation = self.generation.get();
-        let cached_hit = cached.is_some();
         bg(async move {
             if !douban_id.is_empty() {
                 let path = format!("/api/douban/detail?id={}", urlencoding::encode(&douban_id));
@@ -450,17 +486,23 @@ impl Controller {
             }
             // The cast is only a fallback for titles Douban does not know, so
             // it is fetched together with the stills and merged when empty.
-            if title.is_empty() || cached_hit { return; }
-            let Some((stills, directors, actors)) = fetch_tmdb(&this, &title).await else { return; };
+            if title.is_empty() { return; }
+            let year = this.info.get().year;
+            let site = this.server.get_untracked();
+            let metadata = match this.stills_cache.get() {
+                Some((cached_site, key, cached_year, metadata))
+                    if cached_site == site && key == title && cached_year == year => metadata,
+                _ => {
+                    let Some(metadata) = fetch_tmdb(&this, &title, &year).await else { return; };
+                    metadata
+                }
+            };
             if this.generation.get() != generation || this.request.get() != request { return; }
-            if !stills.is_empty() || !actors.is_empty() || !directors.is_empty() {
-                this.stills_cache.set(Some((title.clone(), stills.clone(),
-                    directors.clone(), actors.clone())));
+            if metadata != TmdbMetadata::default() {
+                this.stills_cache.set(Some((site, title, year, metadata.clone())));
             }
             let mut info = this.info.get();
-            if info.stills.is_empty() { info.stills = stills; }
-            if info.directors.is_empty() { info.directors = directors; }
-            if info.actors.is_empty() { info.actors = actors; }
+            metadata.merge(&mut info);
             this.info.set(info);
         });
     }
@@ -518,6 +560,7 @@ impl Controller {
         }
         if info.genres.is_empty() { info.genres = strings(&value["genres"]); }
         if info.countries.is_empty() { info.countries = strings(&value["countries"]); }
+        if info.languages.is_empty() { info.languages = strings(&value["languages"]); }
         if info.directors.is_empty() { info.directors = names(&value["directors"]); }
         if info.actors.is_empty() {
             info.actors = names(&value["actors"]).into_iter().take(8).collect();
@@ -809,14 +852,6 @@ fn dedup_sources(items: &mut Vec<search::SearchItem>) {
         && seen.insert((item.source.clone(), item.id.clone())));
 }
 
-/// One field out of an array of objects, positionally aligned with the array
-/// itself so `crew` jobs and names stay paired.
-fn keys(value: &serde_json::Value, key: &str) -> Vec<String> {
-    value.as_array().map(|items| items.iter()
-        .map(|item| item[key].as_str().unwrap_or_default().trim().to_owned())
-        .collect()).unwrap_or_default()
-}
-
 /// `[{ name }]` from the Douban route, in order, blanks dropped.
 fn names(value: &serde_json::Value) -> Vec<String> {
     value.as_array().map(|items| items.iter()
@@ -844,13 +879,15 @@ fn normalize_title(title: &str) -> String {
 async fn fetch_tmdb(
     controller: &Controller,
     title: &str,
-) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
+    year: &str,
+) -> Option<TmdbMetadata> {
+    let image_base = controller.tmdb_image_base.get_untracked();
+    let image_base = if image_base.is_empty() { "https://image.tmdb.org" } else { &image_base };
     let path = format!("/api/tmdb/search?query={}", urlencoding::encode(title));
     let (status, body, _) = api(&controller.server.get(), &controller.token.get(), &path,
         "GET", None, true).await.ok()?;
     if status != 200 { return None; }
     let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
-    let year = controller.info.get().year;
     let wanted = normalize_title(title);
     let mut best: Option<(bool, i64, String)> = None;
     for item in value["results"].as_array()? {
@@ -869,7 +906,7 @@ async fn fetch_tmdb(
         if wanted.is_empty() || !names.iter().any(|name| name == &wanted) { continue; }
         let date = item["release_date"].as_str().or_else(|| item["first_air_date"].as_str())
             .unwrap_or_default();
-        let matches_year = !year.is_empty() && date.get(0..4) == Some(year.as_str());
+        let matches_year = !year.is_empty() && date.get(0..4) == Some(year);
         let candidate = (matches_year, id, kind);
         best = match best {
             Some(current) if current.0 || !matches_year => Some(current),
@@ -878,35 +915,64 @@ async fn fetch_tmdb(
         if matches_year { break; }
     }
     let (_, id, kind) = best?;
-    let (mut directors, mut actors) = (Vec::new(), Vec::new());
+    let mut metadata = TmdbMetadata::default();
+    let detail_path = format!("/api/tmdb/detail?id={id}&type={kind}");
+    if let Ok((200, body, _)) = api(&controller.server.get(), &controller.token.get(),
+        &detail_path, "GET", None, true).await
+    {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+            metadata.languages = value["spoken_languages"].as_array().into_iter().flatten()
+                .filter_map(|language| language["name"].as_str().filter(|name| !name.is_empty())
+                    .or_else(|| language["english_name"].as_str().filter(|name| !name.is_empty())))
+                .map(str::to_owned)
+                .collect();
+            metadata.rating_count = value["vote_count"].as_u64().unwrap_or_default();
+            if let Some(rating) = value["vote_average"].as_f64().filter(|score| *score > 0.0) {
+                metadata.rating = format!("{rating:.1}");
+            }
+        }
+    }
     let credits_path = format!("/api/tmdb/credits?id={id}&type={kind}");
     if let Ok((200, body, _)) = api(&controller.server.get(), &controller.token.get(),
         &credits_path, "GET", None, true).await
     {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
-            actors = keys(&value["cast"], "name").into_iter().take(8).collect();
-            directors = keys(&value["crew"], "job").into_iter()
-                .zip(keys(&value["crew"], "name"))
-                .filter(|(job, _)| job == "Director" || job == "Creator")
-                .map(|(_, name)| name)
+            metadata.actors = value["cast"].as_array().into_iter().flatten()
+                .filter_map(|person| {
+                    let name = person["name"].as_str()?.trim();
+                    if name.is_empty() { return None; }
+                    let portrait = person["profile_path"].as_str()
+                        .filter(|path| path.starts_with('/') && !path.starts_with("//"))
+                        .map(|path| format!("{image_base}/t/p/w185{path}"))
+                        .unwrap_or_default();
+                    Some(TmdbActor {
+                        name: name.to_owned(),
+                        character: person["character"].as_str().unwrap_or_default().to_owned(),
+                        portrait,
+                    })
+                }).take(8).collect();
+            metadata.directors = value["crew"].as_array().into_iter().flatten()
+                .filter(|person| matches!(person["job"].as_str(), Some("Director" | "Creator")))
+                .filter_map(|person| person["name"].as_str().map(str::to_owned))
                 .take(4)
                 .collect();
         }
     }
     let path = format!("/api/tmdb/images?id={id}&type={kind}");
-    let (status, body, _) = api(&controller.server.get(), &controller.token.get(), &path,
-        "GET", None, true).await.ok()?;
-    if status != 200 { return None; }
-    let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
-    let list = value["list"].as_array()?;
+    let value: serde_json::Value = match api(&controller.server.get(), &controller.token.get(), &path,
+        "GET", None, true).await
+    {
+        Ok((200, body, _)) => serde_json::from_str(&body).unwrap_or_default(),
+        _ => serde_json::Value::Null,
+    };
     let mut backdrops = Vec::new();
     let mut posters = Vec::new();
-    for item in list {
+    for item in value["list"].as_array().into_iter().flatten() {
         let Some(path) = item["file_path"].as_str().filter(|path| !path.is_empty()) else { continue; };
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             path.to_owned()
         } else {
-            format!("https://image.tmdb.org/t/p/w300{path}")
+            format!("{image_base}/t/p/w300{path}")
         };
         match item["imageType"].as_str() {
             Some("poster") => posters.push(url),
@@ -916,7 +982,8 @@ async fn fetch_tmdb(
     let mut stills = backdrops;
     stills.append(&mut posters);
     stills.truncate(18);
-    Some((stills, directors, actors))
+    metadata.stills = stills;
+    Some(metadata)
 }
 
 fn strings(value: &serde_json::Value) -> Vec<String> {
@@ -1027,6 +1094,14 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                     },
                 ))
                 .child(when(
+                    { let i = meta.clone(); move || !i.get().languages.is_empty() },
+                    {
+                        let i = meta.clone();
+                        move || text({ let i = i.clone(); move || format!("语言：{}", i.get().languages.join(" / ")) })
+                            .text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground)
+                    },
+                ))
+                .child(when(
                     { let c = controller.clone(); move || !c.info.get().source.is_empty() },
                     {
                         let c = controller.clone();
@@ -1062,11 +1137,67 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             },
         ))
         .child(when(
-            { let i = meta.clone(); move || !i.get().actors.is_empty() },
+            { let i = meta.clone(); move || !i.get().tmdb.rating.is_empty() },
+            {
+                let i = meta.clone();
+                move || text({ let i = i.clone(); move || {
+                    let tmdb = i.get().tmdb;
+                    if tmdb.rating_count > 0 {
+                        format!("TMDB {} · {} 人评价", tmdb.rating, tmdb.rating_count)
+                    } else {
+                        format!("TMDB {}", tmdb.rating)
+                    }
+                }}).text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            { let i = meta.clone(); move || {
+                let info = i.get();
+                !info.actors.is_empty() && !info.actors.iter().map(String::as_str)
+                    .eq(info.tmdb.actors.iter().map(|actor| actor.name.as_str()))
+            }},
             {
                 let i = meta.clone();
                 move || text({ let i = i.clone(); move || format!("主演：{}", i.get().actors.join(" / ")) })
                     .text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
+            { let i = meta.clone(); move || !i.get().tmdb.actors.is_empty() },
+            {
+                let i = meta.clone();
+                let site = stills_site.clone();
+                move || {
+                    let i = i.clone();
+                    let site = site.clone();
+                    view().gap_1()
+                        .child(text("TMDB 演员").text_size(px(12.0 * scale)))
+                        .child(scroll().horizontal().h(px(148.0 * scale)).child(view().flex_row().gap_2()
+                            .child(each(
+                                move || i.get().tmdb.actors.into_iter().enumerate().collect::<Vec<_>>(),
+                                |(index, _): &(usize, TmdbActor)| *index,
+                                move |entry: ReadSignal<(usize, TmdbActor)>, _| {
+                                    let site = site.clone();
+                                    view().w(px(82.0 * scale)).p_1().gap_1().items_center()
+                                        .rounded(px(6.0 * scale)).bg(move || theme().muted)
+                                        .on_press(move || {
+                                            let url = format!("https://baike.baidu.com/item/{}", urlencoding::encode(&entry.get_untracked().1.name));
+                                            bg(async move { let _ = open_url(url).await; });
+                                        })
+                                        .child(view().w(px(68.0 * scale)).h(px(92.0 * scale))
+                                            .items_center().justify_center().rounded(px(5.0 * scale)).overflow_hidden()
+                                            .child(text(move || entry.get().1.name.chars().next().map(|initial| initial.to_string()).unwrap_or_default()))
+                                            .child(when(move || !entry.get().1.portrait.is_empty(), move || {
+                                                let site = site.clone();
+                                                image(move || image_url(port, &site, &entry.get().1.portrait))
+                                                    .absolute().inset_0().w_full().h_full()
+                                            })))
+                                        .child(text(move || entry.get().1.name).text_size(px(12.0 * scale)).number_of_lines(1))
+                                        .child(text(move || entry.get().1.character).text_size(px(10.0 * scale))
+                                            .text_color(move || theme().muted_foreground).number_of_lines(1))
+                                },
+                            ))))
+                }
             },
         ))
         .child(text({ let info = controller.info.clone(); move || info.get().description }).text_size(px(14.0 * scale)).number_of_lines(8))
