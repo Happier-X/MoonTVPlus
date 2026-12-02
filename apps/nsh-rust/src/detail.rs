@@ -1201,8 +1201,9 @@ fn seasons_panel(controller: Controller, id: i64, port: u16, site: String, scale
                 .child(when(move || details.get().is_some(), move || {
                     let Some(selected) = details.get() else { return view(); };
                     let poster = image_url(port, &site, &selected.poster);
+                    let has_poster = !poster.is_empty();
                     view().gap_1()
-                        .child(when(move || !poster.is_empty(), move || image(poster.clone())
+                        .child(when(move || has_poster, move || image(poster.clone())
                             .w(px(70.0 * scale)).h(px(105.0 * scale))))
                         .child(text(selected.name))
                         .child(text(format!("{} · {} 集", selected.date, selected.episodes))
