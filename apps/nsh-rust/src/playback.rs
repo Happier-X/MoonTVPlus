@@ -265,7 +265,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 _ => {
                     record_failed.set(true);
                     restore_failed.set(true);
-                    resume_error.set("读取续播记录失败或超时，原记录已保留；请返回后重试".to_owned());
+                    resume_error.set("读取续播记录失败或超时，原记录已保留，可重试读取".to_owned());
                 }
 
             }
@@ -664,7 +664,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 bg(async move {
                     timer(Duration::from_secs(20)).await;
                     if valid() && !loaded.get_untracked() && error.get_untracked().is_empty() {
-                        error.set("播放线路响应超时，请重试或换源".into());
+                        error.set("播放线路响应超时".into());
                     }
                 });
             }
@@ -683,7 +683,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     if !valid() { return; }
                     let total = info.duration as f64;
                     if total.is_finite() && total > 0.0 { duration.set(total); }
-                    if error.get_untracked() == "播放线路响应超时，请重试或换源" {
+                    if error.get_untracked() == "播放线路响应超时" {
                         error.set(String::new());
                     }
                     loaded.set(true);
@@ -1091,7 +1091,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         target.set(Some(now));
                                         restart.set(restart.get() + 1);
                                     }
-                                }).child(text("重试").text_color(rgba(0xFFFFFFFF))))
+                                }).child(text(move || if record_failed_a.get() { "重试读取" } else { "重试播放" }).text_color(rgba(0xFFFFFFFF))))
                                 .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1A))
                                     .on_press({
                                         let switch = switch_a.clone();
@@ -1179,15 +1179,15 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 active_handle.get().seek(seconds); position.set(seconds); save(true);
                             }
                         }))
-                    .child(view().flex_row().flex_wrap().items_center().gap_1()
-                        .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
+                    .child(view().flex_row().items_center().gap_1()
+                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = bar_poke.clone(); move || {
                                 let selected = selection.get();
                                 if selected.index > 0 { switch(selected.index - 1); }
                                 poke();
                             }})
                             .child(image(super::ICON_PREV).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
-                        .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
+                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let paused = paused.clone(); let save = save_progress.clone(); let poke = pause_poke.clone(); move || {
                                 let next = !paused.get();
                                 if next { save(true); }
@@ -1198,7 +1198,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 || image(super::ICON_PLAY).w(px(26.0)).h(px(26.0)).tint_color(rgba(0xFFFFFFFF))))
                             .child(when({ let paused = paused.clone(); move || !paused.get() },
                                 || image(super::ICON_PAUSE).w(px(26.0)).h(px(26.0)).tint_color(rgba(0xFFFFFFFF)))))
-                        .child(view().w(px(36.0)).h(px(36.0)).items_center().justify_center()
+                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = bar_poke.clone(); move || {
                                 let selected = selection.get();
                                 let next = selected.index + 1;
@@ -1208,8 +1208,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             .child(image(super::ICON_NEXT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                         .child(text({ let position = position.clone(); let duration = duration.clone();
                             move || format!("{} / {}", time(position.get()), time(duration.get())) })
-                            .text_size(px(12.0)).text_color(rgba(0xFFFFFFB3)))
-                        .child(view().flex_1())
+                            .flex_1().min_w(px(0.0)).truncate().text_size(px(12.0)).text_color(rgba(0xFFFFFFB3)))
+                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
+                            .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
+                                landscape.set(!landscape.get());
+                                poke();
+                            }})
+                            .child(when({ let landscape = landscape.clone(); move || landscape.get() },
+                                || image(super::ICON_FULLSCREEN_EXIT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
+                            .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
+                                || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))))
+                    .child(view().flex_row().items_center().justify_end().gap_1()
                         .child(when({ let landscape = landscape.clone(); move || landscape.get() }, {
                             let position = position.clone(); let duration = duration.clone();
                             let target = seek_target.clone(); let issued = seek_issued.clone();
@@ -1255,7 +1264,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 poke();
                             }})
                             .child(text({ let qualities = qualities_e.clone(); let current = quality_e.clone(); move || {
-                                qualities.get().get(current.get()).cloned().unwrap_or_else(|| "自动".to_owned())
+                                if qualities.get().get(current.get()).is_some() { "画质" } else { "自动" }
                             }}).text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
                         .child(view().px_2().py_2()
                             .on_press({ let panel = panel_d.clone(); let poke = bar_poke.clone(); move || {
@@ -1263,16 +1272,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 panel.set(if open { "" } else { "episodes" });
                                 poke();
                             }})
-                            .child(text("选集").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
-                        .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
-                            .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
-                                landscape.set(!landscape.get());
-                                poke();
-                            }})
-                            .child(when({ let landscape = landscape.clone(); move || landscape.get() },
-                                || image(super::ICON_FULLSCREEN_EXIT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
-                            .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
-                                || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF)))))))
+                            .child(text("选集").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))))
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "danmaku" }, move || {
                     view().absolute().left(px(12.0)).right(px(12.0)).top(px(56.0)).bottom(move || px(controls_height.get()))
                         .child(scroll().size_full().child(super::danmaku::settings_panel(&danmaku_settings)))
@@ -1346,7 +1346,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     scroll().absolute().left(px(12.0)).right(px(12.0)).top(px(48.0)).bottom(move || px(controls_height.get()))
                         .child(view().w_full().flex_col()
                         .p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
-                        .child(view().w_full().flex_row().flex_wrap().gap_2().child(each(
+                        .child(view().w_full().grid().grid_cols(4u16).gap_2().child(each(
                             move || {
                                 let info = selection.get().info;
                                 (0..info.episodes.len()).map(|index| (index,
@@ -1359,7 +1359,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 let selection = selection.clone();
                                 let panel = panel.clone();
                                 let index = item.get().0;
-                                view().px_3().py_2().rounded(px(8.0))
+                                view().min_w(px(0.0)).min_h(px(44.0)).items_center().justify_center().rounded(px(8.0))
                                     .bg(move || if selection.get().index == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
                                     .on_press(move || {
                                         panel.set("");
@@ -1434,6 +1434,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     move || {
                         // A fresh one per build: each episode button takes it.
                         let switch = std::rc::Rc::new(switch_below.clone());
+                        let shown = signal(false);
                         let info = selection.get().info;
                         let meta = [info.source_name.clone(), info.year.clone(), info.remarks.clone()]
                             .into_iter()
@@ -1446,8 +1447,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             format!("{}  {}", info.title, info.rating)
                         };
                         scroll().w_full().flex_1().child(
-                            view().w_full().flex_col().gap_4().p_4()
-                                .child(text(title).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
+                            view().w_full().flex_col().gap_2().px_4().pt_4().pb_safe_area_plus(px(16.0))
+                                .child(text({ let selection = selection.clone(); move || format!("{}  ·  第 {} 集", title, selection.get().index + 1) }).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
                                 .child(when({ let meta = meta.clone(); move || !meta.is_empty() }, move || {
                                     text(meta.clone()).text_size(px(12.0)).text_color(rgba(0xFFFFFF99))
                                 }))
@@ -1472,7 +1473,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         }).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
                                     .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
                                         .on_press({ let switch = switch_out.clone(); move || switch() })
-                                        .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
+                                        .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
+                                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F)).on_press(move || shown.set(!shown.get_untracked())).child(text("投屏").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
                                 .child(when({
                                     let offline = offline.clone();
                                     let selection = selection.clone();
@@ -1492,15 +1494,12 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     }
                                 }))
                                 .child({
-                                    let shown = signal(false);
                                     let selection = selection.clone();
                                     let paused = paused.clone();
-                                    view().gap_2()
-                                        .child(plain_button("投屏", 1.0, move || shown.set(!shown.get_untracked())))
-                                        .child(when(move || shown.get(), move || cast::panel(selection.clone(), paused.clone())))
+                                    when(move || shown.get(), move || cast::panel(selection.clone(), paused.clone()))
                                 })
                                 .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
-                                .child(view().flex_row().flex_wrap().gap_2().child(each(
+                                .child(view().grid().grid_cols(4u16).gap_2().child(each(
                                     {
                                         let selection = selection.clone();
                                         move || {
@@ -1520,7 +1519,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         let switch = switch.clone();
                                         let selection = selection.clone();
                                         let index = item.get().0;
-                                        view().px_3().py_2().rounded(px(8.0))
+                                        view().min_w(px(0.0)).min_h(px(44.0)).items_center().justify_center().rounded(px(8.0))
                                             .bg(move || if selection.get().index == index {
                                                 BRAND
                                             } else {

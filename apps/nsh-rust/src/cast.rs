@@ -107,6 +107,10 @@ fn discover() -> Result<Vec<Device>, String> {
                 .read_to_string(&mut xml)
                 .ok()?;
             let name = xml_field(&xml, "friendlyName").unwrap_or("DLNA 设备");
+            let base = match xml_field(&xml, "URLBase") {
+                Some(raw) => local_endpoint(raw, peer)?,
+                None => location,
+            };
             for service in service_blocks.find_iter(&xml) {
                 let description = service.as_str();
                 let Some(kind) = xml_field(description, "serviceType") else {
@@ -119,9 +123,12 @@ fn discover() -> Result<Vec<Device>, String> {
                 ) {
                     continue;
                 }
-                let raw = xml_field(description, "controlURL")?;
-                let endpoint = location.join(raw).ok()?;
-                local_endpoint(endpoint.as_str(), peer)?;
+                let Some(endpoint) = xml_field(description, "controlURL")
+                    .and_then(|raw| base.join(&raw.replace("&amp;", "&")).ok())
+                    .and_then(|url| local_endpoint(url.as_str(), peer))
+                else {
+                    continue;
+                };
                 return Some(Device {
                     name: name.to_owned(),
                     endpoint: endpoint.to_string(),
@@ -131,6 +138,79 @@ fn discover() -> Result<Vec<Device>, String> {
             None
         })
         .collect())
+}
+
+fn transport_arguments(url: &url::Url, title: &str) -> String {
+    let path = url.path().to_ascii_lowercase();
+    let mime = match path.rsplit('.').next().unwrap_or("") {
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "mpd" => "application/dash+xml",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "flv" => "video/x-flv",
+        "mp4" => "video/mp4",
+        _ => "*",
+    };
+    let uri = xml_escape(url.as_str());
+    let title = xml_escape(title);
+    let didl = format!(
+        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>{title}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:{mime}:*">{uri}</res></item></DIDL-Lite>"#
+    );
+    format!(
+        "<CurrentURI>{uri}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
+        xml_escape(&didl)
+    )
+}
+
+fn fault_message(action: &str, status: u16, response: ureq::Response) -> String {
+    let mut message = format!("{action} 失败，设备返回 HTTP {status}");
+    let mut body = Vec::new();
+    if response
+        .into_reader()
+        .take(16384)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return message;
+    }
+    let body = String::from_utf8_lossy(&body);
+    if let Some(fault) = xml_field(&body, "UPnPError") {
+        if let Some(code) = xml_field(fault, "errorCode")
+            .filter(|s| !s.is_empty() && s.len() <= 5 && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            message.push_str(&format!("，UPnP {code}"));
+        }
+        // Vendor text can echo the entire signed media URI or credentials.
+        if let Some(description) = xml_field(fault, "errorDescription") {
+            let known = [
+                "Invalid Action",
+                "Invalid Args",
+                "Action Failed",
+                "Transition not available",
+                "No contents",
+                "Read error",
+                "Format not supported for playback",
+                "Transport is locked",
+                "Illegal MIME-Type",
+                "Content busy",
+                "Resource not found",
+                "Play speed not supported",
+                "Invalid InstanceID",
+                "Illegal Seek Target",
+                "Seek Mode Not Supported",
+            ];
+            if let Some(safe) = known
+                .iter()
+                .find(|safe| safe.eq_ignore_ascii_case(description))
+            {
+                message.push_str(&format!("（{safe}）"));
+            } else {
+                message.push_str("（设备自定义描述已隐藏）");
+            }
+        }
+    }
+    message
 }
 
 fn soap(device: &Device, action: &str, arguments: &str) -> Result<(), String> {
@@ -148,8 +228,8 @@ fn soap(device: &Device, action: &str, arguments: &str) -> Result<(), String> {
         .send_string(&xml)
         .map(|_| ())
         .map_err(|error| match error {
-            ureq::Error::Status(code, _) => format!("设备返回 HTTP {code}"),
-            _ => "无法连接投屏设备".into(),
+            ureq::Error::Status(code, response) => fault_message(action, code, response),
+            _ => format!("{action} 失败，无法连接投屏设备"),
         })
 }
 
@@ -186,7 +266,7 @@ fn work<T: Send + 'static>(
     });
 }
 
-fn shareable(raw: &str) -> Option<String> {
+fn shareable(raw: &str) -> Option<url::Url> {
     let url = url::Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.has_host()
@@ -202,7 +282,7 @@ fn shareable(raw: &str) -> Option<String> {
     match url.host()? {
         url::Host::Ipv4(ip) if ip.is_loopback() || ip.is_unspecified() => None,
         url::Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => None,
-        _ => Some(url.to_string()),
+        _ => Some(url),
     }
 }
 
@@ -255,7 +335,8 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
             if busy.get_untracked() || current.get_untracked().is_some() {
                 return;
             }
-            let Some(url) = shareable(&selection.get_untracked().url) else {
+            let selected = selection.get_untracked();
+            let Some(url) = shareable(&selected.url) else {
                 status.set("当前片源需要站点鉴权或手机代理，无法直接投屏".into());
                 return;
             };
@@ -265,10 +346,7 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
             let active = active.clone();
             work(
                 move || {
-                    let arguments = format!(
-                        "<CurrentURI>{}</CurrentURI><CurrentURIMetaData/>",
-                        xml_escape(&url)
-                    );
+                    let arguments = transport_arguments(&url, &selected.info.title);
                     soap(&target, "SetAVTransportURI", &arguments)?;
                     soap(&target, "Play", "<Speed>1</Speed>")
                 },
@@ -322,9 +400,16 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
     view()
         .gap_2()
         .p_2()
-        .child(plain_button("查找 DLNA 投屏设备", 1.0, scan))
-        .child(text(move || status.get()).text_color(rgba(0xFFFFFFFF)))
-        .child(scroll().max_h(px(102.0)).child(view().child(each(
+        .rounded(px(12.0)).bg(rgba(0xFFFFFF14))
+        .child(view().flex_row().items_center().gap_2()
+            .child(text("选择投屏设备").flex_1().text_color(rgba(0xFFFFFFFF)))
+            .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26)).on_press(scan)
+                .child(text("查找设备").text_color(rgba(0xFFFFFFFF)))))
+        .child(when(move || !status.get().is_empty(), move ||
+            text(move || status.get()).text_size(px(13.0)).text_color(rgba(0xFFFFFFCC))))
+        .child(when(move || !devices.get().is_empty(), move || {
+            let cast = cast.clone();
+            scroll().max_h(px(102.0)).child(view().child(each(
             move || devices.get(),
             |device: &Device| device.endpoint.clone(),
             move |device: ReadSignal<Device>, _| {
@@ -334,7 +419,8 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
                     .on_press(move || cast(device.get_untracked()))
                     .child(text(move || device.get().name).text_color(rgba(0xFFFFFFFF)))
             },
-        ))))
+        )))
+        }))
         .child(when(
             move || current.get().is_some(),
             move || {
