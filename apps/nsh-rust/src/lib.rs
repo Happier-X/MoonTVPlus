@@ -658,6 +658,9 @@ pub fn App() -> impl IntoElement {
     let suggest_revision = signal(0_u64);
     let modules = signal(Vec::<(String, bool)>::new());
     let home_loading = signal(false);
+    let home_revision = signal(0_u64);
+    let home_continue = signal(true);
+    let search_preferences_loaded = signal(false);
     // The site's 评论 switch, and whether the app already asked for it.
     let comments_on = signal(true);
     let announcement = signal(None::<(String, Option<String>)>);
@@ -683,6 +686,7 @@ pub fn App() -> impl IntoElement {
     let browse = browse::Controller::new(server.clone(), token.clone(), page.clone());
     let short_drama = duanju::Controller::new(server.clone(), token.clone(), page.clone(), "duanju");
     let source_catalog = duanju::Controller::new(server.clone(), token.clone(), page.clone(), "source-search");
+    let special_catalog = duanju::Controller::new(server.clone(), token.clone(), page.clone(), "special-source");
     let stage = signal("idle".to_owned());
     let refreshing = signal(false);
     let rows = signal(Vec::<Row>::new());
@@ -812,6 +816,8 @@ pub fn App() -> impl IntoElement {
             }
             loading.set(true);
             error.set(String::new());
+            let request = home_revision.get_untracked().wrapping_add(1);
+            home_revision.set(request);
             let server_value = server.get();
             let token_value = token.get();
             let token = token.clone();
@@ -842,8 +848,29 @@ pub fn App() -> impl IntoElement {
                     timer(Duration::from_secs(5)),
                 ).await
                 {
+                    if home_revision.get_untracked() != request { return; }
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if let Some(items) = json["payload"]["data"]["homeModules"].as_str() {
+                        let data = &json["payload"]["data"];
+                        let preference = |key: &str| match data[key].as_str() {
+                            Some("true") => Some(true),
+                            Some("false") => Some(false),
+                            _ => None,
+                        };
+                        home_continue.set(preference("homeContinueWatchingEnabled").unwrap_or(true));
+                        if !search_preferences_loaded.get_untracked() {
+                            search_preferences_loaded.set(true);
+                            if search_state.get_untracked().query.is_empty() {
+                                search_display.update(|display| {
+                                    if let Some(aggregate) = preference("defaultAggregateSearch") {
+                                        display.all = !aggregate;
+                                    }
+                                    if let Some(exact) = preference("exactSearch") {
+                                        display.exact = exact;
+                                    }
+                                });
+                            }
+                        }
+                        if let Some(items) = data["homeModules"].as_str() {
                             if let Ok(list) = serde_json::from_str::<serde_json::Value>(items) {
                                 if let Some(array) = list.as_array() {
                                     let mut ordered: Vec<(f64, String, bool)> = array
@@ -899,6 +926,7 @@ pub fn App() -> impl IntoElement {
                     timer(Duration::from_secs(12)),
                 );
                 let (texts, records) = join(rows_future, records_future).await;
+                if home_revision.get_untracked() != request { return; }
                 movies.set(parse_movies(&texts[0]));
                 duanju.set(parse_duanju(&texts[1]));
                 bangumi.set(parse_bangumi(&texts[2]));
@@ -922,8 +950,18 @@ pub fn App() -> impl IntoElement {
                         clear_session();
                         token.set(String::new());
                         proxy_port.set(0);
+                        modules.set(Vec::new());
+                        home_continue.set(true);
+                        search_preferences_loaded.set(false);
+                        search_display.update(|display| {
+                            display.all = false;
+                            display.exact = false;
+                            display.clear_filters();
+                        });
                         page.set("login");
                         error.set("登录已过期，请重新登录".to_owned());
+                        loading.set(false);
+                        return;
                     }
                     Ok(Err(ApiError::Network(reason))) => {
                         error.set(format!("网络错误：{reason}"));
@@ -943,8 +981,10 @@ pub fn App() -> impl IntoElement {
                     let _ = message;
                 }
                 let mut list: Vec<Row> = Vec::new();
-                if let Some(row) = library::history_row(&history.get()) {
-                    list.push(row);
+                if home_continue.get_untracked() {
+                    if let Some(row) = library::history_row(&history.get()) {
+                        list.push(row);
+                    }
                 }
                 let configured = module_order(&modules.get());
                 let mut candidates = vec![
@@ -977,6 +1017,7 @@ pub fn App() -> impl IntoElement {
                 ));
                 loading.set(false);
             }, move || {
+                if home_revision.get_untracked() != request { return; }
                 timeout_loading.set(false);
                 timeout_error.set(format!("首页{TIMEOUT_ERROR}，点击刷新重试"));
                 timeout_stage.set("timed out".to_owned());
@@ -1078,10 +1119,7 @@ pub fn App() -> impl IntoElement {
             origin.set("search");
             // Preserve all providers behind this aggregated poster without
             // storing a partial stream under a different cache key.
-            let extra = state.get().groups.into_iter().flat_map(|group| group.items)
-                .filter(|candidate| candidate.title.trim() == item.title.trim()
-                    && (item.year.is_empty() || candidate.year.is_empty() || candidate.year == item.year))
-                .collect();
+            let extra = state.get().related_sources(&item);
             details.open(Movie { title: item.title.clone(), poster: item.poster.clone(),
                 year: item.year.clone(), ..Default::default() }, Some(item), extra);
         }
@@ -1110,7 +1148,8 @@ pub fn App() -> impl IntoElement {
             // selected short-drama provider, not from the shared model.
             let item = search::SearchItem {
                 id: movie.id.clone(), title: movie.title.clone(), poster: movie.poster.clone(),
-                year: movie.year.clone(), source, source_name, ..Default::default()
+                year: movie.year.clone(), source, source_name,
+                special: page.get_untracked() == "special-source", ..Default::default()
             };
             details.open(movie, Some(item), Vec::new());
         }
@@ -1375,6 +1414,7 @@ pub fn App() -> impl IntoElement {
         let web_live = web_live.clone();
         let short_drama = short_drama.clone();
         let source_catalog = source_catalog.clone();
+        let special_catalog = special_catalog.clone();
         let live = live.clone();
         let page = page.clone();
         let message = message.clone();
@@ -1387,10 +1427,18 @@ pub fn App() -> impl IntoElement {
             // clear_session stops the proxy and drops token/username.
             clear_session();
             token.set(String::new());
+            home_revision.set(home_revision.get_untracked().wrapping_add(1));
+            home_loading.set(false);
+            home_continue.set(true);
+            search_preferences_loaded.set(false);
             search_revision.set(search_revision.get_untracked() + 1);
             search_state.set(search::SearchSnapshot::default());
             search_running.set(false);
-            search_display.update(search::DisplayOptions::clear_filters);
+            search_display.update(|display| {
+                display.all = false;
+                display.exact = false;
+                display.clear_filters();
+            });
             // Leave the login page first, so the proxy effect cannot restart
             // with the empty token.
             page.set("login");
@@ -1417,6 +1465,7 @@ pub fn App() -> impl IntoElement {
             live.clear();
             short_drama.clear();
             source_catalog.clear();
+            special_catalog.clear();
             message.set("已退出登录".to_owned());
         }
     };
@@ -1583,6 +1632,7 @@ pub fn App() -> impl IntoElement {
                         let browse = open_browse.clone();
                         let direct_entry = direct_entry.clone();
                         let source_catalog = source_catalog.clone();
+                        let special_catalog = special_catalog.clone();
                         let recommendations_on = recommendations_on.clone();
                         let recommendations = recommendations.clone();
                         let watch_room = watch_room.clone();
@@ -1633,6 +1683,10 @@ pub fn App() -> impl IntoElement {
                                                             move || source_catalog.open()
                                                         })),
                                                 )
+                                                .child(plain_button("特殊片源", sc, {
+                                                    let special_catalog = special_catalog.clone();
+                                                    move || special_catalog.open()
+                                                }))
                                                 .child(when(
                                                     { let role = admin.role.clone(); move || !role.get().is_empty() },
                                                     {
@@ -1874,11 +1928,12 @@ pub fn App() -> impl IntoElement {
                 .child(when(
                     {
                         let page = page.clone();
-                        move || matches!(page.get(), "duanju" | "source-search")
+                        move || matches!(page.get(), "duanju" | "source-search" | "special-source")
                     },
                     {
                         let short_drama = short_drama.clone();
                         let source_catalog = source_catalog.clone();
+                        let special_catalog = special_catalog.clone();
                         let page = page.clone();
                         let open = duanju_open.clone();
                         let port = proxy_port.clone();
@@ -1886,7 +1941,11 @@ pub fn App() -> impl IntoElement {
                         let scale = scale.clone();
                         let back = back_home.clone();
                         move || {
-                            let catalog = if page.get() == "source-search" { &source_catalog } else { &short_drama };
+                            let catalog = match page.get() {
+                                "source-search" => &source_catalog,
+                                "special-source" => &special_catalog,
+                                _ => &short_drama,
+                            };
                             duanju::page(catalog.clone(), open.clone(), {
                                 let back = back.clone(); move || back()
                             }, port.get(), site.get(), scale.get())
@@ -2080,6 +2139,31 @@ pub fn App() -> impl IntoElement {
                             let page = page.clone();
                             move || page.set("me")
                         }, scale.get())
+                    },
+                ))
+                .child(when(
+                    move || page.get() == "cloud-settings",
+                    {
+                        let reload = load_home.clone();
+                        move || {
+                            let display = search_display.get_untracked();
+                            let before = [home_continue.get_untracked(), !display.all, display.exact];
+                            let reload = reload.clone();
+                            account::local_settings(server, token, before,
+                                move |values, changed| {
+                                    if changed[1] || changed[2] {
+                                        search_display.update(|display| {
+                                            if changed[1] { display.all = !values[1]; }
+                                            if changed[2] { display.exact = values[2]; }
+                                        });
+                                    }
+                                    if changed[0] {
+                                        home_continue.set(values[0]);
+                                        reload();
+                                    }
+                                },
+                                move || page.set("me"), scale.get())
+                        }
                     },
                 ))
                 .child(when(
@@ -3454,7 +3538,7 @@ fn search_filter_row(
                 }
             }, scale, move || all.update(|options| filter.set(options, String::new()))))
             .child(each(
-                move || filter.choices(&state.get()),
+                move || filter.choices(&state.get(), &display.get()),
                 |entry: &(String, String)| entry.0.clone(),
                 move |entry: ReadSignal<(String, String)>, _| {
                     let selected = display.clone();

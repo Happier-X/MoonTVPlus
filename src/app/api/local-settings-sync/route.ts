@@ -52,6 +52,7 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       enabled: supported && Boolean(username),
       mode,
+      partialWrite: Boolean(username) && mode !== 'off' && process.env.NEXT_PUBLIC_STORAGE_TYPE === 'd1',
       serverTime: Date.now(),
     });
   }
@@ -89,6 +90,50 @@ export async function GET(request: NextRequest) {
     updatedAt: record.updatedAt,
     serverTime: Date.now(),
   });
+}
+
+export async function PATCH(request: NextRequest) {
+  const username = isLoggedIn(request);
+  if (!username) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  if (process.env.NEXT_PUBLIC_STORAGE_TYPE !== 'd1' || await getSyncMode() === 'off') {
+    return NextResponse.json({ error: '站点未启用设置的部分写入' }, { status: 409 });
+  }
+
+  let data: unknown;
+  try {
+    data = (await request.json())?.data;
+  } catch {
+    return NextResponse.json({ error: '请求格式错误' }, { status: 400 });
+  }
+  const allowed = new Set(['defaultAggregateSearch', 'exactSearch', 'homeContinueWatchingEnabled']);
+  const entries = data && typeof data === 'object' && !Array.isArray(data) ? Object.entries(data) : [];
+  if (!entries.length || !entries.every(([key, value]) => allowed.has(key) && (value === 'true' || value === 'false'))) {
+    return NextResponse.json({ error: '设置或值不受支持' }, { status: 400 });
+  }
+
+  try {
+    const current = await db.getUserLocalSettings(username);
+    const existing = current ? validateLocalSettingsPayload(JSON.parse(current.payload)) : null;
+    if (existing && 'error' in existing) {
+      return NextResponse.json({ error: '云端原设置无法读取，未写入' }, { status: 409 });
+    }
+    const result = validateLocalSettingsPayload({
+      version: 1,
+      updatedAt: Date.now(),
+      data: { ...existing?.payload.data, ...Object.fromEntries(entries) },
+    });
+    if ('error' in result) return NextResponse.json(result, { status: 400 });
+    const { payload, size } = result;
+    const saved = await db.setUserLocalSettings(username, JSON.stringify(payload), {
+      expectedVersion: current?.version ?? 0,
+      payloadSize: size,
+      payloadMd5: createHash('md5').update(JSON.stringify({ version: payload.version, data: payload.data })).digest('hex'),
+    });
+    if (!saved.ok) return NextResponse.json({ error: '云端设置已变更，请重新打开后重试' }, { status: 409 });
+    return NextResponse.json({ ok: true, version: saved.version, updatedAt: saved.updatedAt });
+  } catch {
+    return NextResponse.json({ error: '无法保存云端设置' }, { status: 500 });
+  }
 }
 
 export async function PUT(request: NextRequest) {

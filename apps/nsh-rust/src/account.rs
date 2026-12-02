@@ -599,6 +599,116 @@ pub fn tv_login(
         .child(text(move || status.get()))
 }
 
+pub fn local_settings(
+    site: Signal<String>,
+    session: Signal<String>,
+    before: [bool; 3],
+    saved: impl Fn([bool; 3], [bool; 3]) + Clone + 'static,
+    back: impl Fn() + 'static,
+    scale: f32,
+) -> impl IntoElement {
+    const KEYS: [&str; 3] = ["homeContinueWatchingEnabled", "defaultAggregateSearch", "exactSearch"];
+    let draft = signal(before);
+    let saved_values = signal(before);
+    let status = signal("正在检查站点同步能力…".to_owned());
+    let ready = signal(false);
+    let busy = signal(false);
+    let server = site.get_untracked();
+    let token = session.get_untracked();
+    let alive = std::rc::Rc::new(std::cell::Cell::new(true));
+    nsh_core::element::reactive::cleanup({
+        let alive = alive.clone();
+        move || alive.set(false)
+    });
+    let current = {
+        let alive = alive.clone();
+        let server = server.clone();
+        let token = token.clone();
+        move || alive.get() && site.get_untracked() == server && session.get_untracked() == token
+    };
+    {
+        let current = current.clone();
+        let server = server.clone();
+        let token = token.clone();
+        bg(async move {
+            let result = api(&server, &token, "/api/local-settings-sync?mode=config", "GET", None, true).await;
+            if !current() { return; }
+            let supported = matches!(result, Ok((200, body, _)) if
+                serde_json::from_str::<serde_json::Value>(&body).ok()
+                    .is_some_and(|value| value["partialWrite"].as_bool() == Some(true)));
+            if !supported {
+                status.set("此站点未提供安全的部分设置写入".into());
+                return;
+            }
+            let result = api(&server, &token, "/api/local-settings-sync", "GET", None, true).await;
+            if !current() { return; }
+            let snapshot = match result {
+                Ok((200, body, _)) => serde_json::from_str::<serde_json::Value>(&body).ok(),
+                _ => None,
+            };
+            let Some(snapshot) = snapshot else {
+                status.set("无法读取云端偏好，请重新打开此页".into());
+                return;
+            };
+            let data = &snapshot["payload"]["data"];
+            let values = std::array::from_fn(|index| match data[KEYS[index]].as_str() {
+                Some("true") => true,
+                Some("false") => false,
+                _ => before[index],
+            });
+            draft.set(values);
+            saved_values.set(values);
+            ready.set(true);
+            status.set("仅保存本页修改的偏好".into());
+        });
+    }
+    let submit = move || {
+        if !current() || !ready.get_untracked() || busy.get_untracked() { return; }
+        let values = draft.get_untracked();
+        let previous = saved_values.get_untracked();
+        let changed: [bool; 3] = std::array::from_fn(|index| previous[index] != values[index]);
+        if !changed.iter().any(|changed| *changed) { return; }
+        let data: serde_json::Map<String, serde_json::Value> = KEYS.into_iter().enumerate()
+            .filter(|(index, _)| changed[*index])
+            .map(|(index, key)| (key.to_owned(), json!(values[index].to_string()))).collect();
+        let body = json!({"data": data}).to_string();
+        busy.set(true);
+        let server = server.clone();
+        let token = token.clone();
+        let current = current.clone();
+        let saved = saved.clone();
+        bg(async move {
+            let result = api(&server, &token, "/api/local-settings-sync", "PATCH", Some(body), true).await;
+            if !current() { return; }
+            busy.set(false);
+            match result {
+                Ok((200, _, _)) => {
+                    saved_values.set(values);
+                    saved(values, changed);
+                    status.set("已同步修改的偏好".into());
+                }
+                Ok((409, _, _)) => status.set("服务器设置已变更或写入已关闭，请重新打开此页".into()),
+                Err(ApiError::AuthExpired) => status.set("登录已过期".into()),
+                _ => status.set("设置保存失败，请稍后重试".into()),
+            }
+        });
+    };
+    view().flex_1().p_3().gap_2()
+        .child(plain_button("返回", scale, back))
+        .child(text("云端偏好").text_size(px(18.0 * scale)))
+        .child(text(move || status.get()))
+        .child(when(move || ready.get(), move || {
+            view().gap_2().children(["首页继续观看", "默认聚合搜索", "标题精确匹配"].into_iter()
+                .enumerate().map(|(index, label)| {
+                    search_option(move || format!("{label} · {}", if draft.get()[index] { "开" } else { "关" }),
+                        scale, move || {
+                            if !busy.get_untracked() { draft.update(|values| values[index] = !values[index]); }
+                        })
+                }))
+                .child(primary_button("保存到当前站点", scale, submit.clone()))
+        }))
+}
+
 pub fn email_settings(
     server: String,
     token: String,

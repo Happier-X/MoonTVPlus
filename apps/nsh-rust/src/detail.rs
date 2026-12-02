@@ -5,6 +5,7 @@ const MIGRATE_FAILED: &str = "记录迁移失败，继续观看可能仍显示�
 
 #[derive(Clone, PartialEq, Default)]
 pub struct Info {
+    pub special: bool,
     pub title: String,
     pub poster: String,
     pub year: String,
@@ -34,7 +35,15 @@ pub struct Info {
 
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct TmdbMetadata {
+    series_id: Option<i64>,
     languages: Vec<String>,
+    genres: Vec<String>,
+    countries: Vec<String>,
+    overview: String,
+    poster: String,
+    original_title: String,
+    release_date: String,
+    runtime: u64,
     rating: String,
     rating_count: u64,
     directors: Vec<String>,
@@ -57,6 +66,15 @@ impl TmdbMetadata {
             info.actors = self.actors.iter().map(|actor| actor.name.clone()).collect();
         }
         if info.languages.is_empty() { info.languages = self.languages.clone(); }
+        if info.genres.is_empty() { info.genres = self.genres.clone(); }
+        if info.countries.is_empty() { info.countries = self.countries.clone(); }
+        if info.description.is_empty() { info.description = self.overview.clone(); }
+        if info.poster.is_empty() { info.poster = self.poster.clone(); }
+        if info.year.is_empty() {
+            if let Some(year) = self.release_date.get(..4).filter(|year| year.bytes().all(|byte| byte.is_ascii_digit())) {
+                info.year = year.to_owned();
+            }
+        }
         info.tmdb = self;
     }
 }
@@ -202,7 +220,8 @@ impl Controller {
         self.generation.set(self.generation.get() + 1);
         // Invalidate a detail response belonging to the previously open title.
         self.request.set(self.request.get() + 1);
-        self.info.set(Info { title: movie.title.clone(), poster: movie.poster,
+        let special = seed.as_ref().is_some_and(|item| item.special);
+        self.info.set(Info { title: movie.title.clone(), poster: movie.poster, special,
             year: movie.year.clone(), ..Default::default() });
         self.sources.set(Vec::new());
         self.error.set(String::new());
@@ -240,6 +259,10 @@ impl Controller {
             return;
         }
         let mut candidates = search::cache_get(&self.server.get_untracked(), &self.token.get_untracked(), &movie.title).map(|snapshot| {
+            if special { return Vec::new(); }
+            if let Some(seed) = &seed {
+                return snapshot.related_sources(seed);
+            }
             snapshot.groups.into_iter().flat_map(|group| group.items).filter(|item| {
                 item.title.trim() == movie.title.trim()
                     && (movie.year.is_empty() || item.year.is_empty() || item.year == movie.year)
@@ -263,10 +286,13 @@ impl Controller {
         self.source_error.set(String::new());
         let this = self.clone();
         let generation = self.generation.get();
-        let title = self.info.get().title;
+        let info = self.info.get();
+        let title = info.title;
+        let special = info.special;
         let timeout = self.clone();
         bg_bounded(async move {
-            let path = format!("/api/search?q={}", urlencoding::encode(&title));
+            let suffix = if special { "&special=1" } else { "" };
+            let path = format!("/api/search?q={}{suffix}", urlencoding::encode(&title));
             let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, true).await;
             if this.generation.get() != generation { return; }
             this.discovering.set(false);
@@ -286,6 +312,7 @@ impl Controller {
                         }
                     };
                     let year = this.info.get().year;
+                    items.iter_mut().for_each(|item| item.special = special);
                     items.retain(|item| item.title.trim() == title.trim()
                         && (year.is_empty() || item.year.is_empty() || item.year == year));
                     dedup_sources(&mut items);
@@ -316,6 +343,7 @@ impl Controller {
         info.id = item.id.clone();
         info.source_name = c_source_label(&item);
         info.episodes.clear();
+        info.special = item.special;
         info.episode_titles.clear();
         info.description.clear();
         info.type_name.clear();
@@ -337,7 +365,8 @@ impl Controller {
         let request_token = self.token.get();
         let request_username = self.username.get();
         bg_bounded(async move {
-            let path = format!("/api/detail?source={}&id={}",
+            let suffix = if item.special { "&special=1" } else { "" };
+            let path = format!("/api/detail?source={}&id={}{suffix}",
                 urlencoding::encode(&item.source), urlencoding::encode(&item.id));
             let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, true).await;
             // A source switch started from the player must land while the
@@ -889,7 +918,10 @@ async fn fetch_tmdb(
     if status != 200 { return None; }
     let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
     let wanted = normalize_title(title);
+    let year = year.trim();
+    let has_year = year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit());
     let mut best: Option<(bool, i64, String)> = None;
+    let mut reliable = Vec::new();
     for item in value["results"].as_array()? {
         let Ok(kind) = item["media_type"].as_str().filter(|kind| *kind == "movie" || *kind == "tv")
             .map(str::to_owned).ok_or(()) else { continue; };
@@ -906,21 +938,39 @@ async fn fetch_tmdb(
         if wanted.is_empty() || !names.iter().any(|name| name == &wanted) { continue; }
         let date = item["release_date"].as_str().or_else(|| item["first_air_date"].as_str())
             .unwrap_or_default();
-        let matches_year = !year.is_empty() && date.get(0..4) == Some(year);
+        let candidate_year = date.get(..4).filter(|year| year.bytes().all(|byte| byte.is_ascii_digit()));
+        if has_year && candidate_year.is_some_and(|candidate_year| candidate_year != year) {
+            continue;
+        }
+        let matches_year = has_year && candidate_year == Some(year);
+        if !has_year || matches_year {
+            reliable.push((id, kind == "tv"));
+        }
         let candidate = (matches_year, id, kind);
         best = match best {
             Some(current) if current.0 || !matches_year => Some(current),
             _ => Some(candidate),
         };
-        if matches_year { break; }
     }
     let (_, id, kind) = best?;
     let mut metadata = TmdbMetadata::default();
+    if reliable.as_slice() == [(id, true)] { metadata.series_id = Some(id); }
     let detail_path = format!("/api/tmdb/detail?id={id}&type={kind}");
     if let Ok((200, body, _)) = api(&controller.server.get(), &controller.token.get(),
         &detail_path, "GET", None, true).await
     {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) {
+            let string = |key: &str| value[key].as_str().unwrap_or_default().trim().to_owned();
+            metadata.genres = names(&value["genres"]);
+            metadata.countries = names(&value["production_countries"]);
+            metadata.overview = string("overview");
+            metadata.original_title = string(if kind == "movie" { "original_title" } else { "original_name" });
+            metadata.release_date = string(if kind == "movie" { "release_date" } else { "first_air_date" });
+            metadata.runtime = value["runtime"].as_u64().unwrap_or_default();
+            let poster = string("poster_path");
+            if poster.starts_with('/') && !poster.starts_with("//") {
+                metadata.poster = format!("{image_base}/t/p/w500{poster}");
+            }
             metadata.languages = value["spoken_languages"].as_array().into_iter().flatten()
                 .filter_map(|language| language["name"].as_str().filter(|name| !name.is_empty())
                     .or_else(|| language["english_name"].as_str().filter(|name| !name.is_empty())))
@@ -1013,6 +1063,153 @@ fn parse_recos(body: &str) -> Vec<Reco> {
             rating: item["rating"].as_str().unwrap_or_default().trim().to_owned(),
         })
     }).collect()).unwrap_or_default()
+}
+
+#[derive(Clone, PartialEq)]
+struct SeasonChoice {
+    number: u64,
+    name: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct SeasonDetails {
+    name: String,
+    overview: String,
+    date: String,
+    poster: String,
+    episodes: usize,
+}
+
+fn seasons_panel(controller: Controller, id: i64, port: u16, site: String, scale: f32) -> impl IntoElement {
+    let shown = signal(false);
+    let choices = signal(Vec::<SeasonChoice>::new());
+    let details = signal(None::<SeasonDetails>);
+    let status = signal(String::new());
+    let selected = signal(None::<u64>);
+    let request = signal(0_u64);
+    let alive = std::rc::Rc::new(std::cell::Cell::new(true));
+    nsh_core::element::reactive::cleanup({
+        let alive = alive.clone();
+        move || alive.set(false)
+    });
+    let current = {
+        let alive = alive.clone();
+        let controller = controller.clone();
+        let source = controller.server.get_untracked();
+        let token = controller.token.get_untracked();
+        move || alive.get() && shown.get_untracked()
+            && controller.server.get_untracked() == source && controller.token.get_untracked() == token
+            && controller.info.get_untracked().tmdb.series_id == Some(id)
+    };
+    let open = {
+        let controller = controller.clone();
+        let current = current.clone();
+        move || {
+            if shown.get_untracked() {
+                shown.set(false);
+                request.set(request.get_untracked().wrapping_add(1));
+                return;
+            }
+            shown.set(true);
+            choices.set(Vec::new());
+            details.set(None);
+            selected.set(None);
+            status.set("正在加载季度…".into());
+            let epoch = request.get_untracked().wrapping_add(1);
+            request.set(epoch);
+            let source = controller.server.get_untracked();
+            let token = controller.token.get_untracked();
+            let current = current.clone();
+            bg(async move {
+                let path = format!("/api/tmdb/seasons?tvId={id}");
+                let result = api(&source, &token, &path, "GET", None, true).await;
+                if !current() || request.get_untracked() != epoch { return; }
+                let rows = match result {
+                    Ok((200, body, _)) => serde_json::from_str::<serde_json::Value>(&body).ok()
+                        .and_then(|value| value["seasons"].as_array().map(|rows| {
+                            rows.iter().filter_map(|row| {
+                                let number = row["season_number"].as_u64()?;
+                                let name = row["name"].as_str().filter(|name| !name.is_empty())
+                                    .map(str::to_owned).unwrap_or_else(|| format!("第 {number} 季"));
+                                Some(SeasonChoice { number, name })
+                            }).collect::<Vec<_>>()
+                        })),
+                    _ => None,
+                };
+                status.set(match rows {
+                    Some(rows) if !rows.is_empty() => { choices.set(rows); "选择季度以查看详情".into() }
+                    _ => "无法读取该剧的季度列表".into(),
+                });
+            });
+        }
+    };
+    let choose = move |season: SeasonChoice| {
+        if !current() { return; }
+        let epoch = request.get_untracked().wrapping_add(1);
+        request.set(epoch);
+        selected.set(Some(season.number));
+        details.set(None);
+        status.set("正在加载所选季度…".into());
+        let source = controller.server.get_untracked();
+        let token = controller.token.get_untracked();
+        let base = controller.tmdb_image_base.get_untracked();
+        let current = current.clone();
+        bg(async move {
+            let path = format!("/api/tmdb/episodes?id={id}&season={}", season.number);
+            let result = api(&source, &token, &path, "GET", None, true).await;
+            if !current() || request.get_untracked() != epoch { return; }
+            let value = match result {
+                Ok((200, body, _)) => serde_json::from_str::<serde_json::Value>(&body).ok(),
+                _ => None,
+            };
+            let Some(value) = value.filter(|value| value["season_number"].as_u64() == Some(season.number)) else {
+                status.set("无法读取所选季度".into());
+                return;
+            };
+            let field = |key: &str| value[key].as_str().unwrap_or_default().trim().to_owned();
+            let poster = field("poster_path");
+            let poster = if poster.starts_with('/') && !poster.starts_with("//") {
+                let base = if base.is_empty() { "https://image.tmdb.org" } else { &base };
+                format!("{base}/t/p/w300{poster}")
+            } else { String::new() };
+            let name = field("name");
+            details.set(Some(SeasonDetails {
+                name: if name.is_empty() { season.name } else { name },
+                overview: field("overview"),
+                date: field("air_date"),
+                poster,
+                episodes: value["episodes"].as_array().map_or(0, Vec::len),
+            }));
+            status.set(String::new());
+        });
+    };
+    view().gap_2()
+        .child(search_option(move || if shown.get() { "收起 TMDB 季度" } else { "查看 TMDB 季度" }.into(), scale, open))
+        .child(when(move || shown.get(), move || {
+            let choose = choose.clone();
+            let site = site.clone();
+            view().gap_2().child(scroll().horizontal().h(px(38.0 * scale)).child(view().flex_row().gap_2()
+                .child(each(move || choices.get(), |choice: &SeasonChoice| choice.number,
+                    move |choice: ReadSignal<SeasonChoice>, _| {
+                        let choose = choose.clone();
+                        search_option(move || {
+                            let choice = choice.get();
+                            if selected.get() == Some(choice.number) { format!("✓ {}", choice.name) } else { choice.name }
+                        }, scale, move || choose(choice.get_untracked()))
+                    }))))
+                .child(text(move || status.get()).text_size(px(12.0 * scale)))
+                .child(when(move || details.get().is_some(), move || {
+                    let Some(selected) = details.get() else { return view(); };
+                    let poster = image_url(port, &site, &selected.poster);
+                    view().gap_1()
+                        .child(when(move || !poster.is_empty(), move || image(poster.clone())
+                            .w(px(70.0 * scale)).h(px(105.0 * scale))))
+                        .child(text(selected.name))
+                        .child(text(format!("{} · {} 集", selected.date, selected.episodes))
+                            .text_size(px(12.0 * scale)))
+                        .child(text(selected.overview).number_of_lines(6))
+                }))
+        }))
 }
 
 pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
@@ -1137,6 +1334,28 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             },
         ))
         .child(when(
+            { let i = meta.clone(); move || {
+                let info = i.get();
+                (!info.tmdb.original_title.is_empty() && info.tmdb.original_title != info.title)
+                    || !info.tmdb.release_date.is_empty() || info.tmdb.runtime > 0
+            }},
+            {
+                let i = meta.clone();
+                move || text({ let i = i.clone(); move || {
+                    let info = i.get();
+                    let mut labels = Vec::new();
+                    if !info.tmdb.original_title.is_empty() && info.tmdb.original_title != info.title {
+                        labels.push(format!("原名 {}", info.tmdb.original_title));
+                    }
+                    if !info.tmdb.release_date.is_empty() {
+                        labels.push(format!("上映/首播 {}", info.tmdb.release_date));
+                    }
+                    if info.tmdb.runtime > 0 { labels.push(format!("{} 分钟", info.tmdb.runtime)); }
+                    labels.join(" · ")
+                }}).text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground)
+            },
+        ))
+        .child(when(
             { let i = meta.clone(); move || !i.get().tmdb.rating.is_empty() },
             {
                 let i = meta.clone();
@@ -1201,6 +1420,21 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
             },
         ))
         .child(text({ let info = controller.info.clone(); move || info.get().description }).text_size(px(14.0 * scale)).number_of_lines(8))
+        .child(when(
+            { let i = meta.clone(); move || i.get().tmdb.series_id.is_some() },
+            {
+                let controller = controller.clone();
+                let site = stills_site.clone();
+                move || view().child(each(
+                    { let info = controller.info; move || info.get().tmdb.series_id.into_iter().collect::<Vec<_>>() },
+                    |id: &i64| *id,
+                    { let controller = controller.clone(); let site = site.clone();
+                      move |id: ReadSignal<i64>, _| {
+                        seasons_panel(controller.clone(), id.get_untracked(), port, site.clone(), scale)
+                    }},
+                ))
+            },
+        ))
         .child(when(
             { let i = meta.clone(); move || !i.get().stills.is_empty() },
             {

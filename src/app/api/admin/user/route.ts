@@ -471,16 +471,22 @@ export async function POST(request: NextRequest) {
       case 'batchUpdateUserGroups': {
         const { usernames, userGroups } = body as { usernames: string[]; userGroups: string[] };
 
-        if (!usernames || !Array.isArray(usernames) || usernames.length === 0) {
+        if (!Array.isArray(usernames) || usernames.length === 0 ||
+            !usernames.every((name) => typeof name === 'string' && name.trim().length > 0)) {
           return NextResponse.json({ error: '缺少用户名列表' }, { status: 400 });
         }
 
-        // 权限检查：站长可批量配置所有人的用户组，管理员只能批量配置普通用户
+        // 先检查全部目标，避免部分写入后才发现受保护账号。
         if (operatorRole !== 'owner') {
           for (const targetUsername of usernames) {
-            // 从V2存储中查找用户
             const userV2 = await db.getUserInfoV2(targetUsername);
-            if (userV2 && userV2.role === 'admin' && targetUsername !== username) {
+            const targetRole = userV2?.role ?? adminConfig.UserConfig.Users.find(
+              (user) => user.username === targetUsername
+            )?.role;
+            if (targetUsername === process.env.USERNAME || targetRole === 'owner') {
+              return NextResponse.json({ error: '管理员无法批量配置站长的用户组' }, { status: 403 });
+            }
+            if (targetRole === 'admin' && targetUsername !== username) {
               return NextResponse.json({ error: `管理员无法操作其他管理员 ${targetUsername}` }, { status: 400 });
             }
           }

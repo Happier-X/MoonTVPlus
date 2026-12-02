@@ -160,6 +160,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let qualities = signal(Vec::<String>::new());
     let quality = signal(0_usize);
     let bar_width = signal(0.0_f32);
+    let controls_height = signal(72.0_f32);
     let drag_start = signal(0.0_f32);
     let seek_target = signal(if initial_position > 0.0 { Some(initial_position) } else { None::<f64> });
     // Target remains pending until native progress confirms the seek.
@@ -629,8 +630,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 .child(super::keep_awake::element())
                 .child(super::orientation::element(landscape.clone()))
                 // The stage: the picture and its controls. Full screen takes
-                // all of it; portrait keeps 16:9 and leaves room below.
-                .child(view().relative().w_full()
+                // all of it; the mobile web player uses a 300-point stage.
+                .child(view().relative().w_full().overflow_hidden()
                     .h({
                         let page = page_size.clone();
                         let landscape = landscape.clone();
@@ -638,9 +639,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             if landscape.get() {
                                 relative(1.0)
                             } else {
-                                let (width, height) = page.get();
+                                let (_, height) = page.get();
                                 if height > 1.0 {
-                                    relative((width * 9.0 / 16.0 / height).clamp(0.05, 1.0))
+                                    relative((300.0 / height).min(1.0))
                                 } else {
                                     relative(0.3)
                                 }
@@ -1014,6 +1015,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let settings_poke = poke.clone();
             let danmaku_settings = danmaku_toggle.clone();
             view().absolute().inset_0().flex_col().p_safe_area()
+                .child(view().relative().flex_1().flex_col()
                 // The top bar carries the way out and what is playing.
                 .child(view().flex_row().items_center().gap_3().px_3().py_2()
                     .bg_linear(deg(180.0))
@@ -1126,6 +1128,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 // The bar under the picture: how far along it is, then the
                 // controls that change how it plays.
                 .child(view().flex_col().gap_2().px_3().pb_2().pt_2()
+                    .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| {
+                        let height = bounds.size.height.0;
+                        if (controls_height.get_untracked() - height).abs() > 0.5 { controls_height.set(height); }
+                    })
                     .bg_linear(deg(0.0))
                     .gradient_from(rgba(0x00000000))
                     .gradient_to(rgba(0x000000E6))
@@ -1173,7 +1179,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 active_handle.get().seek(seconds); position.set(seconds); save(true);
                             }
                         }))
-                    .child(view().flex_row().items_center().gap_3()
+                    .child(view().flex_row().flex_wrap().items_center().gap_1()
                         .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
                             .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = bar_poke.clone(); move || {
                                 let selected = selection.get();
@@ -1257,7 +1263,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 panel.set(if open { "" } else { "episodes" });
                                 poke();
                             }})
-                            .child(text("选集").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))))
+                            .child(text("选集").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
                         .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
                             .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
                                 landscape.set(!landscape.get());
@@ -1266,16 +1272,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             .child(when({ let landscape = landscape.clone(); move || landscape.get() },
                                 || image(super::ICON_FULLSCREEN_EXIT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                             .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
-                                || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))))
+                                || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF)))))))
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "danmaku" }, move || {
-                    view().absolute().left(px(12.0)).right(px(12.0)).top(px(56.0)).bottom(px(48.0))
-                        .child(scroll().child(super::danmaku::settings_panel(&danmaku_settings)))
+                    view().absolute().left(px(12.0)).right(px(12.0)).top(px(56.0)).bottom(move || px(controls_height.get()))
+                        .child(scroll().size_full().child(super::danmaku::settings_panel(&danmaku_settings)))
                 }))
                 // One panel at a time, above the bar.
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "speed" }, move || {
                     let rates = rate_e.clone(); let probe = rate_probe_e.clone(); let failures = rate_failures_e.clone();
                     let notice = notice_e.clone(); let panel = panel_d.clone(); let poke = bar_poke.clone();
-                    view().absolute().right(px(12.0)).bottom(px(72.0))
+                    scroll().absolute().top(px(48.0)).right(px(12.0)).bottom(move || px(controls_height.get()))
+                        .child(view()
                         .flex_col().gap(px(2.0)).p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
                         .child(each(
                             move || RATE_STEPS.to_vec(),
@@ -1296,12 +1303,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     })
                                     .child(text(format!("{step}x")).text_color(rgba(0xFFFFFFFF)))
                             }
-                        ))
+                        )))
                 }))
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "quality" }, move || {
                     let labels = qualities_e.clone(); let current = quality_e.clone(); let position = keep_e.clone();
                     let target = target_e.clone(); let restart = restart_e.clone(); let panel = panel_d.clone();
-                    view().absolute().right(px(12.0)).bottom(px(72.0))
+                    scroll().absolute().top(px(48.0)).right(px(12.0)).bottom(move || px(controls_height.get()))
+                        .child(view()
                         .flex_col().gap(px(2.0)).p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
                         .child(each(
                             move || labels.get().into_iter().enumerate().collect::<Vec<_>>(),
@@ -1322,7 +1330,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     })
                                     .child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
                             }
-                        ))
+                        )))
                 }))
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "episodes" }, {
                     let skip = skip_panel.clone();
@@ -1335,9 +1343,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     let selection = selection_d.clone();
                     let switch = switch_episode_d.clone();
                     let panel = panel_d.clone();
-                    view().absolute().left(px(12.0)).right(px(12.0)).bottom(px(72.0))
+                    scroll().absolute().left(px(12.0)).right(px(12.0)).top(px(48.0)).bottom(move || px(controls_height.get()))
+                        .child(view().w_full().flex_col()
                         .p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
-                        .child(scroll().h(px(200.0)).child(view().flex_row().flex_wrap().gap_2().child(each(
+                        .child(view().w_full().flex_row().flex_wrap().gap_2().child(each(
                             move || {
                                 let info = selection.get().info;
                                 (0..info.episodes.len()).map(|index| (index,
@@ -1359,7 +1368,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     })
                                     .child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
                             }
-                        ))))
+                        )))
                         // 跳过片头片尾, marked where the picture is now.
                         .child(view().flex_col().gap_2().pt_2()
                             .child(text({
@@ -1407,9 +1416,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         let skip = skip.clone();
                                         move || skip(false, 0.0, 0.0)
                                     })
-                                    .child(text("清除").text_size(px(12.0)).text_color(rgba(0xFFFFFFB3))))))
+                                    .child(text("清除").text_size(px(12.0)).text_color(rgba(0xFFFFFFB3)))))))
                     }
-                }))
+                })))
             }
         }))
                 )
@@ -1436,13 +1445,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         } else {
                             format!("{}  {}", info.title, info.rating)
                         };
-                        scroll().flex_1().child(
-                            view().flex_col().gap_4().p_4()
+                        scroll().w_full().flex_1().child(
+                            view().w_full().flex_col().gap_4().p_4()
                                 .child(text(title).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
                                 .child(when({ let meta = meta.clone(); move || !meta.is_empty() }, move || {
                                     text(meta.clone()).text_size(px(12.0)).text_color(rgba(0xFFFFFF99))
                                 }))
-                                .child(view().flex_row().items_center().gap_2()
+                                .child(view().flex_row().flex_wrap().items_center().gap_2()
                                     .child(view().px_3().py_2().rounded(px(8.0))
                                         .bg({
                                             let busy = favorite_busy.clone();

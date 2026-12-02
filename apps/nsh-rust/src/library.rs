@@ -1435,6 +1435,10 @@ pub fn me_page(
                 let c = controller.clone();
                 move || c.page.set("tv-login-confirm")
             }, scale))
+            .child(action_row("云端偏好", String::new, {
+                let c = controller.clone();
+                move || c.page.set("cloud-settings")
+            }, scale))
             .child(when(move || tvbox.get(), {
                 let controller = controller.clone();
                 move || action_row("TVBox 订阅", String::new, {

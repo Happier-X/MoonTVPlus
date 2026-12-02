@@ -51,6 +51,13 @@ pub struct Controller {
 }
 
 impl Controller {
+    fn endpoint(&self, path: &str) -> String {
+        let api = if self.namespace == "special-source" { "source-search" } else { self.namespace };
+        let base = format!("/api/{api}/{path}");
+        if self.namespace != "special-source" { return base; }
+        let separator = if path.contains('?') { '&' } else { '?' };
+        format!("{base}{separator}special=1")
+    }
     pub fn new(server: Signal<String>, token: Signal<String>, page: Signal<&'static str>, namespace: &'static str) -> Self {
         Self { sources: signal(Vec::new()), source: signal(String::new()),
             categories: signal(Vec::new()), parent: signal(String::new()),
@@ -134,7 +141,7 @@ impl Controller {
         let server = self.server.get();
         let token = self.token.get();
         let timeout = self.clone();
-        let path = format!("/api/{}/sources", self.namespace);
+        let path = self.endpoint("sources");
         bg_bounded(async move {
             let response = api(&server, &token, &path, "GET", None, true).await;
             if this.generation.get() != generation || this.server.get() != server || this.token.get().is_empty() { return; }
@@ -190,7 +197,7 @@ impl Controller {
         let this = self.clone();
         let server = self.server.get();
         let token = self.token.get();
-        let path = format!("/api/{}/categories?source={}", self.namespace, urlencoding::encode(&source));
+        let path = self.endpoint(&format!("categories?source={}", urlencoding::encode(&source)));
         let timeout = self.clone();
 
         bg_bounded(async move {
@@ -278,11 +285,11 @@ impl Controller {
         let token = self.token.get();
         let source = urlencoding::encode(&source);
         let path = if query.is_empty() {
-            format!("/api/{}/videos?source={source}&categoryId={}&page={page_no}",
-                self.namespace, urlencoding::encode(&category))
+            self.endpoint(&format!("videos?source={source}&categoryId={}&page={page_no}",
+                urlencoding::encode(&category)))
         } else {
-            format!("/api/{}/search?source={source}&keyword={}&page={page_no}",
-                self.namespace, urlencoding::encode(&query))
+            self.endpoint(&format!("search?source={source}&keyword={}&page={page_no}",
+                urlencoding::encode(&query)))
         };
         let timeout = self.clone();
         bg_bounded(async move {
@@ -421,13 +428,18 @@ pub fn page(controller: Controller, open: impl Fn(Movie, String, String) + Clone
     let banner = controller.clone();
     let banner_text = controller.clone();
     let list_c = controller.clone();
-    let searchable = controller.namespace == "source-search";
+    let searchable = controller.namespace != "duanju";
+    let title = match controller.namespace {
+        "special-source" => "特殊片源",
+        "source-search" => "独立片源",
+        _ => "短剧",
+    };
     let search = controller.clone();
     let browse = controller.clone();
     view().flex_1().gap_2()
         .child(view().flex_row().items_center().justify_between().px_4()
             .child(view().on_press(move || back()).child(text("返回")))
-            .child(text(if searchable { "独立片源" } else { "短剧" }).text_size(px(18.0 * scale)))
+            .child(text(title).text_size(px(18.0 * scale)))
             .child(view().on_press(move || refresh.reload()).child(text("刷新"))))
         .child(when(move || searchable, move || {
             let search = search.clone();

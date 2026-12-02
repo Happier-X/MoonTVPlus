@@ -1664,43 +1664,41 @@ export class D1Storage implements IStorage {
   ): Promise<SetLocalSettingsSyncResult> {
     try {
       const now = Date.now();
-      let version = 1;
-
-      // 乐观锁：仅当期望版本匹配时才覆盖（无 expectedVersion 时无条件覆盖）
-      if (opts.expectedVersion !== undefined) {
-        const current = await this.getUserLocalSettings(userName);
-        if (current && current.version !== opts.expectedVersion) {
-          return { ok: false, version: current.version, updatedAt: current.updatedAt };
-        }
-        version = current ? current.version + 1 : 1;
-      } else {
-        const current = await this.getUserLocalSettings(userName);
-        version = current ? current.version + 1 : 1;
-      }
-
-      await this.db
+      const expected = opts.expectedVersion ?? null;
+      const row = await this.db
         .prepare(
           `INSERT INTO user_local_settings
              (username, payload, payload_md5, payload_size, version, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)
+           SELECT ?, ?, ?, ?, 1, ?
+           WHERE ? IS NULL OR ? = 0 OR EXISTS (
+             SELECT 1 FROM user_local_settings WHERE username = ?
+           )
            ON CONFLICT(username) DO UPDATE SET
              payload = excluded.payload,
              payload_md5 = excluded.payload_md5,
              payload_size = excluded.payload_size,
-             version = excluded.version,
-             updated_at = excluded.updated_at`
+             version = user_local_settings.version + 1,
+             updated_at = excluded.updated_at
+           WHERE ? IS NULL OR user_local_settings.version = ?
+           RETURNING version, updated_at`
         )
         .bind(
           userName,
           payload,
           opts.payloadMd5,
           opts.payloadSize,
-          version,
-          now
+          now,
+          expected,
+          expected,
+          userName,
+          expected,
+          expected
         )
-        .run();
+        .first();
 
-      return { ok: true, version, updatedAt: now };
+      if (row) return { ok: true, version: Number(row.version), updatedAt: Number(row.updated_at) };
+      const current = await this.getUserLocalSettings(userName);
+      return { ok: false, version: current?.version ?? 0, updatedAt: current?.updatedAt ?? now };
     } catch (err) {
       console.error('D1Storage.setUserLocalSettings error:', err);
       throw err;

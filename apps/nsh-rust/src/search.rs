@@ -3,7 +3,7 @@
 //! a plain thread with `ureq` and drained into the UI through a shared queue.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufRead, BufReader},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -31,6 +31,8 @@ pub struct SearchItem {
     pub source: String,
     pub source_name: String,
     pub episodes: usize,
+    pub first_episode_title: String,
+    pub special: bool,
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
@@ -63,6 +65,44 @@ impl SearchSnapshot {
     pub fn result_count(&self) -> usize {
         self.groups.iter().map(|group| group.items.len()).sum()
     }
+
+    pub fn related_sources(&self, item: &SearchItem) -> Vec<SearchItem> {
+        let title = normalized_title(&item.title);
+        let year = known_year(&item.year);
+        let is_movie = movie_type(item);
+        self.groups.iter().flat_map(|group| &group.items)
+            .filter(|candidate| {
+                normalized_title(&candidate.title) == title && movie_type(candidate) == is_movie
+                    && (known_year(&candidate.year).is_none() || known_year(&candidate.year) == year)
+            })
+            .cloned().collect()
+    }
+}
+
+fn normalized_title(title: &str) -> String {
+    let normalized: String = title.chars().filter(|ch| {
+        ch.is_ascii_alphanumeric() || *ch == '_' || ('\u{4e00}'..='\u{9fa5}').contains(ch)
+    }).collect();
+    if normalized.is_empty() { title.trim().to_owned() } else { normalized }
+}
+
+fn known_year(year: &str) -> Option<u16> {
+    let year = year.trim();
+    (year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| year.parse::<u16>().ok()).flatten()
+}
+
+fn movie_type(item: &SearchItem) -> bool {
+    let kind = item.type_name.to_ascii_lowercase();
+    if kind.contains("电影") || kind.contains("movie") || (kind.ends_with('片') && !kind.contains("动漫")) {
+        return true;
+    }
+    if ["剧", "动漫", "综艺", "anime"].into_iter().any(|word| kind.contains(word)) {
+        return false;
+    }
+    static EPISODE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let numbered = EPISODE.get_or_init(|| regex::Regex::new(r"(?i)(第[0-9]+[集话]|EP?[0-9]+)").unwrap());
+    item.episodes == 1 && !numbered.is_match(&item.first_episode_title)
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -71,6 +111,12 @@ pub struct DisplayOptions {
     pub list: bool,
     pub exact: bool,
     pub order: YearOrder,
+    aggregated: FilterValues,
+    individual: FilterValues,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct FilterValues {
     source: String,
     title: String,
     year: String,
@@ -102,7 +148,7 @@ impl YearOrder {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Filter {
     Source,
     Title,
@@ -111,18 +157,20 @@ pub enum Filter {
 
 impl Filter {
     pub fn value(self, options: &DisplayOptions) -> &str {
+        let values = if options.all { &options.individual } else { &options.aggregated };
         match self {
-            Self::Source => &options.source,
-            Self::Title => &options.title,
-            Self::Year => &options.year,
+            Self::Source => &values.source,
+            Self::Title => &values.title,
+            Self::Year => &values.year,
         }
     }
 
     pub fn set(self, options: &mut DisplayOptions, value: String) {
+        let values = if options.all { &mut options.individual } else { &mut options.aggregated };
         match self {
-            Self::Source => options.source = value,
-            Self::Title => options.title = value,
-            Self::Year => options.year = value,
+            Self::Source => values.source = value,
+            Self::Title => values.title = value,
+            Self::Year => values.year = value,
         }
     }
 
@@ -134,19 +182,22 @@ impl Filter {
         }
     }
 
-    pub fn choices(self, snapshot: &SearchSnapshot) -> Vec<(String, String)> {
+    pub fn choices(self, snapshot: &SearchSnapshot, options: &DisplayOptions) -> Vec<(String, String)> {
         let mut choices = BTreeMap::new();
-        for item in snapshot.groups.iter().flat_map(|group| &group.items) {
-            let key = self.item_value(item);
-            if key.is_empty() || (matches!(self, Self::Year) && key.parse::<u16>().is_err()) {
-                continue;
+        for group in options.filtered_groups(snapshot, Some(self)) {
+            let count = if matches!(self, Self::Source) { group.len() } else { 1 };
+            for item in group.into_iter().take(count) {
+                let key = self.item_value(item);
+                if key.is_empty() || (matches!(self, Self::Year) && known_year(key).is_none()) {
+                    continue;
+                }
+                let label = if matches!(self, Self::Source) && !item.source_name.is_empty() {
+                    &item.source_name
+                } else {
+                    key
+                };
+                choices.entry(key.to_owned()).or_insert_with(|| label.to_owned());
             }
-            let label = if matches!(self, Self::Source) && !item.source_name.is_empty() {
-                &item.source_name
-            } else {
-                key
-            };
-            choices.entry(key.to_owned()).or_insert_with(|| label.to_owned());
         }
         let mut choices: Vec<_> = choices.into_iter().collect();
         if matches!(self, Self::Year) {
@@ -160,28 +211,45 @@ impl Filter {
 
 impl DisplayOptions {
     pub fn clear_filters(&mut self) {
-        self.source.clear();
-        self.title.clear();
-        self.year.clear();
+        self.aggregated = FilterValues::default();
+        self.individual = FilterValues::default();
+    }
+
+    fn filtered_groups<'a>(&self, snapshot: &'a SearchSnapshot, ignore: Option<Filter>) -> Vec<Vec<&'a SearchItem>> {
+        let query = snapshot.query.trim().to_lowercase();
+        let mut seen_items = HashSet::new();
+        let items = snapshot.groups.iter().flat_map(|group| &group.items)
+            .filter(|item| !self.exact || item.title.to_lowercase().contains(&query))
+            .filter(|&item| seen_items.insert((item.source.as_str(), item.id.as_str())));
+        let groups: Vec<_> = if self.all {
+            items.map(|item| vec![item]).collect()
+        } else {
+            aggregate(items)
+        };
+        groups.into_iter().filter(|group| {
+            [Filter::Source, Filter::Title, Filter::Year].into_iter().all(|filter| {
+                let selected = filter.value(self);
+                ignore == Some(filter) || selected.is_empty() || match filter {
+                    Filter::Source => group.iter().any(|item| filter.item_value(item) == selected),
+                    _ => filter.item_value(group[0]) == selected,
+                }
+            })
+        }).collect()
     }
 
     pub fn items<'a>(&self, snapshot: &'a SearchSnapshot) -> Vec<&'a SearchItem> {
-        let query = snapshot.query.trim().to_lowercase();
-        let mut seen = HashSet::new();
-        let mut seen_items = HashSet::new();
-        let mut items: Vec<_> = snapshot.groups.iter().flat_map(|group| &group.items)
-            .filter(|item| !self.exact || item.title.to_lowercase().contains(&query))
-            .filter(|item| [Filter::Source, Filter::Title, Filter::Year].into_iter().all(|filter| {
-                filter.value(self).is_empty() || filter.value(self) == filter.item_value(item)
-            }))
-            .filter(|&item| seen_items.insert((item.source.as_str(), item.id.as_str())))
-            .filter(|item| self.all || seen.insert((item.title.trim(), item.year.trim())))
-            .collect();
+        let mut items: Vec<_> = self.filtered_groups(snapshot, None)
+            .into_iter().filter_map(|group| group.first().copied()).collect();
         if self.order != YearOrder::Default {
-            items.sort_by_key(|item| {
-                let year = item.year.trim().parse::<i32>().ok().filter(|year| (1000..=9999).contains(year));
-                let rank = year.map(|year| if self.order == YearOrder::Newest { -year } else { year });
-                (rank.is_none(), rank.unwrap_or_default(), item.title.trim() != snapshot.query.trim())
+            items.sort_by(|a, b| {
+                let rank = |item: &SearchItem| {
+                    let year = known_year(&item.year).map(i32::from);
+                    let year_rank = year.map(|year| if self.order == YearOrder::Newest { -year } else { year });
+                    (year_rank.is_none(), year_rank.unwrap_or_default(), item.title.trim() != snapshot.query.trim())
+                };
+                rank(a).cmp(&rank(b)).then_with(|| {
+                    if self.order == YearOrder::Newest { b.title.cmp(&a.title) } else { a.title.cmp(&b.title) }
+                })
             });
         }
         items
@@ -193,6 +261,45 @@ impl DisplayOptions {
             .map(|row| row.iter().map(|item| (*item).clone()).collect())
             .collect()
     }
+}
+
+fn aggregate<'a>(items: impl Iterator<Item = &'a SearchItem>) -> Vec<Vec<&'a SearchItem>> {
+    let mut by_title = HashMap::new();
+    let mut preliminary: Vec<Vec<&SearchItem>> = Vec::new();
+    for item in items {
+        let key = (normalized_title(&item.title), movie_type(item));
+        let index = *by_title.entry(key).or_insert_with(|| {
+            preliminary.push(Vec::new());
+            preliminary.len() - 1
+        });
+        preliminary[index].push(item);
+    }
+    let mut groups = Vec::new();
+    for title in preliminary {
+        let mut missing_year = Vec::new();
+        let mut years: Vec<(u16, Vec<&SearchItem>)> = Vec::new();
+        for item in title {
+            match known_year(&item.year) {
+                Some(year) => {
+                    if let Some((_, group)) = years.iter_mut().find(|(existing, _)| *existing == year) {
+                        group.push(item);
+                    } else {
+                        years.push((year, vec![item]));
+                    }
+                }
+                None => missing_year.push(item),
+            }
+        }
+        if years.is_empty() {
+            groups.push(missing_year);
+        } else {
+            groups.extend(years.into_iter().map(|(_, mut group)| {
+                group.extend(missing_year.iter().copied());
+                group
+            }));
+        }
+    }
+    groups
 }
 
 pub enum Msg {
@@ -301,6 +408,9 @@ pub fn parse_item(value: &Value) -> Option<SearchItem> {
         source: value["source"].as_str().unwrap_or_default().to_owned(),
         source_name: value["source_name"].as_str().unwrap_or_default().to_owned(),
         episodes: value["episodes"].as_array().map(Vec::len).unwrap_or(0),
+        first_episode_title: value["episodes_titles"].get(0).and_then(Value::as_str)
+            .unwrap_or_default().to_owned(),
+        special: false,
     })
 }
 
