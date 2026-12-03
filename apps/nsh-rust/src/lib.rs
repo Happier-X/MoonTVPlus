@@ -4,6 +4,7 @@ mod account;
 mod admin_users;
 mod browse;
 mod cast;
+mod cast_relay;
 mod danmaku;
 mod detail;
 mod duanju;

@@ -2137,6 +2137,7 @@ dependencies = [
  "env_logger",
  "fancy-regex 0.20.2",
  "futures-util",
+ "getrandom 0.2.17",
  "nsh-base",
  "nsh-core",
  "nsh-platform-android",

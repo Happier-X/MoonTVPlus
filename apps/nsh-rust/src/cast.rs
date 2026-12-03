@@ -140,9 +140,9 @@ fn discover() -> Result<Vec<Device>, String> {
         .collect())
 }
 
-fn transport_arguments(url: &url::Url, title: &str) -> String {
+fn transport_mime(url: &url::Url) -> &'static str {
     let path = url.path().to_ascii_lowercase();
-    let mime = match path.rsplit('.').next().unwrap_or("") {
+    match path.rsplit('.').next().unwrap_or("") {
         "m3u8" => "application/vnd.apple.mpegurl",
         "mpd" => "application/dash+xml",
         "webm" => "video/webm",
@@ -151,7 +151,10 @@ fn transport_arguments(url: &url::Url, title: &str) -> String {
         "flv" => "video/x-flv",
         "mp4" => "video/mp4",
         _ => "*",
-    };
+    }
+}
+
+fn transport_arguments(url: &url::Url, title: &str, mime: &str) -> String {
     let uri = xml_escape(url.as_str());
     let title = xml_escape(title);
     let didl = format!(
@@ -213,7 +216,7 @@ fn fault_message(action: &str, status: u16, response: ureq::Response) -> String 
     message
 }
 
-fn soap(device: &Device, action: &str, arguments: &str) -> Result<(), String> {
+fn soap_response(device: &Device, action: &str, arguments: &str) -> Result<ureq::Response, String> {
     let service = &device.service;
     let xml = format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}"><InstanceID>0</InstanceID>{arguments}</u:{action}></s:Body></s:Envelope>"#
@@ -226,11 +229,44 @@ fn soap(device: &Device, action: &str, arguments: &str) -> Result<(), String> {
         .set("Content-Type", "text/xml; charset=utf-8")
         .set("SOAPACTION", &format!("\"{service}#{action}\""))
         .send_string(&xml)
-        .map(|_| ())
         .map_err(|error| match error {
             ureq::Error::Status(code, response) => fault_message(action, code, response),
             _ => format!("{action} 失败，无法连接投屏设备"),
         })
+        .and_then(|response| {
+            if (200..300).contains(&response.status()) {
+                Ok(response)
+            } else {
+                Err(format!("{action} 失败，设备返回 HTTP {}", response.status()))
+            }
+        })
+}
+
+fn soap(device: &Device, action: &str, arguments: &str) -> Result<(), String> {
+    soap_response(device, action, arguments).map(|_| ())
+}
+
+fn playback_feedback(device: &Device) -> (bool, &'static str) {
+    let mut body = String::new();
+    let response = soap_response(device, "GetTransportInfo", "");
+    if let Ok(response) = response {
+        if response.into_reader().take(16384).read_to_string(&mut body).is_ok() {
+            let info = xml_field(&body, "GetTransportInfoResponse");
+            let state = info.and_then(|xml| xml_field(xml, "CurrentTransportState"));
+            if info.and_then(|xml| xml_field(xml, "CurrentTransportStatus")) == Some("ERROR_OCCURRED") {
+                return (false, "电视报告播放出错");
+            }
+            return match state {
+                Some("PLAYING") => (true, "电视报告正在播放"),
+                Some("TRANSITIONING") => (false, "电视正在切换片源，尚未确认播放"),
+                Some("STOPPED") => (false, "电视当前已停止，尚未确认播放"),
+                Some("NO_MEDIA_PRESENT") => (false, "电视报告没有可播放的媒体"),
+                Some("PAUSED_PLAYBACK") => (false, "电视当前已暂停"),
+                _ => (false, "已发送播放指令，电视播放状态未知"),
+            };
+        }
+    }
+    (false, "已发送播放指令，未能读取电视状态")
 }
 
 fn work<T: Send + 'static>(
@@ -275,32 +311,57 @@ fn shareable(raw: &str) -> Option<url::Url> {
         || url.path().starts_with("/api/")
         || url
             .host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+            .is_some_and(|host| {
+                let host = host.trim_end_matches('.');
+                host == "localhost" || host.ends_with(".localhost")
+            })
     {
         return None;
     }
     match url.host()? {
         url::Host::Ipv4(ip) if ip.is_loopback() || ip.is_unspecified() => None,
-        url::Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified() => None,
+        url::Host::Ipv6(ip) if ip.is_loopback() || ip.is_unspecified()
+            || ip.to_ipv4_mapped().is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()) => None,
         _ => Some(url),
     }
 }
 
-pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl IntoElement {
+pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: Signal<u16>, quality: Signal<usize>, site: Signal<String>) -> impl IntoElement {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let relay = std::rc::Rc::new(std::cell::RefCell::new(None::<cast_relay::Relay>));
     let devices = signal(Vec::<Device>::new());
     let current = signal(None::<Device>);
     let active = std::rc::Rc::new(std::cell::Cell::new(true));
+    let busy = signal(false);
+    let status = signal(String::new());
+    let generation = signal(0u64);
+    let pending = std::rc::Rc::new(std::cell::RefCell::new(None::<Arc<AtomicBool>>));
+    {
+        let pending = pending.clone();
+        let relay = relay.clone();
+        effect(move || {
+            let _ = (selection.get(), port.get(), quality.get(), site.get());
+            generation.set(generation.get_untracked().wrapping_add(1));
+            if let Some(cancel) = pending.borrow_mut().take() { cancel.store(true, Ordering::Release); }
+            relay.borrow_mut().take();
+            current.set(None);
+            status.set(String::new());
+            busy.set(false);
+        });
+    }
     nsh_core::element::reactive::cleanup({
         let active = active.clone();
+        let relay = relay.clone();
+        let pending = pending.clone();
         move || {
+            if let Some(cancel) = pending.borrow_mut().take() { cancel.store(true, Ordering::Release); }
+            relay.borrow_mut().take();
             active.set(false);
             if let Some(device) = current.get_untracked() {
                 work(move || soap(&device, "Stop", ""), |_| {});
             }
         }
     });
-    let busy = signal(false);
-    let status = signal(String::new());
     let scan = {
         let active = active.clone();
         move || {
@@ -330,25 +391,49 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
         }
     };
     let cast = {
+        let pending = pending.clone();
+        let relay = relay.clone();
         let active = active.clone();
         move |device: Device| {
             if busy.get_untracked() || current.get_untracked().is_some() {
                 return;
             }
             let selected = selection.get_untracked();
-            let Some(url) = shareable(&selected.url) else {
-                status.set("当前片源需要站点鉴权或手机代理，无法直接投屏".into());
+            let direct = playback::is_direct_file(&selected);
+            let original = shareable(&selected.url);
+            if direct && original.is_none() {
+                status.set("当前片源地址不支持直接投屏，请选择电视可独立访问的 HTTP(S) 片源".into());
                 return;
             };
             busy.set(true);
             status.set("正在连接投屏设备…".into());
+            let ticket = generation.get_untracked();
+            let cancel = Arc::new(AtomicBool::new(false));
+            pending.replace(Some(cancel.clone()));
+            let relay = relay.clone();
+            let local_port = port.get_untracked();
+            let site = site.get_untracked();
+            let root = proxy::playback_source(local_port, &selected.url, quality.get_untracked());
+            let mime = if direct { transport_mime(original.as_ref().unwrap()) } else { "application/vnd.apple.mpegurl" };
+            let media_type = if mime == "*" { "未知" } else { mime };
+            let path = if direct { "电视直连原地址" } else { "电视通过手机中继取流" };
             let target = device.clone();
             let active = active.clone();
             work(
                 move || {
-                    let arguments = transport_arguments(&url, &selected.info.title);
+                    let stream = if direct { None } else {
+                        let peer = url::Url::parse(&target.endpoint).ok().and_then(|url| url.host_str()?.parse().ok())
+                            .ok_or_else(|| "无法确定接收端地址".to_owned())?;
+                        Some(cast_relay::Relay::start(peer, local_port, root, &site, cancel.clone())
+                            .map_err(|_| "无法开启本次投屏中继".to_owned())?)
+                    };
+                    let url = stream.as_ref().map(|r| &r.url).or(original.as_ref()).unwrap();
+                    let arguments = transport_arguments(url, &selected.info.title, mime);
+                    if cancel.load(Ordering::Acquire) { return Err("投屏已取消".into()); }
                     soap(&target, "SetAVTransportURI", &arguments)?;
-                    soap(&target, "Play", "<Speed>1</Speed>")
+                    if cancel.load(Ordering::Acquire) { return Err("投屏已取消".into()); }
+                    soap(&target, "Play", "<Speed>1</Speed>")?;
+                    Ok((playback_feedback(&target), stream))
                 },
                 move |result| {
                     if !active.get() {
@@ -357,11 +442,13 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
                         }
                         return;
                     }
+                    if generation.get_untracked() != ticket { return; }
                     busy.set(false);
                     match result {
-                        Ok(()) => {
-                            paused.set(true);
-                            status.set(format!("已将影片交给 {}", device.name));
+                        Ok(((playing, feedback), stream)) => {
+                            relay.replace(stream);
+                            if playing { paused.set(true); }
+                            status.set(format!("{}：{feedback}。{path}，声明类型：{media_type}", device.name));
                             current.set(Some(device));
                         }
                         Err(error) => status.set(error),
@@ -377,16 +464,22 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>) -> impl
         let Some(device) = current.get_untracked() else {
             return;
         };
+        let revoked = action == "Stop" && relay.borrow_mut().take().is_some();
+        let ticket = generation.get_untracked();
         busy.set(true);
         let active = active.clone();
         work(
             move || soap(&device, action, arguments),
             move |result| {
-                if !active.get() {
+                if !active.get() || generation.get_untracked() != ticket {
                     return;
                 }
                 busy.set(false);
                 match result {
+                    Err(error) if revoked => {
+                        current.set(None);
+                        status.set(format!("手机中继已关闭。{error}"));
+                    }
                     Ok(()) if action == "Stop" => {
                         current.set(None);
                         status.set("已停止投屏".into());

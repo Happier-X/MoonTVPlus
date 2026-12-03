@@ -101,6 +101,19 @@ struct Instance {
 
 static INSTANCE: Mutex<Option<Instance>> = Mutex::new(None);
 
+pub(super) fn playback_source(port: u16, url: &str, quality: usize) -> String {
+    format!("http://127.0.0.1:{port}/a.m3u8?u={}&q={quality}", encode(url))
+}
+
+pub(super) fn standalone_source(source: &str) -> bool {
+    matches!(source, "directplay" | "live" | "web-live" | "offline-download")
+}
+
+pub(super) fn direct_file(source: &str, raw: &str) -> bool {
+    standalone_source(source) && Url::parse(raw)
+        .is_ok_and(|url| !url.path().to_ascii_lowercase().ends_with(".m3u8"))
+}
+
 /// One proxy per app process: the same site and token reuse the running port.
 pub fn ensure(site: String, token: String) -> std::io::Result<u16> {
     let site = site.trim_end_matches('/').to_owned();
@@ -155,13 +168,13 @@ pub fn stop() {
     }
 }
 
-struct Request {
-    method: String,
-    path: String,
-    range: Option<String>,
+pub(super) struct Request {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) range: Option<String>,
 }
 
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
+pub(super) fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 1024];
     while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -680,7 +693,7 @@ fn respond(
     stream.flush()
 }
 
-fn respond_head(
+pub(super) fn respond_head(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
@@ -724,8 +737,8 @@ fn absolute(uri: &str, base: &Url) -> String {
 /// (the player turns EXT-X-BYTERANGE into a Range request, which we pass on).
 fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16) -> String {
     let base = Url::parse(original).ok();
-    let local = |target: &str| {
-        let path = if target.contains(".m3u8") { "a.m3u8" } else { "b.ts" };
+    let local = |target: &str, playlist: bool| {
+        let path = if playlist { "a.m3u8" } else { "b.ts" };
         format!(
             "http://127.0.0.1:{}/{}?u={}",
             port,
@@ -734,6 +747,7 @@ fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16) -> Strin
         )
     };
     let mut output = Vec::new();
+    let mut variant = false;
     for line in text.split('\n') {
         let trimmed = line.trim_end_matches('\r');
         if trimmed.starts_with("#EXT-X-MEDIA:")
@@ -751,7 +765,7 @@ fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16) -> Strin
                     let replaced = format!(
                         "{}{}\"{}",
                         &trimmed[..start + 5],
-                        local(&target),
+                        local(&target, trimmed.starts_with("#EXT-X-MEDIA:")),
                         &rest[end + 1..]
                     );
                     output.push(replaced);
@@ -762,6 +776,7 @@ fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16) -> Strin
             continue;
         }
         if trimmed.starts_with('#') || trimmed.trim().is_empty() {
+            if trimmed.starts_with("#EXT-X-STREAM-INF:") { variant = true; }
             output.push(trimmed.to_owned());
             continue;
         }
@@ -769,7 +784,8 @@ fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16) -> Strin
             Some(base) => absolute(trimmed.trim(), base),
             None => trimmed.trim().to_owned(),
         };
-        output.push(local(&target));
+        output.push(local(&target, variant));
+        variant = false;
     }
     output.join("\n")
 }
@@ -814,6 +830,19 @@ mod tests {
             referer_for_image("https://cdn.example.com/poster/x.jpg"),
             "https://cdn.example.com/"
         );
+    }
+
+    #[test]
+    fn cast_and_phone_choose_the_same_media_path() {
+        let file = "https://example.invalid/movie.mp4?sig=fixture";
+        for source in ["directplay", "live", "web-live", "offline-download"] {
+            assert!(super::direct_file(source, file));
+            assert!(!super::direct_file(source, "https://example.invalid/media.M3U8?x=1"));
+        }
+        assert!(!super::direct_file("catalogue", file));
+        let root = super::playback_source(3210, file, 2);
+        assert_eq!(super::query_value(&root, "u").as_deref(), Some(file));
+        assert_eq!(super::query_value(&root, "q").as_deref(), Some("2"));
     }
 
     #[test]
