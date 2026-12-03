@@ -90,6 +90,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let initial_total = carried.map(|record| record.total_time).unwrap_or(0.0);
     let initial_position = carried.map(|record| record.play_time.clamp(0.0, record.total_time)).unwrap_or(0.0);
     let position = signal(initial_position);
+    let cast_starting = std::rc::Rc::new(std::cell::Cell::new(false));
     let duration = signal(initial_total);
     let loaded = signal(false);
     if !standalone_mode {
@@ -1431,6 +1432,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     let switch_out = switch_for_page.clone();
                     let offline = offline.clone();
                     let paused = paused.clone();
+                    let position = position.clone();
+                    let cast_starting = cast_starting.clone();
                     move || {
                         // A fresh one per build: each episode button takes it.
                         let switch = std::rc::Rc::new(switch_below.clone());
@@ -1496,7 +1499,19 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 .child({
                                     let selection = selection.clone();
                                     let paused = paused.clone();
-                                    when(move || shown.get(), move || cast::panel(selection.clone(), paused.clone(), port.clone(), quality.clone(), server.clone()))
+                                    let position = position.clone();
+                                    let cast_starting = cast_starting.clone();
+                                    when(move || shown.get(), move || {
+                                        cast::panel(
+                                            selection.clone(),
+                                            position.clone(),
+                                            paused.clone(),
+                                            port.clone(),
+                                            quality.clone(),
+                                            server.clone(),
+                                            cast_starting.clone(),
+                                        )
+                                    })
                                 })
                                 .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
                                 .child(view().grid().grid_cols(4u16).gap_2().child(each(
