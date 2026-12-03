@@ -1633,7 +1633,7 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                 super::view().p_3().rounded(px(8.0)).bg(move || theme().muted)
                     .on_press(move || c.play(click.get().0)).child(text(move || item.get().1))
             }))
-        })
+        }))
         .child(text({ let info = controller.info.clone(); move || info.get().description }).text_size(px(14.0 * scale)).number_of_lines(8))
         .child(when(
             { let i = meta.clone(); move || i.get().tmdb.series_id.is_some() },
@@ -1810,7 +1810,7 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                 }
             },
         ))
-        )))
+        ))
 }
 
 fn c_source_label(item: &search::SearchItem) -> String {

@@ -848,13 +848,12 @@ fn retry_button(run: impl Fn() + Clone + 'static, scale: f32) -> impl IntoElemen
 }
 
 /// "清空" opens the app-wide confirmation dialog; the dialog runs the clear.
-fn clear_button(kind: &'static str, controller: &Controller, scale: f32) -> impl IntoElement {
-    let c = controller.clone();
+fn clear_button(kind: &'static str, controller: Controller, scale: f32) -> impl IntoElement {
     view()
         .h(px(44.0)).justify_center().px(px(10.0 * scale))
         .py(px(6.0 * scale))
         .rounded(px(8.0 * scale))
-        .on_press(move || c.request_clear(kind))
+        .on_press(move || controller.request_clear(kind))
         .child(
             text("清空")
                 .text_size(px(13.0 * scale))
@@ -869,7 +868,7 @@ fn panel_poster_width() -> f32 {
 fn library_panel(
     title: &'static str,
     kind: &'static str,
-    controller: &Controller,
+    controller: Controller,
     close: impl Fn() + Clone + 'static,
     scale: f32,
     content: impl IntoElement,
@@ -913,7 +912,7 @@ pub fn favorites_page(
     let error = controller.favorites_error.clone();
     let retry = controller.clone();
     library_panel(
-        "我的收藏", "favorites", &controller, back, scale,
+        "我的收藏", "favorites", controller.clone(), back, scale,
         view().gap(px(4.0 * scale)).pb(px(24.0 * scale))
             .child(when(
                 {
@@ -1125,7 +1124,7 @@ pub fn history_page(
     let error = controller.records_error.clone();
     let retry = controller.clone();
     library_panel(
-        "播放记录", "records", &controller, back, scale,
+        "播放记录", "records", controller.clone(), back, scale,
         view().gap(px(4.0 * scale)).pb(px(24.0 * scale))
             .child(when(
                 {

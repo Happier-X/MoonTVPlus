@@ -532,9 +532,8 @@ pub fn page(controller: Controller, open: impl Fn(Movie, String, String) + Clone
                                     let row_site = row_site.clone();
                                     view().flex_row().gap(px(8.0 * scale)).child(each(
                                         move || row.get(), |item: &Movie| item.id.clone(),
-                                        move |item: ReadSignal<Movie>, _| card(
-                                            item.get(), port, scale, row_site.clone(),
-                                            {
+                                        move |item: ReadSignal<Movie>, _| {
+                                            let activate = {
                                                 let press = press.clone();
                                                 let guard = guard.clone();
                                                 let source = source.clone();
@@ -550,8 +549,10 @@ pub fn page(controller: Controller, open: impl Fn(Movie, String, String) + Clone
                                                     guard.open_error.set(String::new());
                                                     press(movie, source.clone(), name.clone());
                                                 }
-                                            },
-                                        ),
+                                            };
+                                            card(item.get(), port, scale, 96.0 * scale, row_site.clone(),
+                                                activate.clone(), activate)
+                                        },
                                     ))
                                 },
                             ))

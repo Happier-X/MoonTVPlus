@@ -217,10 +217,11 @@ pub fn page(
                                         poster: model.poster.clone(),
                                         ..Default::default()
                                     };
-                                    card(movie, port, scale, site.clone(), {
+                                    let activate = {
                                         let open = open.clone();
                                         move |_| open(item.get())
-                                    })
+                                    };
+                                    card(movie, port, scale, 96.0 * scale, site.clone(), activate.clone(), activate)
                                 },
                             ))
                         },
