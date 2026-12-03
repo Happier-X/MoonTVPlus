@@ -152,6 +152,17 @@ const ICON_FULLSCREEN_EXIT: ImageAsset = asset!("icons/fullscreen_exit.svg");
 
 /// The web layout is drawn for 390dp; each screen scales from that.
 const BASE_WIDTH: f32 = 390.0;
+const CONTENT_GUTTER: f32 = 16.0;
+const POSTER_GAP: f32 = 8.0;
+
+fn mobile_width() -> f32 {
+    let insets = safe_area();
+    (window().width.0 - insets.left.0 - insets.right.0).max(1.0)
+}
+
+fn poster_width(content_width: f32) -> f32 {
+    ((content_width - 2.0 * POSTER_GAP) / 3.0).max(1.0)
+}
 /// The web brand green, used for the wordmark, the selected tab and the rating badge.
 const BRAND: AdaptiveColor = AdaptiveColor::rgb(0x22C55E, 0x22C55E);
 /// Rating tiers copied from the web `.mtv-rate` palette (hi / mid / lo).
@@ -182,6 +193,7 @@ struct Movie {
     elapsed: String,
     /// Exact authenticated record for the continue-watching handoff.
     resume: Option<History>,
+    release_date: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -514,6 +526,7 @@ fn parse_upcoming(text: &str) -> Vec<Movie> {
                     .filter(|score| *score > 0.0)
                     .map(|score| format!("{score:.1}"))
                     .unwrap_or_default(),
+                release_date: Some(item["release_date"].as_str().unwrap_or_default().to_owned()),
                 year: item["release_date"]
                     .as_str()
                     .unwrap_or_default()
@@ -525,7 +538,7 @@ fn parse_upcoming(text: &str) -> Vec<Movie> {
             })
         })
         .collect();
-    movies.sort_by(|a, b| a.year.cmp(&b.year));
+    movies.sort_by(|a, b| a.release_date.cmp(&b.release_date));
     movies
 }
 
@@ -650,6 +663,10 @@ pub fn App() -> impl IntoElement {
     let history = signal(Vec::<History>::new());
     let search_query = signal(Storage::get_item("last_search").unwrap_or_default());
     let search_state = signal(search::SearchSnapshot::default());
+    let search_origin = signal("home");
+    let home_offset = signal(0.0_f32);
+    let search_offset = signal(0.0_f32);
+    let home_tools = signal(false);
     let mut initial_search_display = search::DisplayOptions::default();
     initial_search_display.list = Storage::get_item("search_result_display").as_deref() == Some("list");
     let search_display = signal(initial_search_display);
@@ -1107,28 +1124,49 @@ pub fn App() -> impl IntoElement {
         let details = details.clone();
         let page = page.clone();
         let origin = detail_origin.clone();
-        move |movie: Movie| {
-            origin.set(page.get());
-            details.open(movie, None, Vec::new());
+        move |movie: Movie, play: bool| {
+            origin.set(page.get_untracked());
+            if play {
+                details.open_for_play(movie, None, Vec::new());
+            } else {
+                details.open(movie, None, Vec::new());
+            }
         }
+    };
+    let play_movie = {
+        let open = open_detail.clone();
+        move |movie| open(movie, true)
+    };
+    let show_movie = {
+        let open = open_detail.clone();
+        move |movie| open(movie, false)
     };
     let open_search_detail = {
         let details = details.clone();
         let state = search_state.clone();
         let origin = detail_origin.clone();
-        move |item: search::SearchItem| {
+        move |item: search::SearchItem, play: bool| {
             origin.set("search");
             // Preserve all providers behind this aggregated poster without
             // storing a partial stream under a different cache key.
             let extra = state.get().related_sources(&item);
-            details.open(Movie { title: item.title.clone(), poster: item.poster.clone(),
-                year: item.year.clone(), ..Default::default() }, Some(item), extra);
+            let movie = Movie { title: item.title.clone(), poster: item.poster.clone(),
+                year: item.year.clone(), ..Default::default() };
+            if play {
+                details.open_for_play(movie, Some(item), extra);
+            } else {
+                details.open(movie, Some(item), extra);
+            }
         }
     };
     let detail_back = {
         let page = page.clone();
         let origin = detail_origin.clone();
-        move || page.set(origin.get())
+        let details = details.clone();
+        move || {
+            details.leave();
+            page.set(origin.get_untracked());
+        }
     };
     let load_browse = {
         let browse = browse.clone();
@@ -1176,14 +1214,19 @@ pub fn App() -> impl IntoElement {
         let running = search_running.clone();
         let history = search_history.clone();
         let suggestions = search_suggestions.clone();
-        move || {
-            let value = query.get().trim().to_owned();
+        let suggest_revision = suggest_revision.clone();
+        let search_offset = search_offset.clone();
+        move |refresh: Option<String>| {
+            let force = refresh.is_some();
+            let value = refresh.unwrap_or_else(|| query.get().trim().to_owned());
             if value.is_empty() {
                 return;
             }
             revision.set(revision.get() + 1);
             let request = revision.get();
+            search_offset.set(0.0);
             let _ = Storage::set_item("last_search", &value);
+            suggest_revision.update(|current| *current = current.wrapping_add(1));
             suggestions.set(Vec::new());
             if state.get_untracked().query != value {
                 display.update(search::DisplayOptions::clear_filters);
@@ -1191,7 +1234,9 @@ pub fn App() -> impl IntoElement {
             history.add(&value);
             let site = server.get_untracked();
             let session = token.get_untracked();
-            if let Some(mut snapshot) = search::cache_get(&site, &session, &value) {
+            if let Some(mut snapshot) = (!force)
+                .then(|| search::cache_get(&site, &session, &value)).flatten()
+            {
                 snapshot.cached = true;
                 state.set(snapshot);
                 running.set(false);
@@ -1203,7 +1248,7 @@ pub fn App() -> impl IntoElement {
             });
             running.set(true);
             let started = std::time::Instant::now();
-            let handle = search::start(&site, &session, &value);
+            let handle = search::start(&site, &session, &value, force);
             let state = state.clone();
             let running = running.clone();
             let cache_key = value.clone();
@@ -1272,7 +1317,7 @@ pub fn App() -> impl IntoElement {
         move |value: String| {
             query.set(value);
             suggestions.set(Vec::new());
-            run();
+            run(None);
         }
     };
     // 300ms debounce, as SearchSuggestions.tsx does: only the newest keystroke
@@ -1435,6 +1480,10 @@ pub fn App() -> impl IntoElement {
             search_revision.set(search_revision.get_untracked() + 1);
             search_state.set(search::SearchSnapshot::default());
             search_running.set(false);
+            home_offset.set(0.0);
+            search_offset.set(0.0);
+            home_tools.set(false);
+            suggest_revision.update(|revision| *revision = revision.wrapping_add(1));
             search_display.update(|display| {
                 display.all = false;
                 display.exact = false;
@@ -1470,6 +1519,84 @@ pub fn App() -> impl IntoElement {
             message.set("已退出登录".to_owned());
         }
     };
+    effect({
+        let page = page.clone();
+        let overlay = library.overlay.clone();
+        move || {
+            if page.get() == "login" {
+                overlay.set("");
+            }
+        }
+    });
+
+    let player_back = {
+        let selection = details.selection.clone();
+        let direct = details.direct_return.clone();
+        let origin = detail_origin.clone();
+        let page = page.clone();
+        move || page.set(match selection.get_untracked().info.source.as_str() {
+            "directplay" => "home",
+            "live" => "live",
+            "web-live" => "web-live",
+            "offline-download" => "offline-download",
+            _ if direct.get_untracked() => origin.get_untracked(),
+            _ => "detail",
+        })
+    };
+
+    #[cfg(target_os = "android")]
+    on_back_press({
+        let page = page.clone();
+        let overlay = library.overlay.clone();
+        let overlay_origin = library.overlay_origin.clone();
+        let account_origin = library.account_origin.clone();
+        let notification_origin = library.notification_origin.clone();
+        let detail_back = detail_back.clone();
+        let update = update.clone();
+        let download = download.clone();
+        move || {
+            if update.show().get_untracked() {
+                download.reset();
+                update.close();
+                return true;
+            }
+            if !confirm.get_untracked().is_empty() {
+                confirm.set("");
+                return true;
+            }
+            let layer = overlay.get_untracked();
+            if layer == "menu" || (!layer.is_empty() && page.get_untracked() == overlay_origin.get_untracked()) {
+                overlay.set("");
+                return true;
+            }
+            for shown in [&direct_entry, &registration, &telegram_sign_in] {
+                if shown.get_untracked() {
+                    shown.set(false);
+                    return true;
+                }
+            }
+            let destination = match page.get_untracked() {
+                "home" if announcement.get_untracked().is_some() => {
+                    if let Some((_, Some(key))) = take_signal(announcement.clone()) {
+                        let _ = Storage::set_item(&key, "seen");
+                    }
+                    return true;
+                }
+                // The playback modal handles Back and saves progress itself.
+                "home" | "login" | "play" => return false,
+                "detail" => { detail_back(); return true; }
+                "search" => search_origin.get_untracked(),
+                "me" => account_origin.get_untracked(),
+                "notifications" => notification_origin.get_untracked(),
+                "password" | "devices" | "cloud-settings" | "tv-login-confirm"
+                | "telegram-settings" | "email-settings" => "me",
+                _ => "home",
+            };
+            page.set(destination);
+            true
+        }
+    });
+
     let refresh = load_home.clone();
     let home_page = page.clone();
     let detail_page = page.clone();
@@ -1479,12 +1606,8 @@ pub fn App() -> impl IntoElement {
     let dark_for_ui = dark.clone();
     let port_for_ui = proxy_port.clone();
 
-    view()
-        .flex_1()
-        .relative()
-        .bg(move || theme().background)
-        .text_color(move || theme().foreground)
-        .p_safe_area()
+    view().flex_1().bg(move || theme().background).p_safe_area().child(
+        view().flex_1().relative().text_color(move || theme().foreground)
         .child(
             view()
                 .flex_1()
@@ -1493,7 +1616,7 @@ pub fn App() -> impl IntoElement {
                         let page = page.clone();
                         // The player is its own full-screen window: no top bar
                         // may take room from the picture.
-                        move || page.get() != "search" && page.get() != "play"
+                        move || !matches!(page.get(), "login" | "search" | "detail" | "play")
                     },
                     {
                         let scale = scale.clone();
@@ -1502,6 +1625,7 @@ pub fn App() -> impl IntoElement {
                         let page = page.clone();
                         let username = username.clone();
                         let self_check = self_check.clone();
+                        let search_origin = search_origin.clone();
                         let library = library.clone();
                         move || {
                             top_bar(
@@ -1510,10 +1634,11 @@ pub fn App() -> impl IntoElement {
                                 toggle.clone(),
                                 page.clone(),
                                 username.clone(),
+                                search_origin.clone(),
                                 self_check.clone(),
                                 {
                                     let library = library.clone();
-                                    move || library.open_me()
+                                    move || library.overlay.set("menu")
                                 },
                             )
                         }
@@ -1629,20 +1754,16 @@ pub fn App() -> impl IntoElement {
                         let server_value = server.clone();
                         let refreshing = refreshing.clone();
                         let refresh = refresh.clone();
-                        let open = open_detail.clone();
+                        let open = play_movie.clone();
+                        let show = show_movie.clone();
                         let browse = open_browse.clone();
                         let direct_entry = direct_entry.clone();
+                        let home_offset = home_offset.clone();
+                        let home_tools = home_tools.clone();
                         let source_catalog = source_catalog.clone();
                         let special_catalog = special_catalog.clone();
-                        let recommendations_on = recommendations_on.clone();
-                        let recommendations = recommendations.clone();
-                        let watch_room = watch_room.clone();
                         let offline = offline.clone();
                         let admin = admin.clone();
-                        let live_on = live_on.clone();
-                        let web_live_on = web_live_on.clone();
-                        let web_live = web_live.clone();
-                        let live = live.clone();
                         let library = library.clone();
                         move || {
                             let sc = scale.get();
@@ -1651,6 +1772,12 @@ pub fn App() -> impl IntoElement {
                                 .child(
                                     scroll()
                                         .flex_1()
+                                        .content_offset(point(px(0.0), px(home_offset.get_untracked())))
+                                        .event_throttle(100.0)
+                                        .on_scroll({
+                                            let offset = home_offset.clone();
+                                            move |event: &ScrollEvent| offset.set(event.offset.y.0.max(0.0))
+                                        })
                                         .refreshing({
                                             let refreshing = refreshing.clone();
                                             move || refreshing.get()
@@ -1682,100 +1809,60 @@ pub fn App() -> impl IntoElement {
                                                         .child(quick_icon(ICON_LIST, sc, {
                                                             let source_catalog = source_catalog.clone();
                                                             move || source_catalog.open()
+                                                        }))
+                                                        .child(plain_button("更多", sc, {
+                                                            let open = home_tools.clone();
+                                                            move || open.update(|value| *value = !*value)
                                                         })),
                                                 )
-                                                .child(plain_button("特殊片源", sc, {
-                                                    let special_catalog = special_catalog.clone();
-                                                    move || special_catalog.open()
-                                                }))
                                                 .child(when(
-                                                    { let role = admin.role.clone(); move || !role.get().is_empty() },
+                                                    { let open = home_tools.clone(); move || open.get() },
                                                     {
-                                                        let page = home_page.clone();
+                                                        let special_catalog = special_catalog.clone();
                                                         let admin = admin.clone();
-                                                        move || plain_button("站点管理", sc, {
-                                                            let page = page.clone();
-                                                            let admin = admin.clone();
-                                                            move || {
-                                                                admin.open();
-                                                                page.set("admin-users");
-                                                            }
-                                                        })
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    { let allowed = offline.enabled.clone(); move || allowed.get() },
-                                                    {
-                                                        let page = home_page.clone();
                                                         let offline = offline.clone();
-                                                        move || plain_button("站点离线下载", sc, {
-                                                            let page = page.clone();
+                                                        let home_page = home_page.clone();
+                                                        move || {
+                                                            let special_catalog = special_catalog.clone();
+                                                            let admin = admin.clone();
                                                             let offline = offline.clone();
-                                                            move || {
-                                                                offline.refresh();
-                                                                page.set("offline-download");
-                                                            }
-                                                        })
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    { let room = watch_room.clone(); move || room.visible() },
-                                                    {
-                                                        let page = home_page.clone();
-                                                        let room = watch_room.clone();
-                                                        move || plain_button("观影室", sc, {
-                                                            let page = page.clone();
-                                                            let room = room.clone();
-                                                            move || {
-                                                                room.enter();
-                                                                page.set("watch-room");
-                                                            }
-                                                        })
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    { let enabled = live_on.clone(); move || enabled.get() },
-                                                    {
-                                                        let page = home_page.clone();
-                                                        let live = live.clone();
-                                                        move || plain_button("电视直播", sc, {
-                                                            let page = page.clone();
-                                                            let live = live.clone();
-                                                            move || {
-                                                                page.set("live");
-                                                                live.open();
-                                                            }
-                                                        })
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    { let enabled = web_live_on.clone(); move || enabled.get() },
-                                                    {
-                                                        let page = home_page.clone();
-                                                        let web_live = web_live.clone();
-                                                        move || plain_button("网络直播", sc, {
-                                                            let page = page.clone();
-                                                            let web_live = web_live.clone();
-                                                            move || {
-                                                                page.set("web-live");
-                                                                web_live.open();
-                                                            }
-                                                        })
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    { let enabled = recommendations_on.clone(); move || enabled.get() },
-                                                    {
-                                                        let page = home_page.clone();
-                                                        let recommendations = recommendations.clone();
-                                                        move || plain_button("高级推荐", sc, {
-                                                            let page = page.clone();
-                                                            let recommendations = recommendations.clone();
-                                                            move || {
-                                                                page.set("recommendations");
-                                                                recommendations.open();
-                                                            }
-                                                        })
+                                                            let home_page = home_page.clone();
+                                                            view().gap_2().px_4()
+                                                                .child(plain_button("特殊片源", sc, {
+                                                                    let special_catalog = special_catalog.clone();
+                                                                    move || special_catalog.open()
+                                                                }))
+                                                                .child(when(
+                                                                    { let role = admin.role.clone(); move || !role.get().is_empty() },
+                                                                    {
+                                                                        let page = home_page.clone();
+                                                                        let admin = admin.clone();
+                                                                        move || plain_button("站点管理", sc, {
+                                                                            let page = page.clone();
+                                                                            let admin = admin.clone();
+                                                                            move || {
+                                                                                admin.open();
+                                                                                page.set("admin-users");
+                                                                            }
+                                                                        })
+                                                                    },
+                                                                ))
+                                                                .child(when(
+                                                                    { let allowed = offline.enabled.clone(); move || allowed.get() },
+                                                                    {
+                                                                        let page = home_page.clone();
+                                                                        let offline = offline.clone();
+                                                                        move || plain_button("站点离线下载", sc, {
+                                                                            let page = page.clone();
+                                                                            let offline = offline.clone();
+                                                                            move || {
+                                                                                offline.refresh();
+                                                                                page.set("offline-download");
+                                                                            }
+                                                                        })
+                                                                    },
+                                                                ))
+                                                        }
                                                     },
                                                 ))
                                                 .child(when(
@@ -1818,12 +1905,13 @@ pub fn App() -> impl IntoElement {
                                                         let port = port.clone();
                                                         let scale = scale.clone();
                                                         let open = open.clone();
+                                                        let show = show.clone();
                                                         let browse = browse.clone();
                                                         let library = library.clone();
                                                         let site_signal = server_value.clone();
                                                         let clear_records = clear_records.clone();
                                                         move |row: ReadSignal<Row>, _index| {
-                                                            let kind = row.get().title.clone();
+                                                            let kind = row.get().kind.clone();
                                                             let browse = browse.clone();
                                                             let library = library.clone();
                                                             row_view(
@@ -1832,8 +1920,9 @@ pub fn App() -> impl IntoElement {
                                                                 scale.get(),
                                                                 site_signal.get(),
                                                                 open.clone(),
+                                                                show.clone(),
                                                                 move || {
-                                                                    if kind == "继续观看" {
+                                                                    if kind == "history" {
                                                                         library.open_history();
                                                                     } else {
                                                                         browse(kind.clone());
@@ -1869,7 +1958,12 @@ pub fn App() -> impl IntoElement {
                         move || page.get() == "search"
                     },
                     {
-                        let back = back_home.clone();
+                        let back = {
+                            let page = page.clone();
+                            let origin = search_origin.clone();
+                            move || page.set(origin.get_untracked())
+                        };
+                        let offset = search_offset.clone();
                         let query = search_query.clone();
                         let state = search_state.clone();
                         let display = search_display.clone();
@@ -1895,6 +1989,7 @@ pub fn App() -> impl IntoElement {
                                 running.clone(),
                                 history.clone(),
                                 history_error.clone(),
+                                offset.clone(),
                                 suggestions.clone(),
                                 suggest.clone(),
                                 run.clone(),
@@ -1917,11 +2012,12 @@ pub fn App() -> impl IntoElement {
                     },
                     {
                         let browse = browse.clone();
-                        let open = open_detail.clone();
+                        let open = play_movie.clone();
+                        let show = show_movie.clone();
                         let port = proxy_port.clone();
                         let site = server.clone();
                         let scale = scale.clone();
-                        move || browse::page(browse.clone(), open.clone(), {
+                        move || browse::page(browse.clone(), open.clone(), show.clone(), {
                             let back = back_home.clone(); move || back()
                         }, port.get(), site.get(), scale.get())
                     },
@@ -2063,7 +2159,8 @@ pub fn App() -> impl IntoElement {
                         move || {
                             let back = {
                                 let page = page.clone();
-                                move || page.set("home")
+                                let origin = library.account_origin.clone();
+                                move || page.set(origin.get_untracked())
                             };
                             library::me_page(
                                 library.clone(),
@@ -2102,10 +2199,12 @@ pub fn App() -> impl IntoElement {
                         let notifications = notifications.clone();
                         let scale = scale.clone();
                         let page = page.clone();
+                        let origin = library.notification_origin.clone();
                         move || {
                             let back = {
                                 let page = page.clone();
-                                move || page.set("me")
+                                let origin = origin.clone();
+                                move || page.set(origin.get_untracked())
                             };
                             notifications::page(notifications.clone(), back, scale.get())
                         }
@@ -2224,70 +2323,6 @@ pub fn App() -> impl IntoElement {
                 ))
                 .child(when(
                     {
-                        let page = page.clone();
-                        move || page.get() == "favorites"
-                    },
-                    {
-                        let library = library.clone();
-                        let open = open_detail.clone();
-                        let port = proxy_port.clone();
-                        let site = server.clone();
-                        let scale = scale.clone();
-                        let page = page.clone();
-                        move || {
-                            let back = {
-                                let page = page.clone();
-                                let library = library.clone();
-                                move || {
-                                    let target = library.origin.get();
-                                    page.set(target)
-                                }
-                            };
-                            library::favorites_page(
-                                library.clone(),
-                                back,
-                                open.clone(),
-                                port.get(),
-                                site.get(),
-                                scale.get(),
-                            )
-                        }
-                    },
-                ))
-                .child(when(
-                    {
-                        let page = page.clone();
-                        move || page.get() == "history"
-                    },
-                    {
-                        let library = library.clone();
-                        let open = open_detail.clone();
-                        let port = proxy_port.clone();
-                        let site = server.clone();
-                        let scale = scale.clone();
-                        let page = page.clone();
-                        move || {
-                            let back = {
-                                let page = page.clone();
-                                let library = library.clone();
-                                move || {
-                                    let target = library.origin.get();
-                                    page.set(target)
-                                }
-                            };
-                            library::history_page(
-                                library.clone(),
-                                back,
-                                open.clone(),
-                                port.get(),
-                                site.get(),
-                                scale.get(),
-                            )
-                        }
-                    },
-                ))
-                .child(when(
-                    {
                         let page = play_page.clone();
                         move || page.get() == "play"
                     },
@@ -2296,42 +2331,9 @@ pub fn App() -> impl IntoElement {
                         let server = server.clone();
                         let token = token.clone();
                         let selection = details.selection.clone();
-                        let page = page.clone();
-                        let back = {
-                            let page = page.clone();
-                            let selection = selection.clone();
-                            move || page.set(match selection.get_untracked().info.source.as_str() {
-                                "directplay" => "home",
-                                "live" => "live",
-                                "web-live" => "web-live",
-                                "offline-download" => "offline-download",
-                                _ => "detail",
-                            })
-                        };
-                        // The source list lives on the detail page, so「换源」
-                        // goes back there with that list already open.
-                        let actions = {
-                            let details = details.clone();
-                            let page = page.clone();
-                            playback::Actions {
-                                favorite: details.favorite.clone(),
-                                favorite_busy: details.favorite_busy.clone(),
-                                toggle_favorite: std::rc::Rc::new({
-                                    let details = details.clone();
-                                    move || details.toggle_favorite()
-                                }),
-                                switch_source: std::rc::Rc::new(move || {
-                                    details.tab.set("sources");
-                                    page.set("detail");
-                                }),
-                                fallback: std::rc::Rc::new({
-                                    let details = details.clone();
-                                    move |index: usize, position: f64, total: f64| {
-                                        details.fallback(index, position, total)
-                                    }
-                                }),
-                            }
-                        };
+                        let back = player_back.clone();
+                        let actions = details.clone();
+                        let room = watch_room.clone();
                         // Keyed by the source and title: when the player moves to
                         // another source, the page starts again from that one
                         // instead of keeping the state of the source that failed.
@@ -2340,17 +2342,35 @@ pub fn App() -> impl IntoElement {
                             move || vec![format!("{}+{}",
                                 selection.get().info.source, selection.get().info.id)]
                         };
-                        let build = {
-                            let room = watch_room.clone();
+                        move || {
+                            let landscape = signal(false);
+                            let paused = signal(false);
+                            let cast_starting = std::rc::Rc::new(std::cell::Cell::new(false));
+                            let room = room.clone();
+                            let details = actions.clone();
+                            nsh_core::element::reactive::cleanup({
+                                let room = room.clone();
+                                let selected = selection.get_untracked();
+                                let details = details.clone();
+                                move || {
+                                    details.cancel_source();
+                                    if !proxy::standalone_source(&selected.info.source) {
+                                        room.owner_left_player();
+                                    }
+                                }
+                            });
+                            let port = port.clone();
+                            let server = server.clone();
+                            let token = token.clone();
+                            let selection = selection.clone();
+                            let back = back.clone();
                             let offline = offline.clone();
-                            let port = port.clone(); let server = server.clone();
-                            let token = token.clone(); let selection = selection.clone();
-                            let back = back.clone(); let actions = actions.clone();
-                            move |_: ReadSignal<String>, _| playback::page(
-                                port.clone(), server.clone(), token.clone(), danmaku_default.clone(),
-                                selection.clone(), back.clone(), actions.clone(), room.clone(), offline.clone())
-                        };
-                        move || each(key.clone(), |key: &String| key.clone(), build.clone())
+                            each(key.clone(), |key: &String| key.clone(), move |_, _| {
+                                playback::page(port.clone(), server.clone(), token.clone(), danmaku_default.clone(),
+                                    selection.clone(), back.clone(), details.clone(), room.clone(),
+                                    offline.clone(), landscape.clone(), paused.clone(), cast_starting.clone())
+                            })
+                        }
                     },
                 )),
         )
@@ -2358,30 +2378,49 @@ pub fn App() -> impl IntoElement {
             {
                 let page = page.clone();
                 // Same on the bottom: a playing picture covers the shell.
-                move || page.get() != "login" && page.get() != "play"
+                move || !matches!(page.get(), "login" | "detail" | "play")
             },
             {
-                let scale = scale.clone();
                 let page = page.clone();
-                let load = load_browse.clone();
                 let title = browse.filters.clone();
-                move || {
-                    let active = match if page.get() == "browse" { title.get().kind } else { page.get().to_owned() }.as_str() {
-                        "movie" => "movie",
-                        "tv" => "tv",
-                        "anime" => "anime",
-                        "show" => "show",
-                        _ => "home",
-                    };
-                    bottom_bar(scale.read_only(), active, {
-                        let page = page.clone();
-                        let load = load.clone();
-                        move |key| {
-                            if key == "home" { page.set("home"); }
-                            else { load(key.to_owned()); }
-                        }
-                    })
-                }
+                let active = {
+                    let page = page.clone();
+                    move || if page.get() == "browse" { title.get().kind } else { page.get().to_owned() }
+                };
+                let items = {
+                    let room = watch_room.clone();
+                    let live_on = live_on.clone();
+                    let web_live_on = web_live_on.clone();
+                    let recommendations_on = recommendations_on.clone();
+                    move || {
+                        let mut items = vec![
+                            ("home", "首页", ICON_HOME), ("movie", "电影", ICON_FILM),
+                            ("tv", "剧集", ICON_TV), ("anime", "动漫", ICON_CAT),
+                            ("show", "综艺", ICON_CLOVER),
+                        ];
+                        if live_on.get() { items.push(("live", "电视直播", ICON_TV)); }
+                        if web_live_on.get() { items.push(("web-live", "网络直播", ICON_LINK)); }
+                        if recommendations_on.get() { items.push(("recommendations", "高级推荐", ICON_FILM)); }
+                        if room.visible() { items.push(("watch-room", "观影室", ICON_PLAY)); }
+                        items
+                    }
+                };
+                let select = {
+                    let live = live.clone();
+                    let web_live = web_live.clone();
+                    let room = watch_room.clone();
+                    let recommendations = recommendations.clone();
+                    let browse = load_browse.clone();
+                    move |key: &'static str| match key {
+                        "home" => page.set("home"),
+                        "live" => { page.set("live"); live.open(); }
+                        "web-live" => { page.set("web-live"); web_live.open(); }
+                        "watch-room" => { room.enter(); page.set("watch-room"); }
+                        "recommendations" => { page.set("recommendations"); recommendations.open(); }
+                        _ => browse(key.to_owned()),
+                    }
+                };
+                move || bottom_bar(items.clone(), active.clone(), select.clone())
             },
         ))
         .child(when(
@@ -2438,6 +2477,59 @@ pub fn App() -> impl IntoElement {
                 move || direct_link_dialog(shown.clone(), selection.clone(), page.clone(), scale.get())
             },
         ))
+        .child(when(
+            {
+                let overlay = library.overlay.clone();
+                let token = token.clone();
+                move || overlay.get() == "menu" && !token.get().is_empty()
+            },
+            {
+                let library = library.clone();
+                let notifications = notifications.clone();
+                let page = page.clone();
+                move || user_menu(library.clone(), notifications.clone(), page.clone(), scale.get())
+            },
+        ))
+        .child(when(
+            {
+                let library = library.clone();
+                let token = token.clone();
+                let page = page.clone();
+                move || library.overlay.get() == "favorites"
+                    && library.overlay_origin.get() == page.get() && !token.get().is_empty()
+            },
+            {
+                let library = library.clone();
+                let port = proxy_port.clone();
+                let site = server.clone();
+                let open = show_movie.clone();
+                move || {
+                    let close = { let overlay = library.overlay.clone(); move || overlay.set("") };
+                    let open = open.clone();
+                    library::favorites_page(library.clone(), close, open, port.get(), site.get(), scale.get())
+                }
+            },
+        ))
+        .child(when(
+            {
+                let library = library.clone();
+                let token = token.clone();
+                let page = page.clone();
+                move || library.overlay.get() == "history"
+                    && library.overlay_origin.get() == page.get() && !token.get().is_empty()
+            },
+            {
+                let library = library.clone();
+                let port = proxy_port.clone();
+                let site = server.clone();
+                let open = play_movie.clone();
+                move || {
+                    let close = { let overlay = library.overlay.clone(); move || overlay.set("") };
+                    let open = open.clone();
+                    library::history_page(library.clone(), close, open, port.get(), site.get(), scale.get())
+                }
+            },
+        ))
         .child(confirm_dialog(
             confirm.clone(),
             scale.read_only(),
@@ -2482,6 +2574,7 @@ pub fn App() -> impl IntoElement {
                 }
             },
         ))
+    )
 }
 
 
@@ -2885,6 +2978,7 @@ fn row_view(
     scale: f32,
     site: String,
     open: impl Fn(Movie) + Clone + 'static,
+    show: impl Fn(Movie) + Clone + 'static,
     more: impl Fn() + Clone + 'static,
     clear: impl Fn() + Clone + 'static,
 ) -> impl IntoElement {
@@ -2944,7 +3038,7 @@ fn row_view(
                     },
                 ))
                 .child(when(
-                    move || kind_row.get().kind != "history",
+                    move || !matches!(kind_row.get().kind.as_str(), "history" | "upcoming"),
                     {
                         let more_outer = more.clone();
                         move || {
@@ -2973,6 +3067,7 @@ fn row_view(
                             move |movie: ReadSignal<Movie>, _index| {
                                 let open = open.clone();
                                 let watch = open.clone();
+                                let show = show.clone();
                                 let movie = movie.get();
                                 let kind_row = kind_row.clone();
                                 view().child(
@@ -3004,8 +3099,10 @@ fn row_view(
                                                 movie.clone(),
                                                 port,
                                                 scale,
+                                                96.0,
                                                 site.clone(),
                                                 move |value| open(value),
+                                                show.clone(),
                                             )
                                         }
                                     }),
@@ -3025,9 +3122,10 @@ fn search_view(
     running: Signal<bool>,
     history: Signal<Vec<String>>,
     history_error: Signal<String>,
+    offset: Signal<f32>,
     suggestions: Signal<Vec<String>>,
     suggest: impl Fn(String) + Clone + 'static,
-    run: impl Fn() + Clone + 'static,
+    run: impl Fn(Option<String>) + Clone + 'static,
     pick: impl Fn(String) + Clone + 'static,
     remove_history: impl Fn(String) + Clone + 'static,
     clear_history: impl Fn() + Clone + 'static,
@@ -3035,12 +3133,23 @@ fn search_view(
     port: u16,
     site: String,
     scale: f32,
-    open: impl Fn(search::SearchItem) + Clone + 'static,
+    open: impl Fn(search::SearchItem, bool) + Clone + 'static,
 ) -> impl IntoElement {
     let sc = scale;
-    // 390dp wide pages: 16dp side padding, three 2:3 posters with 8dp gaps.
-    let content = 390.0 * sc - 32.0 * sc;
-    let card_w = (content - 16.0 * sc) / 3.0;
+    let content_width = (mobile_width() - 2.0 * CONTENT_GUTTER).max(1.0);
+    let card_w = poster_width(content_width);
+    let advanced = signal(false);
+    let refresh_results = {
+        let state = state.clone();
+        let run = run.clone();
+        let running = running.clone();
+        move || {
+            let submitted = state.get_untracked().query;
+            if !running.get_untracked() && !submitted.is_empty() {
+                run(Some(submitted));
+            }
+        }
+    };
     let rows_state = state.clone();
     let rows_display = display.clone();
     let card_display = display.clone();
@@ -3056,8 +3165,8 @@ fn search_view(
                 .pt(px(8.0 * sc))
                 .child(
                     view()
-                        .w(px(36.0 * sc))
-                        .h(px(36.0 * sc))
+                        .w(px(44.0))
+                        .h(px(44.0))
                         .rounded(px(8.0 * sc))
                         .items_center()
                         .justify_center()
@@ -3073,7 +3182,7 @@ fn search_view(
                 .child(
                     view()
                         .flex_1()
-                        .h(px(48.0 * sc))
+                        .h(px(48.0))
                         .flex_row()
                         .items_center()
                         .gap(px(8.0 * sc))
@@ -3089,7 +3198,7 @@ fn search_view(
                         .child(
                             input()
                                 .flex_1()
-                                .h(px(48.0 * sc))
+                                .h(px(48.0))
                                 .value({
                                     let query = query.clone();
                                     move || query.get()
@@ -3104,14 +3213,31 @@ fn search_view(
                                 })
                                 .on_submit({
                                     let run = run.clone();
-                                    move |_value: &str| run()
+                                    move |_value: &str| run(None)
                                 })
                                 .placeholder("搜索电影、剧集、动漫…"),
-                        ),
+                        )
+                        .child(when(
+                            { let query = query.clone(); move || !query.get().is_empty() },
+                            {
+                                let query = query.clone();
+                                let suggest = suggest.clone();
+                                move || {
+                                    let query = query.clone();
+                                    let suggest = suggest.clone();
+                                    view().w(px(44.0)).h_full().items_center().justify_center()
+                                        .on_press(move || {
+                                            query.set(String::new());
+                                            suggest(String::new());
+                                        })
+                                        .child(text("×").text_size(px(22.0)))
+                                }
+                            },
+                        )),
                 )
                 .child(
                     view()
-                        .h(px(48.0 * sc))
+                        .h(px(48.0))
                         .px(px(14.0 * sc))
                         .rounded(px(8.0 * sc))
                         .items_center()
@@ -3119,7 +3245,7 @@ fn search_view(
                         .bg(BRAND)
                         .on_press({
                             let run = run.clone();
-                            move || run()
+                            move || run(None)
                         })
                         .child(
                             text("搜索")
@@ -3199,7 +3325,13 @@ fn search_view(
         ))
         .child(
             view().flex_1().child(
-                scroll().flex_1().child(
+                scroll().flex_1()
+                    .content_offset(point(px(0.0), px(offset.get_untracked())))
+                    .event_throttle(100.0)
+                    .on_scroll(move |event: &ScrollEvent| {
+                        offset.set(event.offset.y.0.max(0.0));
+                    })
+                    .child(
                     view()
                         .gap(px(12.0 * sc))
                         .py(px(12.0 * sc))
@@ -3348,6 +3480,7 @@ fn search_view(
                                 move || {
                                     let message = state.get().error;
                                     let retry = run.clone();
+                                    let submitted = state.get_untracked().query;
                                     view()
                                         .items_center()
                                         .gap(px(12.0 * sc))
@@ -3363,7 +3496,7 @@ fn search_view(
                                                 .py(px(8.0 * sc))
                                                 .rounded(px(8.0 * sc))
                                                 .bg(BRAND)
-                                                .on_press(move || retry())
+                                                .on_press(move || retry(Some(submitted.clone())))
                                                 .child(
                                                     text("重试")
                                                         .text_size(px(14.0 * sc))
@@ -3419,9 +3552,11 @@ fn search_view(
                         .child(when(
                             {
                                 let state = state.clone();
-                                move || state.get().result_count() > 0
+                                move || !state.get().query.is_empty()
                             },
-                            move || search_controls(state.clone(), display.clone(), sc),
+                            move || search_controls(
+                                state.clone(), display.clone(), advanced.clone(), refresh_results.clone(), sc,
+                            ),
                         ))
                         .child(each(
                             move || rows_display.get().rows(&rows_state.get()),
@@ -3436,8 +3571,8 @@ fn search_view(
                                 move |row: ReadSignal<Vec<search::SearchItem>>, _index| {
                                     view()
                                         .flex_row()
-                                        .gap(px(8.0 * sc))
-                                        .px(px(16.0 * sc))
+                                        .gap(px(POSTER_GAP))
+                                        .px(px(CONTENT_GUTTER))
                                         .child(each(
                                             move || row.get(),
                                             |item: &search::SearchItem| {
@@ -3448,7 +3583,14 @@ fn search_view(
                                                 let open = open.clone();
                                                 let display = card_display.clone();
                                                 move |item: ReadSignal<search::SearchItem>, _index| {
-                                                    view().flex_1().child(when(
+                                                    let display_width = display.clone();
+                                                    view().w(move || {
+                                                        if display_width.get().list {
+                                                            px(content_width)
+                                                        } else {
+                                                            px(card_w)
+                                                        }
+                                                    }).child(when(
                                                         { let display = display.clone(); move || display.get().list },
                                                         { let item = item.clone(); let open = open.clone(); move || {
                                                             search_list_row(item.clone(), sc, open.clone())
@@ -3475,6 +3617,8 @@ fn search_view(
 fn search_controls(
     state: Signal<search::SearchSnapshot>,
     display: Signal<search::DisplayOptions>,
+    advanced: Signal<bool>,
+    refresh: impl Fn() + Clone + 'static,
     scale: f32,
 ) -> impl IntoElement {
     let list = display.clone();
@@ -3485,9 +3629,15 @@ fn search_controls(
     let count_display = display.clone();
     let count_state = state.clone();
     view()
-        .px(px(16.0 * scale))
+        .px(px(CONTENT_GUTTER))
         .gap_1()
-        .child(scroll().horizontal().h(px(38.0 * scale)).child(
+        .child(view().flex_row().items_center().justify_between()
+            .child(text({
+                let state = state.clone();
+                move || format!("搜索结果 ({})", state.get().result_count())
+            }).font_weight(nsh_core::element::FontWeight::SEMIBOLD))
+            .child(plain_button("刷新结果", scale, refresh)))
+        .child(scroll().horizontal().h(px(44.0)).child(
             view().flex_row().gap_2()
                 .child(search_option(move || if aggregate.get().all { "全部来源" } else { "聚合结果" }.into(), scale, {
                     let display = display.clone();
@@ -3511,9 +3661,15 @@ fn search_controls(
                 }))
                 .child(plain_button("重置筛选", scale, move || reset.update(search::DisplayOptions::clear_filters))),
         ))
-        .child(search_filter_row("来源", state.clone(), display.clone(), search::Filter::Source, scale))
-        .child(search_filter_row("片名", state.clone(), display.clone(), search::Filter::Title, scale))
-        .child(search_filter_row("年份", state, display, search::Filter::Year, scale))
+        .child(search_option(
+            { let advanced = advanced.clone(); move || if advanced.get() { "收起筛选" } else { "高级筛选" }.into() },
+            scale,
+            { let advanced = advanced.clone(); move || advanced.update(|open| *open = !*open) },
+        ))
+        .child(when(move || advanced.get(), move || view().gap_1()
+            .child(search_filter_row("来源", state.clone(), display.clone(), search::Filter::Source, scale))
+            .child(search_filter_row("片名", state.clone(), display.clone(), search::Filter::Title, scale))
+            .child(search_filter_row("年份", state.clone(), display.clone(), search::Filter::Year, scale))))
         .child(text(move || {
             let count = count_display.get().items(&count_state.get()).len();
             if count == 0 { "当前筛选没有结果".into() } else { format!("显示 {count} 项结果") }
@@ -3570,9 +3726,11 @@ fn search_option(
 fn search_list_row(
     item: ReadSignal<search::SearchItem>,
     scale: f32,
-    open: impl Fn(search::SearchItem) + 'static,
+    open: impl Fn(search::SearchItem, bool) + Clone + 'static,
 ) -> impl IntoElement {
     let selected = item.clone();
+    let show = open.clone();
+    let details = item.clone();
     let title = item.clone();
     view()
         .flex_1()
@@ -3580,7 +3738,8 @@ fn search_list_row(
         .p_2()
         .rounded(px(8.0 * scale))
         .bg(move || theme().muted)
-        .on_press(move || open(selected.get()))
+        .on_press(move || open(selected.get(), true))
+        .on_long_press(move || show(details.get(), false))
         .child(text(move || title.get().title).text_size(px(15.0 * scale)))
         .child(text(move || {
             let item = item.get();
@@ -3596,12 +3755,15 @@ fn search_grid_card(
     scale: f32,
     card_w: f32,
     site: String,
-    open: impl Fn(search::SearchItem) + 'static,
+    open: impl Fn(search::SearchItem, bool) + Clone + 'static,
 ) -> impl IntoElement {
     let poster_site = site;
     let selected = item.clone();
+    let show = open.clone();
+    let details = item.clone();
     view()
-        .on_press(move || open(selected.get()))
+        .on_press(move || open(selected.get(), true))
+        .on_long_press(move || show(details.get(), false))
         .w(px(card_w))
         .gap(px(8.0 * scale))
         .child(
@@ -3658,8 +3820,8 @@ fn quick_icon(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
-        .w(px(36.0 * scale))
-        .h(px(36.0 * scale))
+        .w(px(44.0))
+        .h(px(44.0))
         .rounded(px(8.0 * scale))
         .items_center()
         .justify_center()
@@ -3680,19 +3842,27 @@ fn card(
     movie: Movie,
     port: u16,
     scale: f32,
+    card_width: f32,
     site: String,
     on_press: impl Fn(Movie) + 'static,
+    on_details: impl Fn(Movie) + 'static,
 ) -> impl IntoElement {
     let poster = movie.poster.clone();
     let rate = movie.rate.clone();
     let progress = movie.progress;
-    let width = px(96.0 * scale);
+    let release = movie.release_date.clone();
+    let playable = release.is_none();
+    let width = px(card_width);
     view()
         .w(width)
         .gap(px(8.0 * scale))
         .on_press({
             let movie = movie.clone();
-            move || on_press(movie.clone())
+            move || { if playable { on_press(movie.clone()); } }
+        })
+        .on_long_press({
+            let movie = movie.clone();
+            move || { if playable { on_details(movie.clone()); } }
         })
         .child(
             view()
@@ -3744,7 +3914,7 @@ fn card(
                             .absolute()
                             .bottom_0()
                             .left_0()
-                            .w(px(96.0 * scale * progress as f32))
+                            .w(px(card_width * progress as f32))
                             .h(px(3.0 * scale))
                             .bg(BRAND)
                     },
@@ -3757,6 +3927,14 @@ fn card(
                 .line_height(px(20.0 * scale))
                 .number_of_lines(1),
         )
+        .child(when({ let release = release.clone(); move || release.is_some() }, move || {
+            let label = match release.as_deref() {
+                Some(date) if !date.is_empty() => format!("{date} 上映"),
+                _ => "上映日期待定".to_owned(),
+            };
+            text(label).text_size(px(12.0))
+                .number_of_lines(1).text_color(move || theme().muted_foreground)
+        }))
 }
 
 /// The web's continue-watching card: a 180x120 still with an information bar.
@@ -3848,33 +4026,65 @@ fn history_card(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn user_menu(
+    library: library::Controller,
+    notifications: notifications::Controller,
+    page: Signal<&'static str>,
+    scale: f32,
+) -> impl IntoElement {
+    let dismiss = library.overlay.clone();
+    let personal = library.clone();
+    let notice = library.clone();
+    let favorites = library.clone();
+    let history = library.clone();
+    let sign_out = library.clone();
+    view().absolute().inset_0()
+        .child(view().absolute().inset_0().on_press(move || dismiss.set("")))
+        .child(view().absolute().top(px(48.0)).right(px(12.0)).w(px(224.0))
+            .p_2().gap_1().rounded(px(12.0)).border(px(1.0))
+            .border_color(move || theme().border).bg(move || theme().background)
+            .child(plain_button("个人中心与设置", scale, move || personal.open_me()))
+            .child(plain_button("通知中心", scale, move || {
+                notice.notification_origin.set(page.get_untracked());
+                notice.overlay.set("");
+                notifications.open();
+            }))
+            .child(plain_button("我的收藏", scale, move || favorites.open_favorites()))
+            .child(plain_button("播放记录", scale, move || history.open_history()))
+            .child(plain_button("退出登录", scale, move || sign_out.request_clear("logout"))))
+}
+
 fn top_bar(
     scale: ReadSignal<f32>,
     dark: ReadSignal<bool>,
     toggle: impl Fn() + 'static,
     page: Signal<&'static str>,
     username: Signal<String>,
+    search_origin: Signal<&'static str>,
     self_check: impl Fn() + 'static,
     open_me: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let home = page.clone();
     view()
-        .h(move || px(48.0 * scale.get()))
+        .h(px(48.0))
         .flex_row()
         .items_center()
-        .px(move || px(16.0 * scale.get()))
-        .gap(move || px(4.0 * scale.get()))
+        .px(px(12.0))
         .bg(move || theme().background)
         .border_b(px(1.0))
         .border_color(move || theme().border)
         .child(
             view()
-                .w(move || px(40.0 * scale.get()))
-                .h(move || px(40.0 * scale.get()))
+                .w(px(44.0))
+                .h(px(44.0))
                 .items_center()
                 .justify_center()
                 .on_press({
                     let page = page.clone();
-                    move || page.set("search")
+                    move || {
+                        search_origin.set(page.get_untracked());
+                        page.set("search");
+                    }
                 })
                 .child(
                     image(ICON_SEARCH)
@@ -3883,22 +4093,25 @@ fn top_bar(
                         .tint_color(move || theme().foreground),
                 ),
         )
+        .child(view().w(px(44.0)))
         .child(
             view()
                 .flex_1()
                 .items_center()
+                .on_press(move || home.set("home"))
                 .on_long_press(self_check)
                 .child(
                     text("MoonTVPlus")
-                        .text_size(move || px(24.0 * scale.get()))
+                        .text_size(px(18.0))
+                        .number_of_lines(1)
                         .font_weight(nsh_core::element::FontWeight::BOLD)
                         .text_color(BRAND),
                 ),
         )
         .child(
             view()
-                .w(move || px(40.0 * scale.get()))
-                .h(move || px(40.0 * scale.get()))
+                .w(px(44.0))
+                .h(px(44.0))
                 .items_center()
                 .justify_center()
                 .on_press(toggle)
@@ -3911,8 +4124,8 @@ fn top_bar(
         )
         .child(
             view()
-                .w(move || px(40.0 * scale.get()))
-                .h(move || px(40.0 * scale.get()))
+                .w(px(44.0))
+                .h(px(44.0))
                 .rounded(move || px(20.0 * scale.get()))
                 .items_center()
                 .justify_center()
@@ -3938,58 +4151,27 @@ fn top_bar(
         )
 }
 
+type NavItem = (&'static str, &'static str, ImageAsset);
+
 fn bottom_bar(
-    scale: ReadSignal<f32>,
-    active: &'static str,
+    items: impl Fn() -> Vec<NavItem> + 'static,
+    active: impl Fn() -> String + Clone + 'static,
     select: impl Fn(&'static str) + Clone + 'static,
 ) -> impl IntoElement {
-    let items: [(&'static str, &'static str, ImageAsset); 5] = [
-        ("home", "首页", ICON_HOME),
-        ("movie", "电影", ICON_FILM),
-        ("tv", "剧集", ICON_TV),
-        ("anime", "动漫", ICON_CAT),
-        ("show", "综艺", ICON_CLOVER),
-    ];
-    let mut bar = view()
-        .h(move || px(56.0 * scale.get()))
-        .flex_row()
-        .bg(move || theme().background)
-        .border_t(px(1.0))
-        .border_color(move || theme().border);
-    for (key, label, icon) in items {
-        let select = select.clone();
-        let is_active = key == active;
-        bar = bar.child(
-            view()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(move || px(2.0 * scale.get()))
-                .on_press(move || select(key))
-                .child(
-                    image(icon)
-                        .w(move || px(24.0 * scale.get()))
-                        .h(move || px(24.0 * scale.get()))
-                        .tint_color(move || {
-                            if is_active {
-                                BRAND
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                )
-                .child(
-                    text(label)
-                        .text_size(move || px(12.0 * scale.get()))
-                        .text_color(move || {
-                            if is_active {
-                                BRAND
-                            } else {
-                                theme().muted_foreground
-                            }
-                        }),
-                ),
-        );
-    }
-    bar
+    scroll().horizontal().h(px(56.0)).child(
+        view().flex_row().h(px(56.0))
+            .bg(move || theme().background)
+            .border_t(px(1.0)).border_color(move || theme().border)
+            .child(each(items, |item: &NavItem| item.0, move |item: ReadSignal<NavItem>, _| {
+                let (key, label, icon) = item.get();
+                let select = select.clone();
+                let active = active.clone();
+                let ink = move || if active() == key { BRAND } else { theme().muted_foreground };
+                view().w(move || px(mobile_width() / 5.0)).h(px(55.0)).flex_shrink_0()
+                    .items_center().justify_center().gap(px(2.0))
+                    .on_press(move || select(key))
+                    .child(image(icon).w(px(24.0)).h(px(24.0)).tint_color(ink.clone()))
+                    .child(text(label).text_size(px(12.0)).text_color(ink))
+            })),
+    )
 }

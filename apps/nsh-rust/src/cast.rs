@@ -246,27 +246,43 @@ fn soap(device: &Device, action: &str, arguments: &str) -> Result<(), String> {
     soap_response(device, action, arguments).map(|_| ())
 }
 
-fn playback_feedback(device: &Device) -> (bool, &'static str) {
+fn response_body(device: &Device, action: &str) -> Result<String, String> {
     let mut body = String::new();
-    let response = soap_response(device, "GetTransportInfo", "");
-    if let Ok(response) = response {
-        if response.into_reader().take(16384).read_to_string(&mut body).is_ok() {
-            let info = xml_field(&body, "GetTransportInfoResponse");
-            let state = info.and_then(|xml| xml_field(xml, "CurrentTransportState"));
-            if info.and_then(|xml| xml_field(xml, "CurrentTransportStatus")) == Some("ERROR_OCCURRED") {
-                return (false, "电视报告播放出错");
-            }
-            return match state {
-                Some("PLAYING") => (true, "电视报告正在播放"),
-                Some("TRANSITIONING") => (false, "电视正在切换片源，尚未确认播放"),
-                Some("STOPPED") => (false, "电视当前已停止，尚未确认播放"),
-                Some("NO_MEDIA_PRESENT") => (false, "电视报告没有可播放的媒体"),
-                Some("PAUSED_PLAYBACK") => (false, "电视当前已暂停"),
-                _ => (false, "已发送播放指令，电视播放状态未知"),
-            };
-        }
+    soap_response(device, action, "")?.into_reader().take(16384)
+        .read_to_string(&mut body)
+        .map_err(|_| format!("无法读取 {action} 响应"))?;
+    Ok(body)
+}
+
+fn transport_state(device: &Device) -> Option<String> {
+    let body = response_body(device, "GetTransportInfo").ok()?;
+    let info = xml_field(&body, "GetTransportInfoResponse")?;
+    if xml_field(info, "CurrentTransportStatus") == Some("ERROR_OCCURRED") {
+        return Some("ERROR_OCCURRED".into());
     }
-    (false, "已发送播放指令，未能读取电视状态")
+    xml_field(info, "CurrentTransportState").map(str::to_owned)
+}
+
+fn playback_feedback(device: &Device) -> (bool, &'static str) {
+    match transport_state(device).as_deref() {
+        Some("PLAYING") => (true, "电视报告正在播放"),
+        Some("TRANSITIONING") => (false, "电视正在切换片源，尚未确认播放"),
+        Some("STOPPED") => (false, "电视当前已停止，尚未确认播放"),
+        Some("NO_MEDIA_PRESENT") => (false, "电视报告没有可播放的媒体"),
+        Some("PAUSED_PLAYBACK") => (false, "电视当前已暂停"),
+        Some("ERROR_OCCURRED") => (false, "电视报告播放出错"),
+        _ => (false, "播放指令已接受，未能确认电视正在播放"),
+    }
+}
+
+fn relative_seconds(value: &str) -> Option<f64> {
+    let (hours, rest) = value.trim().split_once(':')?;
+    let (minutes, seconds) = rest.split_once(':')?;
+    let hours = hours.parse::<u64>().ok()?;
+    let minutes = minutes.parse::<u64>().ok()?;
+    let seconds = seconds.parse::<f64>().ok()?;
+    (minutes < 60 && (0.0..60.0).contains(&seconds))
+        .then_some(hours as f64 * 3600.0 + minutes as f64 * 60.0 + seconds)
 }
 
 fn resume_on_tv(
@@ -295,7 +311,7 @@ fn resume_on_tv(
         playback = playback_feedback(device);
     }
     if cancel.load(Ordering::Acquire) {
-        return (playback.0, "投屏已取消".into());
+        return (false, "投屏已取消".into());
     }
     if !playback.0 {
         return (false, format!("{}，未能续播到手机进度", playback.1));
@@ -306,11 +322,23 @@ fn resume_on_tv(
     if cancel.load(Ordering::Acquire) {
         return (true, "投屏已取消".into());
     }
-    let feedback = match soap(device, "Seek", &arguments) {
-        Ok(()) => format!("电视已接受跳转到 {target} 的指令，实际位置请以电视画面为准"),
-        Err(error) => format!("电视报告正在播放，未能续播到 {target}。{error}"),
-    };
-    (true, feedback)
+    if let Err(error) = soap(device, "Seek", &arguments) {
+        return (false, format!("电视正在播放，未能续播到 {target}。{error}"));
+    }
+    if cancel.load(Ordering::Acquire) {
+        return (false, "投屏已取消".into());
+    }
+
+    let position = response_body(device, "GetPositionInfo").ok().and_then(|body| {
+        let info = xml_field(&body, "GetPositionInfoResponse")?;
+        relative_seconds(xml_field(info, "RelTime")?)
+    });
+    match position {
+        Some(actual) if actual > 0.0 && (actual - seconds as f64).abs() <= 3.0 =>
+            (true, format!("电视回报已续播到 {target} 附近")),
+        Some(actual) => (false, format!("电视接受了跳转到 {target} 的指令，当前回报位置为 {actual:.0} 秒，续播尚未确认")),
+        None => (false, format!("电视接受了跳转到 {target} 的指令，未能读取电视位置来确认续播")),
+    }
 }
 
 fn work<T: Send + 'static>(
@@ -373,7 +401,8 @@ fn shareable(raw: &str) -> Option<url::Url> {
 pub fn panel(
     selection: Signal<detail::Selection>,
     position: Signal<f64>,
-    paused: Signal<bool>,
+    save_phone: impl Fn() + Clone + 'static,
+    pause_phone: impl Fn() + Clone + 'static,
     port: Signal<u16>,
     quality: Signal<usize>,
     site: Signal<String>,
@@ -389,31 +418,43 @@ pub fn panel(
     let status = signal(String::new());
     let generation = signal(0u64);
     let pending = std::rc::Rc::new(std::cell::RefCell::new(None::<Arc<AtomicBool>>));
-    {
+    let end_session = {
         let pending = pending.clone();
         let relay = relay.clone();
-        effect(move || {
-            let _ = (selection.get(), port.get(), quality.get(), site.get());
-            generation.set(generation.get_untracked().wrapping_add(1));
-            if let Some(cancel) = pending.borrow_mut().take() { cancel.store(true, Ordering::Release); }
-            can_cancel.set(false);
-            relay.borrow_mut().take();
-            current.set(None);
-            status.set(String::new());
-            busy.set(false);
-        });
-    }
-    nsh_core::element::reactive::cleanup({
-        let active = active.clone();
-        let relay = relay.clone();
-        let pending = pending.clone();
+        let starting = starting.clone();
         move || {
             if let Some(cancel) = pending.borrow_mut().take() { cancel.store(true, Ordering::Release); }
-            relay.borrow_mut().take();
-            active.set(false);
-            if let Some(device) = current.get_untracked() {
-                work(move || soap(&device, "Stop", ""), |_| {});
+            let stream = relay.borrow_mut().take();
+            let device = current.get_untracked();
+            current.set(None);
+            // A command already in flight handles Stop in its stale completion.
+            if let Some(device) = device.filter(|_| !starting.get()) {
+                starting.set(true);
+                let starting = starting.clone();
+                work(move || {
+                    let result = soap(&device, "Stop", "");
+                    drop(stream);
+                    result
+                }, move |_| starting.set(false));
             }
+        }
+    };
+    effect({
+        let end_session = end_session.clone();
+        move || {
+            let _ = (selection.get(), port.get(), quality.get(), site.get());
+            generation.set(generation.get_untracked().wrapping_add(1));
+            end_session();
+            can_cancel.set(false);
+            status.set(String::new());
+            busy.set(false);
+        }
+    });
+    nsh_core::element::reactive::cleanup({
+        let active = active.clone();
+        move || {
+            active.set(false);
+            end_session();
         }
     });
     let scan = {
@@ -425,8 +466,9 @@ pub fn panel(
             busy.set(true);
             status.set("正在查找同一局域网里的 DLNA 设备…".into());
             let active = active.clone();
+            let ticket = generation.get_untracked();
             work(discover, move |result| {
-                if !active.get() {
+                if !active.get() || generation.get_untracked() != ticket {
                     return;
                 }
                 busy.set(false);
@@ -445,6 +487,7 @@ pub fn panel(
         }
     };
     let cast = {
+        let starting = starting.clone();
         let pending = pending.clone();
         let relay = relay.clone();
         let active = active.clone();
@@ -464,6 +507,8 @@ pub fn panel(
                 return;
             };
             let seconds = position.get_untracked();
+            save_phone();
+            let pause_phone = pause_phone.clone();
             let seconds = if seconds.is_finite() { seconds as u64 } else { 0 };
             starting.set(true);
             busy.set(true);
@@ -476,8 +521,11 @@ pub fn panel(
             let starting = starting.clone();
             let relay = relay.clone();
             let local_port = port.get_untracked();
-            let site = site.get_untracked();
-            let root = proxy::playback_source(local_port, &selected.url, quality.get_untracked());
+            let site_url = site.get_untracked();
+            let selected_quality = quality.get_untracked();
+            let root = proxy::playback_source(local_port, &selected.url, selected_quality);
+            let requested_selection = selected.clone();
+            let requested_site = site_url.clone();
             let mime = if direct { transport_mime(original.as_ref().unwrap()) } else { "application/vnd.apple.mpegurl" };
             let media_type = if mime == "*" { "未知" } else { mime };
             let path = if direct { "电视直连原地址" } else { "电视通过手机中继取流" };
@@ -488,38 +536,52 @@ pub fn panel(
                     let stream = if direct { None } else {
                         let peer = url::Url::parse(&target.endpoint).ok().and_then(|url| url.host_str()?.parse().ok())
                             .ok_or_else(|| "无法确定接收端地址".to_owned())?;
-                        Some(cast_relay::Relay::start(peer, local_port, root, &site, cancel.clone())
+                        Some(cast_relay::Relay::start(peer, local_port, root, &site_url, cancel.clone())
                             .map_err(|_| "无法开启本次投屏中继".to_owned())?)
                     };
                     let url = stream.as_ref().map(|r| &r.url).or(original.as_ref()).unwrap();
                     let arguments = transport_arguments(url, &selected.info.title, mime);
                     if cancel.load(Ordering::Acquire) { return Err("投屏已取消".into()); }
                     soap(&target, "SetAVTransportURI", &arguments)?;
-                    if cancel.load(Ordering::Acquire) { return Err("投屏已取消".into()); }
-                    soap(&target, "Play", "<Speed>1</Speed>")?;
-                    Ok((resume_on_tv(&target, seconds, &cancel), stream))
+                    let feedback = if cancel.load(Ordering::Acquire) {
+                        (false, "投屏已取消".into())
+                    } else {
+                        match soap(&target, "Play", "<Speed>1</Speed>") {
+                            Ok(()) => resume_on_tv(&target, seconds, &cancel),
+                            Err(error) => (false, error),
+                        }
+                    };
+                    Ok((feedback, stream))
                 },
                 move |result| {
-                    let stale = !active.get() || generation.get_untracked() != ticket;
+                    let stale = !active.get() || generation.get_untracked() != ticket
+                        || selection.get_untracked() != requested_selection
+                        || port.get_untracked() != local_port
+                        || quality.get_untracked() != selected_quality
+                        || site.get_untracked() != requested_site;
                     if stale || !can_cancel.get_untracked() {
                         // Keep new starts blocked until the old session's Stop completes.
-                        let finish = move |stop: Result<(), String>| {
+                        let finish = move |stop: Result<bool, String>| {
                             starting.set(false);
                             if !stale && active.get() && generation.get_untracked() == ticket {
                                 completion_pending.borrow_mut().take();
                                 busy.set(false);
                                 can_cancel.set(false);
                                 status.set(match stop {
-                                    Ok(()) => "已取消投屏".into(),
+                                    Ok(true) => "已取消投屏".into(),
+                                    Ok(false) => "已取消续播，电视接受了停止指令，尚未确认已停止".into(),
                                     Err(error) => format!("已取消续播，未能确认电视已停止。{error}"),
                                 });
                             }
                         };
-                        if result.is_ok() {
-                            drop(result);
-                            work(move || soap(&device, "Stop", ""), finish);
+                        if let Ok((_, stream)) = result {
+                            work(move || {
+                                soap(&device, "Stop", "")?;
+                                drop(stream);
+                                Ok(matches!(transport_state(&device).as_deref(), Some("STOPPED" | "NO_MEDIA_PRESENT")))
+                            }, finish);
                         } else {
-                            finish(Ok(()));
+                            finish(Ok(true));
                         }
                         return;
                     }
@@ -530,8 +592,13 @@ pub fn panel(
                     match result {
                         Ok(((playing, feedback), stream)) => {
                             relay.replace(stream);
-                            if playing { paused.set(true); }
-                            status.set(format!("{}：{feedback}。{path}，声明类型：{media_type}", device.name));
+                            let phone = if playing {
+                                pause_phone();
+                                "手机已暂停"
+                            } else {
+                                "手机保留播放位置"
+                            };
+                            status.set(format!("{}：{feedback}。{phone}。{path}，声明类型：{media_type}", device.name));
                             current.set(Some(device));
                         }
                         Err(error) => status.set(error),
@@ -554,29 +621,49 @@ pub fn panel(
         let Some(device) = current.get_untracked() else {
             return;
         };
-        let revoked = action == "Stop" && relay.borrow_mut().take().is_some();
+        if starting.get() { return; }
         let ticket = generation.get_untracked();
+        starting.set(true);
         busy.set(true);
         let active = active.clone();
+        let starting = starting.clone();
+        let relay = relay.clone();
+        let target = device.clone();
         work(
-            move || soap(&device, action, arguments),
+            move || {
+                soap(&target, action, arguments)?;
+                Ok(transport_state(&target))
+            },
             move |result| {
+                let state = result.as_ref().ok().and_then(|state| state.as_deref());
+                let stopped = matches!(state, Some("STOPPED" | "NO_MEDIA_PRESENT"));
                 if !active.get() || generation.get_untracked() != ticket {
+                    if action == "Stop" && stopped {
+                        starting.set(false);
+                    } else {
+                        work(move || soap(&device, "Stop", ""), move |_| starting.set(false));
+                    }
                     return;
                 }
+                starting.set(false);
                 busy.set(false);
-                match result {
-                    Err(error) if revoked => {
+                let feedback = match result {
+                    Err(error) => error,
+                    Ok(_) if action == "Stop" && stopped => {
+                        relay.borrow_mut().take();
                         current.set(None);
-                        status.set(format!("手机中继已关闭。{error}"));
+                        "电视报告已停止投屏".into()
                     }
-                    Ok(()) if action == "Stop" => {
-                        current.set(None);
-                        status.set("已停止投屏".into());
-                    }
-                    Ok(()) => status.set("已发送播放控制".into()),
-                    Err(error) => status.set(error),
-                }
+                    Ok(_) if action == "Pause" && state == Some("PAUSED_PLAYBACK") =>
+                        "电视报告已暂停".into(),
+                    Ok(_) if action == "Play" && state == Some("PLAYING") =>
+                        "电视报告正在播放".into(),
+                    Ok(_) if state == Some("ERROR_OCCURRED") =>
+                        format!("电视接受了 {action} 指令，随后报告播放出错"),
+                    Ok(_) => format!("电视接受了 {action} 指令，{}",
+                        state.map_or_else(|| "未能读取播放状态".into(), |state| format!("当前回报状态为 {state}"))),
+                };
+                status.set(feedback);
             },
         );
     };

@@ -199,6 +199,10 @@ impl Controller {
         }
     }
 
+    pub fn is_member(&self) -> bool {
+        !self.room.get().is_empty() && !self.owns.get()
+    }
+
     pub fn owns_room(&self) -> bool {
         self.owns.get()
     }

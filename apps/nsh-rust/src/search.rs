@@ -455,7 +455,7 @@ fn apply(queue: &Mutex<Vec<Msg>>, payload: &str) {
 }
 
 /// Starts the SSE search and returns the queue the UI drains.
-pub fn start(server: &str, token: &str, query: &str) -> Handle {
+pub fn start(server: &str, token: &str, query: &str, force: bool) -> Handle {
     let queue = Arc::new(Mutex::new(Vec::new()));
     let cancel = Arc::new(AtomicBool::new(false));
     let handle = Handle {
@@ -463,9 +463,10 @@ pub fn start(server: &str, token: &str, query: &str) -> Handle {
         cancel: cancel.clone(),
     };
     let url = format!(
-        "{}/api/search/ws?q={}",
+        "{}/api/search/ws?q={}{}",
         server.trim_end_matches('/'),
-        urlencoding::encode(query)
+        urlencoding::encode(query),
+        if force { "&fresh=1&refresh=1" } else { "" },
     );
     let token = token.to_owned();
     std::thread::spawn(move || {

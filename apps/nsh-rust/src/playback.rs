@@ -2,27 +2,19 @@
 use super::*;
 use detail::Selection;
 
-/// What the page offers besides playing. The detail page owns both: it holds
-/// the favorite state of the source being played, and the list of sources this
-/// title is available from.
-#[derive(Clone)]
-pub struct Actions {
-    pub favorite: Signal<bool>,
-    pub favorite_busy: Signal<bool>,
-    pub toggle_favorite: std::rc::Rc<dyn Fn()>,
-    /// Leaves the page for the source list, as the web player's「换源」does.
-    pub switch_source: std::rc::Rc<dyn Fn()>,
-    /// Plays the same episode from another source after one fails; returns the
-    /// new source's key and label, or why there is nowhere to go.
-    pub fallback: std::rc::Rc<dyn Fn(usize, f64, f64) -> Result<(String, String), String>>,
-}
-
-pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, danmaku_default: Signal<bool>, selection: Signal<Selection>, back: impl Fn() + Clone + 'static, actions: Actions, room: watch_room::Controller, offline: offline::Controller) -> impl IntoElement {
-    let Actions { favorite, favorite_busy, toggle_favorite, switch_source, fallback } = actions;
-    // Two faces, two owners: the error panel and the column below the picture.
-    let switch_for_error = switch_source.clone();
-    let switch_for_page = switch_source;
-    let paused = signal(false);
+pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, danmaku_default: Signal<bool>,
+    selection: Signal<Selection>, back: impl Fn() + Clone + 'static, sources: detail::Controller,
+    room: watch_room::Controller, offline: offline::Controller, landscape: Signal<bool>, paused: Signal<bool>,
+    cast_starting: std::rc::Rc<std::cell::Cell<bool>>,
+) -> impl IntoElement {
+    let favorite = sources.favorite.clone();
+    let favorite_busy = sources.favorite_busy.clone();
+    let source_busy = sources.source_busy.clone();
+    let source_notice = sources.source_notice.clone();
+    let record_notice = sources.record_notice.clone();
+    let toggle_favorite = { let sources = sources.clone(); move || {
+        if !sources.source_busy.get_untracked() { sources.toggle_favorite(); }
+    }};
     let rate = signal(1.0_f32);
     // 弹幕：一次播放页一个控制器，选集一变就重新按标题取这一集的弹幕。
     let danmaku = super::danmaku::Controller::new(
@@ -44,11 +36,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     }
     // Landscape is the player's own full screen: a phone in a rotation lock
     // still turns when asked, and back leaves it before leaving the page.
-    let landscape = signal(false);
     // The root's own size: portrait keeps the picture in a screen's shape and
     // leaves the rest for what is playing.
     let page_size = signal((0.0_f32, 0.0_f32));
     let initial = selection.get();
+    let episode_picker = EpisodePicker::new(selection, &initial.info);
     let standalone_mode = standalone(&initial);
     let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     {
@@ -84,19 +76,21 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let carried = initial.resume.as_ref().filter(|record| {
         record.key == format!("{}+{}", initial.info.source, initial.info.id)
             && record.index == (initial.index + 1) as f64
-            && record.total_time.is_finite() && record.total_time > 0.0
+            && record.total_time.is_finite() && record.total_time >= 0.0
             && record.play_time.is_finite() && record.play_time >= 0.0
     });
     let initial_total = carried.map(|record| record.total_time).unwrap_or(0.0);
-    let initial_position = carried.map(|record| record.play_time.clamp(0.0, record.total_time)).unwrap_or(0.0);
+    let initial_position = carried.map(|record| if record.total_time > 0.0 {
+        record.play_time.min(record.total_time)
+    } else { record.play_time }).unwrap_or(0.0);
     let position = signal(initial_position);
-    let cast_starting = std::rc::Rc::new(std::cell::Cell::new(false));
+    let cast_visible = signal(false);
+    let cast_checkpoint = signal(None::<(u64, f64)>);
     let duration = signal(initial_total);
     let loaded = signal(false);
     if !standalone_mode {
-        let notify = room.clone();
-        nsh_core::element::reactive::cleanup(move || notify.owner_left_player());
         effect({
+            let room = room.clone();
             let selection = selection.clone();
             let position = position.clone();
             let paused = paused.clone();
@@ -106,7 +100,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 None::<(std::time::Instant, (String, String, usize), bool, f32, f64)>
             );
             move || {
-                if !room.owns_room() || !loaded.get() { return; }
+                if !room.owns_room() || !loaded.get() || source_busy.get() { return; }
                 let selected = selection.get();
                 let time = position.get();
                 let paused = paused.get();
@@ -162,7 +156,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let quality = signal(0_usize);
     let bar_width = signal(0.0_f32);
     let controls_height = signal(72.0_f32);
-    let drag_start = signal(0.0_f32);
+    let bar_start = signal(None::<f32>);
     let seek_target = signal(if initial_position > 0.0 { Some(initial_position) } else { None::<f64> });
     // Target remains pending until native progress confirms the seek.
     let seek_issued = signal(false);
@@ -177,6 +171,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     effect({
         let target = seek_target.clone(); let error = error.clone();
         let current_instance = current_instance.clone();
+        let sources = sources.clone();
         move || {
             let pending = target.get();
             let _attempt = restart_attempt.get();
@@ -185,14 +180,20 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             if pending.is_none() { return; }
             let target = target.clone(); let error = error.clone();
             let valid = current_instance.clone();
+            let sources = sources.clone();
             let task = spawn(async move {
                 timer(PAGE_TIMEOUT).await;
                 if valid() && seek_generation.get() == generation && target.get().is_some() {
+                    if sources.reject_source("新片源进度恢复超时") { return; }
                     // Give the seek up instead of holding it forever: a target
                     // that never confirms freezes the clock and the save path.
                     target.set(None);
                     restore_failed.set(true);
-                    error.set("恢复播放位置超时，已从当前位置继续".to_owned());
+                    error.set(if cast_checkpoint.get_untracked().is_some_and(|(attempt, _)| attempt == restart_attempt.get_untracked()) {
+                        "恢复手机播放位置超时，已保留原进度".to_owned()
+                    } else {
+                        "恢复播放位置超时，已从当前位置继续".to_owned()
+                    });
                 }
             });
             std::mem::forget(task);
@@ -361,7 +362,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         // start of the episode and would overwrite a real record with it. A
         // read that failed never blocks writes — that used to lose the whole
         // episode after one bad answer.
-        if restore_pending.get() || !save_loaded.get() { return; }
+        if restore_pending.get() || !save_loaded.get() || source_busy.get() { return; }
         // A seek that is not confirmed yet means the user asked for that spot:
         // save where they are going, not where the picture still is.
         let position = save_target.get().unwrap_or_else(|| save_position.get());
@@ -398,6 +399,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         }
     };
 
+    let source_checkpoint = move || {
+        let selected = selection.get_untracked();
+        let time = seek_target.get_untracked().or_else(|| {
+            cast_checkpoint.get_untracked().filter(|(attempt, _)| *attempt == restart_attempt.get_untracked())
+                .map(|(_, checkpoint)| checkpoint)
+        }).unwrap_or_else(|| position.get_untracked());
+        let total = duration.get_untracked();
+        store_episode_progress(&selected.info, selected.index, time, total);
+        (time, total)
+    };
+    let cast_save_progress = save_progress.clone();
     let rate_probe = signal(None::<(f64, f64, f32)>);
     let rate_failures = signal(0_u32);
     // Bilibili-style controls: what a gesture is changing, the one panel the
@@ -480,7 +492,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let switch_paused = paused.clone();
     let switch_intro_done = intro_skipped.clone();
     let switch_outro_done = outro_skipped.clone();
+    let switch_sources = sources.clone();
+    let switch_room = room.clone();
     let switch_episode = move |target_index: usize| -> bool {
+        if switch_room.is_member() || switch_sources.source_trial() { return false; }
         let selected = switch_selection.get();
         let info = selected.info.clone();
         // An unknown episode never switches: no silent wrong-episode start.
@@ -493,6 +508,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             switch_error.set("该集不是可交给现有播放器的 HTTP(S) 地址，请换源".to_owned());
             return false;
         }
+        if switch_sources.source_busy.get_untracked() { switch_sources.cancel_source(); }
         // Keep the outgoing episode's record and local position first. A
         // failed local write must not block the switch, but it is kept for retry.
         switch_save(true);
@@ -557,19 +573,36 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 timer(Duration::from_secs(3)).await;
                 // A newer touch owns the next deadline; a paused player and an
                 // open panel keep the controls where the user put them.
-                if generation.get() == current && !paused.get() && panel.get().is_empty() {
+                if generation.get() == current && !paused.get() && !dragging.get()
+                    && !source_busy.get_untracked() && panel.get().is_empty() {
                     controls.set(false);
                 }
             });
             std::mem::forget(task);
         }
     };
+    let open_sources = {
+        let room = room.clone();
+        let sources = sources.clone();
+        let poke = poke.clone();
+        move || {
+            if room.is_member() || sources.source_trial() { return; }
+            cast_visible.set(false);
+            panel.set("sources");
+            poke();
+        }
+    };
     let toggle_controls = {
         let controls = controls_visible.clone();
         let poke = poke.clone();
         let panel = panel.clone();
+        let sources = sources.clone();
         move || {
-            if panel.get() == "danmaku" {
+            if panel.get() == "sources" {
+                sources.cancel_source();
+                panel.set("");
+                poke();
+            } else if panel.get() == "danmaku" {
                 panel.set("");
                 poke();
             } else if controls.get() {
@@ -596,8 +629,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let landscape = landscape.clone();
             let panel = panel.clone();
             let poke = poke.clone();
+            let sources = sources.clone();
             move || {
-                if panel.get() == "danmaku" {
+                if sources.reject_source("已取消换源") { return; }
+                if panel.get() == "sources" {
+                    sources.cancel_source();
+                    panel.set("");
+                    poke();
+                } else if matches!(panel.get(), "danmaku" | "episodes") {
                     panel.set("");
                     poke();
                 } else if controls.get() {
@@ -651,8 +690,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     })
                     .child(each(move || vec![video_restart.get()], |attempt: &u64| *attempt, {
             let save_progress = save_progress.clone(); let current_instance = current_instance.clone();
+            let sources = sources.clone();
+            let room = room.clone();
+            let cast_in_flight = cast_starting.clone();
             move |attempt: ReadSignal<u64>, _| {
             let generation = attempt.get();
+            let trial = sources.clone();
+            let confirmed = sources.clone();
+            let failure = sources.clone();
+            let room = room.clone();
+            let load_room = room.clone();
             let valid = { let identity = current_instance.clone(); move || identity() && restart_attempt.get() == generation };
             let ref_handle = nsh_core::element::element_ref();
             active_handle.set(ref_handle);
@@ -665,7 +712,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 bg(async move {
                     timer(Duration::from_secs(20)).await;
                     if valid() && !loaded.get_untracked() && error.get_untracked().is_empty() {
-                        error.set("播放线路响应超时".into());
+                        if !trial.reject_source("新片源响应超时") {
+                            error.set("播放线路响应超时".into());
+                        }
                     }
                 });
             }
@@ -681,14 +730,23 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             .element_ref(&ref_handle)
             .on_load({ let valid = valid.clone(); let seek_issued = seek_issued.clone(); let duration = duration.clone(); let loaded = loaded.clone(); let target = seek_target.clone(); let handle = ref_handle.clone();
                 move |info: &nsh_core::element::VideoInfo| {
-                    if !valid() { return; }
+                    if !valid() || (load_room.is_member() && confirmed.reject_source("房员不能切换片源")) { return; }
                     let total = info.duration as f64;
                     if total.is_finite() && total > 0.0 { duration.set(total); }
                     if error.get_untracked() == "播放线路响应超时" {
                         error.set(String::new());
                     }
                     loaded.set(true);
-                    if let Some(seconds) = target.get() { handle.seek(seconds); seek_issued.set(true); }
+                    if let Some(mut seconds) = target.get() {
+                        if confirmed.source_trial() && total.is_finite() && total > 0.0 && seconds >= total {
+                            seconds = (total - 1.0).max(0.0);
+                            target.set(Some(seconds));
+                        }
+                        handle.seek(seconds);
+                        seek_issued.set(true);
+                    } else if confirmed.source_trial() {
+                        confirmed.confirm_source(0.0, total);
+                    }
                 }
             })
             .on_progress({ let valid = valid.clone(); let target = seek_target.clone(); let issued = seek_issued.clone(); let position = position.clone(); let duration = duration.clone(); let save = save_progress.clone();
@@ -698,21 +756,44 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let intro_done = intro_skipped.clone(); let outro_done = outro_skipped.clone();
                 let handle = ref_handle.clone(); let flash = flash.clone();
                 let danmaku = danmaku_progress.clone();
+                let cast_in_flight = cast_in_flight.clone();
                 let next_episode = video_next_episode.clone(); let selection = selection.clone();
+                let confirmed = sources.clone();
+                let room = room.clone();
                 move |info: &nsh_core::element::VideoProgress| {
-                    if !valid() { return; }
+                    if !valid() || (room.is_member() && confirmed.reject_source("房员不能切换片源")) { return; }
                     let total = info.duration as f64;
                     let current = info.current_time as f64;
                     // Native preparation/seek events may report an unknown total (0).
                     if total.is_finite() && total > 0.0 { duration.set(total); }
                     if let Some(expected) = target.get() {
                         if !issued.get() || !current.is_finite() || (current - expected).abs() > 2.0 { return; }
+                        cast_checkpoint.set(None);
                         target.set(None);
                         issued.set(false);
                         restore_failed.set(false);
                         error.set(String::new());
                     }
-                    if current.is_finite() && current >= 0.0 { position.set(current); }
+                    if let Some((attempt, checkpoint)) = cast_checkpoint.get_untracked() {
+                        if attempt == generation && current.is_finite() && current < checkpoint - 2.0 {
+                            // Native preparation can report the start of the stream.
+                            if !paused.get() && !restore_failed.get() {
+                                target.set(Some(checkpoint));
+                                issued.set(true);
+                                handle.seek(checkpoint);
+                            }
+                            return;
+                        }
+                        if attempt != generation || (!cast_in_flight.get() && !paused.get() && current.is_finite()) {
+                            cast_checkpoint.set(None);
+                        }
+                    }
+                    if current.is_finite() && current >= 0.0 {
+                        position.set(current);
+                        if loaded.get_untracked() && target.get().is_none() {
+                            confirmed.confirm_source(current, duration.get_untracked());
+                        }
+                    }
                     danmaku.sync(current);
                     // 跳过片头片尾: once per episode, and only when the site has
                     // offsets for this title — never against a position the
@@ -782,12 +863,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     if !valid() { return; }
                     let ended_at = position.get();
                     let total = duration.get();
+                    // Only a genuine end may replace the saved playback position.
+                    if !(total.is_finite() && total > 0.0 && ended_at >= total - 1.5) { return; }
                     position.set(total);
                     save(true);
-                    // As the web does, an "end" far from the real end is a
-                    // broken timeline, not a reason to jump episodes; an
-                    // unknown duration (0) is never trusted either.
-                    if !(total.is_finite() && total > 0.0 && ended_at >= total - 1.5) { return; }
                     let next_episode = next_episode.clone();
                     let selection = selection.clone();
                     let valid = valid.clone();
@@ -802,28 +881,21 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 }
             })
             .on_error({ let valid = valid.clone(); let error = error.clone(); let notice = notice.clone();
-                let selection = selection.clone(); let position = position.clone();
-                let duration = duration.clone(); let fallback = fallback.clone();
+                let selection = selection.clone();
                 move |message: &str| {
                     if !valid() { return; }
                     let text = if message.is_empty() { "播放失败".to_owned() } else { message.to_owned() };
-                    // The web tries another source before telling anyone the
-                    // picture will not play; so does this.
-                    let selected = selection.get();
-                    if standalone(&selected) {
-                        error.set(text);
-                        return;
+                    if failure.reject_source(&text) { return; }
+                    error.set(text.clone());
+                    if standalone(&selection.get_untracked()) || room.is_member()
+                        || source_busy.get_untracked() || !source_notice.get_untracked().is_empty() { return; }
+                    cast_visible.set(false);
+                    match failure.fallback(room.clone(), source_checkpoint) {
+                        Ok((_, label)) => notice.set(format!("{text}，正在尝试「{label}」")),
+                        Err(reason) => error.set(format!("{text}（{reason}）")),
                     }
-                    match fallback(selected.index, position.get(), duration.get()) {
-                        Ok((_, label)) => {
-                            error.set(String::new());
-                            notice.set(format!("{text}，正在改播「{label}」"));
-                        }
-                        Err(reason) => {
-                            error.set(if reason.is_empty() { text } else { format!("{text}（{reason}）") });
-                        }
-                    }
-                } })
+                }
+            })
             }
         }))
         // Brightness is a black veil over the picture, as the web player dims
@@ -972,6 +1044,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 })
         })
         .child(when({ let controls = controls_visible.clone(); move || controls.get() }, {
+            let open_sources = open_sources.clone();
+            let sources = sources.clone();
+            let room = room.clone();
+            let episode_picker = episode_picker.clone();
             let save_top = save_progress.clone();
             let back_top = back.clone();
             let toggle_top = toggle_controls.clone();
@@ -984,7 +1060,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let paused_a = paused.clone();
             let restart_a = restart_attempt.clone();
             let record_failed_a = record_failed.clone();
-            let switch_a = switch_for_error.clone();
+            let switch_a = open_sources.clone();
+            let room_a = room.clone();
+            let exit_sources = sources.clone();
+            let retry_sources = sources.clone();
             let record_retry_a = record_retry.clone();
             let restore_failed_a = restore_failed.clone();
             let loaded_a = loaded.clone();
@@ -999,13 +1078,28 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let panel_d = panel.clone();
             let hint_d = hint.clone();
             let dragging_d = dragging.clone();
+            let seek_from_bar = {
+                let save = save_progress.clone();
+                move |x: f32| {
+                    let width = bar_width.get();
+                    let total = duration.get();
+                    if width <= 0.0 || !width.is_finite() || !x.is_finite() || !total.is_finite() || total <= 0.0 {
+                        return;
+                    }
+                    let seconds = (x / width).clamp(0.0, 1.0) as f64 * total;
+                    manual_seek.set(true);
+                    seek_target.set(Some(seconds));
+                    seek_issued.set(true);
+                    active_handle.get().seek(seconds);
+                    position.set(seconds);
+                    save(true);
+                }
+            };
             let qualities_e = qualities.clone();
             let quality_e = quality.clone();
             let keep_e = keep_position.clone();
             let target_e = seek_target.clone();
             let restart_e = video_restart.clone();
-            let position_e = position.clone();
-            let duration_e = duration.clone();
             let rate_e = rate.clone();
             let rate_probe_e = rate_probe.clone();
             let rate_failures_e = rate_failures.clone();
@@ -1022,16 +1116,20 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     .bg_linear(deg(180.0))
                     .gradient_from(rgba(0x000000E6))
                     .gradient_to(rgba(0x00000000))
-                    .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
+                    .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
                         .on_press({
                             let save = save_top.clone();
                             let back = back_top.clone();
-                            move || { save(true); back(); }
+                            move || {
+                                if !exit_sources.source_trial() { exit_sources.cancel_source(); }
+                                save(true);
+                                back();
+                            }
                         })
                         .child(image(super::ICON_BACK).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
-                    .child(view().flex_1().flex_col()
+                    .child(view().flex_1().min_w(px(0.0)).flex_col()
                         .child(text({ let selection = selection.clone(); move || selection.get().info.title })
-                            .text_size(px(15.0)).text_color(rgba(0xFFFFFFFF)))
+                            .number_of_lines(1).truncate().text_size(px(15.0)).text_color(rgba(0xFFFFFFFF)))
                         .child(text({ let selection = selection.clone(); move || {
                             format!("第 {} 集", selection.get().index + 1)
                         }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6))))
@@ -1070,6 +1168,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     .child(when({ let error = error_a.clone(); move || !error.get().is_empty() }, {
                       let back_top = back_top.clone();
                       move || {
+                        let retry_sources = retry_sources.clone();
                         let position = keep_a.clone(); let target = target_a.clone(); let paused = paused_a.clone();
                         view().flex_col().items_center().gap_2()
                             .child(text({ let error = error_a.clone(); move || error.get() }).text_color(rgba(0xFFFFFFCC)))
@@ -1079,6 +1178,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     let position = position.clone(); let target = target.clone();
                                     let paused = paused.clone();
                                     move || {
+                                        if !retry_sources.source_trial() { retry_sources.cancel_source(); }
                                         error.set(String::new());
                                         if record_failed_a.get() {
                                             record_retry_a.set(record_retry_a.get() + 1);
@@ -1097,10 +1197,20 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     .on_press({
                                         let switch = switch_a.clone();
                                         let back = back_top.clone();
-                                        move || if standalone_mode { back() } else { switch() }
+                                        let room = room_a.clone();
+                                        move || if standalone_mode || room.is_member() { back() } else { switch() }
                                     })
-                                    .child(text(if standalone_mode { "返回" } else { "换源" }).text_color(rgba(0xFFFFFFFF)))))
+                                    .child(text({
+                                        let room = room_a.clone();
+                                        move || if standalone_mode || room.is_member() { "返回" } else { "换源" }
+                                    }).text_color(rgba(0xFFFFFFFF)))))
                       }
+                    }))
+                    .child(when(move || panel_d.get() != "sources" && (source_busy.get() || !source_notice.get().is_empty()),
+                        move || text(move || if source_busy.get() { "正在加载片源…".to_owned() } else { source_notice.get() })
+                            .text_color(rgba(0xFFFFFFCC))))
+                    .child(when(move || !record_notice.get().is_empty(), move || {
+                        text(move || record_notice.get()).text_color(rgba(0xFFFFFFCC))
                     }))
                     .child(when({ let notice = notice_b.clone(); move || !notice.get().is_empty() }, move || {
                         let notice = notice_b.clone();
@@ -1136,48 +1246,48 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     .bg_linear(deg(0.0))
                     .gradient_from(rgba(0x00000000))
                     .gradient_to(rgba(0x000000E6))
-                    .child(when({ let dragging = dragging_d.clone(); move || dragging.get() }, move || {
-                        let position = position_e.clone();
-                        let duration = duration_e.clone();
-                        text({ let position = position.clone(); let duration = duration.clone();
-                            move || format!("{} / {}", time(position.get()), time(duration.get())) })
-                            .text_color(rgba(0xFFFFFFFF))
-                    }))
-                    // 24 dp stays the touch area; the line itself is thin, as a
-                    // player's is, and only the knob is visible.
-                    .child(view().relative().h(px(24.0))
+                    // The visible rail stays thin. Keep the hit area and timestamps
+                    // in place under the finger even while the slider is held.
+                    .child(view().relative().h(px(44.0)).flex_shrink_0()
                         .child(view().absolute().inset_0().items_center()
                             .child(view().relative().w_full().h(px(4.0)).rounded(px(2.0)).bg(rgba(0xFFFFFF3D))
                                 .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0))
                                 .child(view().absolute().left_0().top_0().h(px(4.0)).rounded(px(2.0)).bg(BRAND)
                                     .w(move || px(bar_width.get() * ratio(position.get(), duration.get()))))
                                 .child(view().absolute().top(px(-4.0)).h(px(12.0)).w(px(12.0)).rounded(px(6.0)).bg(rgba(0xFFFFFFFF))
-                                    .left(move || px((bar_width.get() * ratio(position.get(), duration.get()) - 6.0).max(0.0))))))
-                        .on_press_down({ let drag_start = drag_start.clone(); let dragging = dragging_d.clone();
+                                    .left(move || {
+                                        let width = bar_width.get();
+                                        px((width * ratio(position.get(), duration.get()) - 6.0)
+                                            .clamp(0.0, (width - 12.0).max(0.0)))
+                                    }))))
+                        .on_press_down(move |event: &nsh_core::PressEvent| {
+                            bar_start.set(Some(event.position.x.0));
+                            dragging_d.set(true);
+                        })
+                        .on_press_up({
+                            let poke = bar_poke.clone();
+                            move || { dragging_d.set(false); poke(); }
+                        })
+                        .on_press({
+                            let seek = seek_from_bar.clone();
+                            let poke = bar_poke.clone();
                             move |event: &nsh_core::PressEvent| {
-                                drag_start.set(event.position.x.0);
-                                dragging.set(true);
-                            } })
-                        .on_press({ let width = bar_width.clone(); let duration = duration.clone(); let position = position.clone(); let save = save_progress.clone();
-                            let poke = bar_poke.clone(); let dragging = dragging_d.clone();
-                            move |event: &nsh_core::PressEvent| {
-                                dragging.set(false);
-                                if !duration.get().is_finite() || duration.get() <= 0.0 { return; }
-                                let seconds = (event.position.x.0 / width.get().max(1.0)).clamp(0.0, 1.0) as f64 * duration.get();
-                                manual_seek.set(true); seek_target.set(Some(seconds)); seek_issued.set(true);
-                                active_handle.get().seek(seconds); position.set(seconds); save(true);
+                                bar_start.set(None);
+                                dragging_d.set(false);
+                                seek(event.position.x.0);
                                 poke();
                             }
                         })
-                        .on_pan_end({ let width = bar_width.clone(); let duration = duration.clone(); let start = drag_start.clone(); let position = position.clone(); let save = save_progress.clone();
-                            let dragging = dragging_d.clone();
+                        .on_pan_end({
+                            let poke = bar_poke.clone();
                             move |event: &nsh_core::element::PanEvent| {
-                                dragging.set(false);
-                                if event.cancelled || !duration.get().is_finite() || duration.get() <= 0.0 { return; }
-                                let x = start.get() + event.translation.x.0;
-                                let seconds = (x / width.get().max(1.0)).clamp(0.0, 1.0) as f64 * duration.get();
-                                manual_seek.set(true); seek_target.set(Some(seconds)); seek_issued.set(true);
-                                active_handle.get().seek(seconds); position.set(seconds); save(true);
+                                dragging_d.set(false);
+                                poke();
+                                let Some(start) = take_signal(bar_start) else { return; };
+                                if event.cancelled || event.translation.x.0.abs() < event.translation.y.0.abs() {
+                                    return;
+                                }
+                                seek_from_bar(start + event.translation.x.0);
                             }
                         }))
                     .child(view().flex_row().items_center().gap_1()
@@ -1273,7 +1383,20 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 panel.set(if open { "" } else { "episodes" });
                                 poke();
                             }})
-                            .child(text("选集").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))))
+                            .child(text({
+                                let room = room.clone();
+                                move || if room.is_member() { "片头片尾" } else { "选集" }
+                            }).text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
+                        .child(when({ let room = room.clone(); move || !standalone_mode && !room.is_member() }, {
+                            let open = open_sources.clone();
+                            move || view().h(px(44.0)).px_2().justify_center().on_press(open.clone())
+                                .child(text("换源").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))
+                        }))))
+                .child(when({ let room = room.clone(); move || panel_d.get() == "sources" && !room.is_member() }, {
+                    let sources = sources.clone();
+                    let room = room.clone();
+                    move || source_panel(sources.clone(), room.clone(), selection, controls_height, panel_d, source_checkpoint)
+                }))
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "danmaku" }, move || {
                     view().absolute().left(px(12.0)).right(px(12.0)).top(px(56.0)).bottom(move || px(controls_height.get()))
                         .child(scroll().size_full().child(super::danmaku::settings_panel(&danmaku_settings)))
@@ -1340,36 +1463,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     let skip_outro_face = skip_outro_panel.clone();
                     let skip_position = skip_position_panel.clone();
                     let skip_duration = skip_duration_panel.clone();
+                    let picker = episode_picker.clone();
+                    let room = room.clone();
                     move || {
-                    let selection = selection_d.clone();
                     let switch = switch_episode_d.clone();
                     let panel = panel_d.clone();
                     scroll().absolute().left(px(12.0)).right(px(12.0)).top(px(48.0)).bottom(move || px(controls_height.get()))
                         .child(view().w_full().flex_col()
                         .p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
-                        .child(view().w_full().grid().grid_cols(4u16).gap_2().child(each(
-                            move || {
-                                let info = selection.get().info;
-                                (0..info.episodes.len()).map(|index| (index,
-                                    info.episode_titles.get(index).filter(|title| !title.is_empty()).cloned()
-                                        .unwrap_or_else(|| format!("第 {} 集", index + 1)))).collect::<Vec<_>>()
-                            },
-                            |item: &(usize, String)| item.0,
-                            move |item: ReadSignal<(usize, String)>, _| {
-                                let switch = switch.clone();
-                                let selection = selection.clone();
-                                let panel = panel.clone();
-                                let index = item.get().0;
-                                view().min_w(px(0.0)).min_h(px(44.0)).items_center().justify_center().rounded(px(8.0))
-                                    .bg(move || if selection.get().index == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
-                                    .on_press(move || {
-                                        panel.set("");
-                                        if selection.get().index == index { return; }
-                                        switch(index);
-                                    })
-                                    .child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
-                            }
-                        )))
+                        .child(episode_selector(picker.clone(), selection_d, room.clone(), move |index| {
+                            if switch(index) { panel.set(""); }
+                        }))
                         // 跳过片头片尾, marked where the picture is now.
                         .child(view().flex_col().gap_2().pt_2()
                             .child(text({
@@ -1429,15 +1533,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     let favorite = favorite.clone();
                     let favorite_busy = favorite_busy.clone();
                     let toggle_favorite = toggle_favorite.clone();
-                    let switch_out = switch_for_page.clone();
+                    let switch_out = open_sources.clone();
+                    let room = room.clone();
+                    let picker = episode_picker.clone();
                     let offline = offline.clone();
                     let paused = paused.clone();
                     let position = position.clone();
                     let cast_starting = cast_starting.clone();
+                    let save = cast_save_progress.clone();
                     move || {
-                        // A fresh one per build: each episode button takes it.
-                        let switch = std::rc::Rc::new(switch_below.clone());
-                        let shown = signal(false);
+                        let switch = switch_below.clone();
+                        let shown = cast_visible;
                         let info = selection.get().info;
                         let meta = [info.source_name.clone(), info.year.clone(), info.remarks.clone()]
                             .into_iter()
@@ -1474,10 +1580,15 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                             let saved = favorite.clone();
                                             move || if saved.get() { "已收藏" } else { "收藏" }.to_owned()
                                         }).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
-                                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F))
-                                        .on_press({ let switch = switch_out.clone(); move || switch() })
-                                        .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
-                                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F)).on_press(move || shown.set(!shown.get_untracked())).child(text("投屏").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
+                                    .child(when({ let room = room.clone(); move || !room.is_member() }, {
+                                        let switch = switch_out.clone();
+                                        move || view().h(px(44.0)).px_3().justify_center().rounded(px(8.0))
+                                            .bg(rgba(0xFFFFFF1F)).on_press(switch.clone())
+                                            .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                                    }))
+                                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F)).on_press(move || {
+                                        if !source_busy.get_untracked() { shown.set(!shown.get_untracked()); }
+                                    }).child(text("投屏").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
                                 .child(when({
                                     let offline = offline.clone();
                                     let selection = selection.clone();
@@ -1501,11 +1612,35 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     let paused = paused.clone();
                                     let position = position.clone();
                                     let cast_starting = cast_starting.clone();
+                                    let save = save.clone();
                                     when(move || shown.get(), move || {
                                         cast::panel(
                                             selection.clone(),
                                             position.clone(),
-                                            paused.clone(),
+                                            {
+                                                let save = save.clone();
+                                                let position = position.clone();
+                                                move || {
+                                                    save(true);
+                                                    cast_checkpoint.set(Some((
+                                                        restart_attempt.get_untracked(),
+                                                        position.get_untracked(),
+                                                    )));
+                                                }
+                                            },
+                                            {
+                                                let save = save.clone();
+                                                let position = position.clone();
+                                                let paused = paused.clone();
+                                                move || {
+                                                    save(true);
+                                                    cast_checkpoint.set(Some((
+                                                        restart_attempt.get_untracked(),
+                                                        position.get_untracked(),
+                                                    )));
+                                                    paused.set(true);
+                                                }
+                                            },
                                             port.clone(),
                                             quality.clone(),
                                             server.clone(),
@@ -1513,40 +1648,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         )
                                     })
                                 })
-                                .child(text("选集").text_size(px(15.0)).text_color(rgba(0xFFFFFFE6)))
-                                .child(view().grid().grid_cols(4u16).gap_2().child(each(
-                                    {
-                                        let selection = selection.clone();
-                                        move || {
-                                            let info = selection.get().info;
-                                            (0..info.episodes.len())
-                                                .map(|index| {
-                                                    (index, info.episode_titles.get(index)
-                                                        .filter(|title| !title.is_empty())
-                                                        .cloned()
-                                                        .unwrap_or_else(|| format!("第 {} 集", index + 1)))
-                                                })
-                                                .collect::<Vec<_>>()
-                                        }
-                                    },
-                                    |item: &(usize, String)| item.0,
-                                    move |item: ReadSignal<(usize, String)>, _| {
-                                        let switch = switch.clone();
-                                        let selection = selection.clone();
-                                        let index = item.get().0;
-                                        view().min_w(px(0.0)).min_h(px(44.0)).items_center().justify_center().rounded(px(8.0))
-                                            .bg(move || if selection.get().index == index {
-                                                BRAND
-                                            } else {
-                                                AdaptiveColor::from(rgba(0xFFFFFF1F))
-                                            })
-                                            .on_press(move || {
-                                                if selection.get().index != index { switch(index); }
-                                            })
-                                            .child(text(move || item.get().1).text_size(px(13.0))
-                                                .text_color(rgba(0xFFFFFFFF)))
-                                    }
-                                )))
+                                .child(episode_selector(picker.clone(), selection, room.clone(), move |index| {
+                                    switch(index);
+                                }))
                                 .child(when({ let info = info.clone(); move || !info.description.is_empty() }, move || {
                                     let info = info.clone();
                                     view().flex_col().gap_2()
@@ -1558,6 +1662,160 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     }
                 }))
         )
+}
+
+const EPISODES_PER_GROUP: usize = 50;
+
+fn episode_groups(info: &detail::Info) -> Vec<(String, Vec<usize>)> {
+    static SEASON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[Ss]([0-9]+)[Ee][0-9]{1,4}(?:\.[0-9]+)?").unwrap()
+    });
+    let total = info.episodes.len();
+    let mut seasons = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    let mut others = Vec::new();
+    for index in 0..total {
+        let season = info.episode_titles.get(index)
+            .and_then(|title| SEASON.captures(title))
+            .and_then(|captures| captures[1].parse::<usize>().ok());
+        if let Some(season) = season {
+            seasons.entry(season).or_default().push(index);
+        } else {
+            others.push(index);
+        }
+    }
+    if total - others.len() >= 2 {
+        let mut groups: Vec<_> = seasons.into_iter()
+            .map(|(season, episodes)| (format!("S{season:02}"), episodes)).collect();
+        if !others.is_empty() { groups.push(("其他".into(), others)); }
+        return groups;
+    }
+    (0..total).step_by(EPISODES_PER_GROUP).map(|start| {
+        let end = (start + EPISODES_PER_GROUP).min(total);
+        (format!("{}-{end}", start + 1), (start..end).collect())
+    }).collect()
+}
+
+#[derive(Clone)]
+struct EpisodePicker {
+    groups: std::rc::Rc<Vec<(String, Vec<usize>)>>,
+    browsing: Signal<Option<usize>>,
+    descending: Signal<bool>,
+}
+
+impl EpisodePicker {
+    fn new(selection: Signal<Selection>, info: &detail::Info) -> Self {
+        let browsing = signal(None);
+        effect(move || {
+            let _ = selection.get().index;
+            browsing.set(None);
+        });
+        Self { groups: std::rc::Rc::new(episode_groups(info)), browsing, descending: signal(false) }
+    }
+
+    fn current_group(&self, index: usize) -> usize {
+        self.groups.iter().position(|(_, episodes)| episodes.contains(&index)).unwrap_or(0)
+    }
+
+    fn visible_group(&self, index: usize) -> usize {
+        self.browsing.get().unwrap_or_else(|| self.current_group(index))
+    }
+}
+
+fn episode_selector(
+    picker: EpisodePicker, selection: Signal<Selection>, room: watch_room::Controller,
+    play: impl Fn(usize) + Clone + 'static,
+) -> impl IntoElement {
+    let allowed = room.clone();
+    when(move || !allowed.is_member(), move || {
+        let current = picker.clone();
+        let chooser = picker.clone();
+        let sort = picker.descending;
+        let browse = picker.browsing;
+        let group_order = {
+            let count = picker.groups.len();
+            move || {
+                let mut indices = (0..count).collect::<Vec<_>>();
+                if sort.get() { indices.reverse(); }
+                indices
+            }
+        };
+        let groups = picker.groups.clone();
+        let cells = picker.clone();
+        let play = play.clone();
+        let room = room.clone();
+        let tabs = nsh_core::element::element_ref();
+        let tabs_width = signal(0.0_f32);
+        let locate = signal(0_u64);
+        effect({
+            let current = current.clone();
+            move || {
+                let _ = locate.get();
+                let count = current.groups.len();
+                let width = tabs_width.get();
+                if count < 2 || width <= 0.0 { return; }
+                let group = current.visible_group(selection.get().index);
+                let display = if sort.get() { count - 1 - group } else { group };
+                // A chip is 80dp wide, with an 8dp gap between chips.
+                let x = (display as f32 * 88.0 + 40.0 - width / 2.0).max(0.0);
+                tabs.scroll_to(point(px(x), px(0.0)), true);
+            }
+        });
+        view().gap_2()
+            .child(view().flex_row().items_center().gap_2()
+                .child(text(move || format!("当前第 {} 集", selection.get().index + 1))
+                    .flex_1().min_w(px(0.0)).truncate().text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                .child(view().h(px(44.0)).px_2().justify_center().on_press(move || {
+                    browse.set(None);
+                    locate.update(|value| *value = value.wrapping_add(1));
+                })
+                    .child(text("定位当前集").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
+                .child(view().h(px(44.0)).px_2().justify_center().on_press(move || sort.update(|value| *value = !*value))
+                    .child(text(move || if sort.get() { "倒序" } else { "正序" })
+                        .text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
+            .child(when(move || groups.len() > 1, move || {
+                let chooser = chooser.clone();
+                let group_order = group_order.clone();
+                scroll().horizontal().h(px(44.0)).element_ref(&tabs)
+                    .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| tabs_width.set(bounds.size.width.0))
+                    .child(view().flex_row().gap_2().child(each(group_order, |group: &usize| *group,
+                        move |group: ReadSignal<usize>, _| {
+                            let index = group.get_untracked();
+                            let chooser = chooser.clone();
+                            let label = chooser.groups[index].0.clone();
+                            view().w(px(80.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center().rounded(px(8.0))
+                                .bg(move || if chooser.visible_group(selection.get().index) == index { BRAND }
+                                    else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
+                                .on_press(move || browse.set(Some(index)))
+                                .child(text(label).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                        })))
+            }))
+            .child(view().grid().grid_cols(4u16).gap_2().child(each(
+                move || {
+                    let selected = selection.get();
+                    let Some((_, group)) = cells.groups.get(cells.visible_group(selected.index)) else { return Vec::new(); };
+                    let mut episodes = group.iter().map(|&index| {
+                        let title = selected.info.episode_titles.get(index).map(|value| value.trim())
+                            .filter(|title| !title.is_empty()).map(str::to_owned)
+                            .unwrap_or_else(|| format!("第 {} 集", index + 1));
+                        (index, title)
+                    }).collect::<Vec<_>>();
+                    if sort.get() { episodes.reverse(); }
+                    episodes
+                },
+                |item: &(usize, String)| item.0,
+                move |item: ReadSignal<(usize, String)>, _| {
+                    let index = item.get_untracked().0;
+                    let room = room.clone();
+                    let play = play.clone();
+                    view().min_w(px(0.0)).h(px(44.0)).px_1().items_center().justify_center().rounded(px(8.0))
+                        .bg(move || if selection.get().index == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
+                        .on_press(move || {
+                            if !room.is_member() && selection.get_untracked().index != index { play(index); }
+                        })
+                        .child(text(move || item.get().1).number_of_lines(2).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                },
+            )))
+    })
 }
 
 // Same order as the web rate control.
@@ -1616,6 +1874,43 @@ fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64)
     if !position.is_finite() || !duration.is_finite()
         || position <= 1.0 || duration <= 0.0 || position >= duration { return None; }
     Some((position, duration))
+}
+
+fn source_panel(
+    sources: detail::Controller, room: watch_room::Controller, selection: Signal<Selection>,
+    bar_height: Signal<f32>, panel: Signal<&'static str>,
+    checkpoint: impl Fn() -> (f64, f64) + Clone + 'static,
+) -> impl IntoElement {
+    let candidates = sources.sources.clone();
+    let notice = sources.source_notice.clone();
+    let busy = sources.source_busy.clone();
+    let close = sources.clone();
+    scroll().absolute().left(px(12.0)).right(px(12.0)).top(px(48.0))
+        .bottom(move || px(bar_height.get()))
+        .child(view().p_2().gap_1().rounded(px(12.0)).bg(rgba(0x000000E6))
+            .child(view().h(px(44.0)).px_2().justify_center().on_press(move || {
+                close.cancel_source();
+                panel.set("");
+            }).child(text("关闭换源").text_color(rgba(0xFFFFFFFF))))
+            .child(text(move || if busy.get() { "正在加载片源…".to_owned() }
+                else if candidates.get().is_empty() { "暂无其他片源".to_owned() }
+                else { notice.get() }).text_color(rgba(0xFFFFFFCC)))
+            .child(each(move || candidates.get(), |item: &search::SearchItem| (item.source.clone(), item.id.clone()),
+                move |item: ReadSignal<search::SearchItem>, _| {
+                    let source = sources.clone();
+                    let room = room.clone();
+                    let checkpoint = checkpoint.clone();
+                    view().h(px(44.0)).px_2().justify_center()
+                        .on_press(move || source.choose_source(item.get_untracked(), room.clone(), checkpoint.clone()))
+                        .child(text(move || {
+                            let item = item.get();
+                            let selected = selection.get();
+                            let name = if item.source_name.is_empty() { &item.source } else { &item.source_name };
+                            if selected.info.source == item.source && selected.info.id == item.id {
+                                format!("当前 · {name}")
+                            } else { name.clone() }
+                        }).number_of_lines(1).text_color(rgba(0xFFFFFFFF)))
+                })))
 }
 
 fn now_seconds() -> f64 {

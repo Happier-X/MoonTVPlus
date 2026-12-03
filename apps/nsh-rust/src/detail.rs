@@ -129,12 +129,15 @@ pub struct Controller {
     generation: Signal<u64>,
     request: Signal<u64>,
     pending_resume: Signal<Option<History>>,
+    autoplay: Signal<bool>,
+    pub direct_return: Signal<bool>,
+    pub source_busy: Signal<bool>,
+    pub source_notice: Signal<String>,
+    source_request: Signal<u64>,
+    source_backup: Signal<Option<Selection>>,
     /// Episode the user last opened from this detail page, kept across a source
     /// switch so the new source can continue the same episode.
     last_index: Signal<Option<usize>>,
-    /// `(index, position, total)` waiting for the next source to finish loading:
-    /// the picture failed, and the same episode should continue elsewhere.
-    continue_play: Signal<Option<(usize, f64, f64)>>,
     /// Sources already attempted for this title, so an automatic switch never
     /// returns to one that just failed.
     pub tried: Signal<Vec<String>>,
@@ -172,8 +175,11 @@ impl Controller {
             record_notice: signal(String::new()),
             migrate_retry: signal(None),
             generation: signal(0), request: signal(0), pending_resume: signal(None),
+            autoplay: signal(false), direct_return: signal(false),
+            source_busy: signal(false), source_notice: signal(String::new()),
+            source_request: signal(0), source_backup: signal(None),
             last_index: signal(None), switch_from: signal(None),
-            continue_play: signal(None), tried: signal(Vec::new()),
+            tried: signal(Vec::new()),
             stills_cache: signal(None),
             tmdb_image_base: signal(String::new()),
             comments: signal(Vec::new()), comments_more: signal(false),
@@ -217,6 +223,28 @@ impl Controller {
     }
 
     pub fn open(&self, movie: Movie, seed: Option<search::SearchItem>, extra: Vec<search::SearchItem>) {
+        self.open_title(movie, seed, extra, false);
+    }
+
+    pub fn open_for_play(&self, movie: Movie, seed: Option<search::SearchItem>, extra: Vec<search::SearchItem>) {
+        self.open_title(movie, seed, extra, true);
+    }
+
+    pub fn leave(&self) {
+        self.autoplay.set(false);
+        self.generation.update(|value| *value = value.wrapping_add(1));
+        self.request.update(|value| *value = value.wrapping_add(1));
+    }
+
+    fn open_title(
+        &self,
+        movie: Movie,
+        seed: Option<search::SearchItem>,
+        extra: Vec<search::SearchItem>,
+        autoplay: bool,
+    ) {
+        self.autoplay.set(autoplay);
+        self.direct_return.set(false);
         self.generation.set(self.generation.get() + 1);
         // Invalidate a detail response belonging to the previously open title.
         self.request.set(self.request.get() + 1);
@@ -242,7 +270,6 @@ impl Controller {
         self.page.set("detail");
         self.last_index.set(None);
         self.switch_from.set(None);
-        self.continue_play.set(None);
         self.tried.set(Vec::new());
         self.pending_resume.set(movie.resume.clone());
         if let Some(record) = movie.resume {
@@ -365,10 +392,7 @@ impl Controller {
         let request_token = self.token.get();
         let request_username = self.username.get();
         bg_bounded(async move {
-            let suffix = if item.special { "&special=1" } else { "" };
-            let path = format!("/api/detail?source={}&id={}{suffix}",
-                urlencoding::encode(&item.source), urlencoding::encode(&item.id));
-            let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, true).await;
+            let result = api(&this.server.get(), &this.token.get(), &source_path(&item), "GET", None, true).await;
             // A source switch started from the player must land while the
             // player is still the page on screen.
             if this.request.get() != request
@@ -383,54 +407,15 @@ impl Controller {
                     if status != 200 {
                         let message = value["error"].as_str().unwrap_or("片源加载失败");
                         this.error.set(format!("{message}（HTTP {status}），请重试或换源"));
-                        this.continue_play.set(None);
                         return;
                     }
                     let mut info = this.info.get();
-                    // Some sources answer with empty metadata and only a logo as
-                    // the poster; keep what the catalog gave us in that case.
-                    if let Some(title) = value["title"].as_str().filter(|text| !text.is_empty()) { info.title = title.to_owned(); }
-                    if info.poster.is_empty() {
-                        if let Some(poster) = value["poster"].as_str().filter(|text| !text.is_empty()) { info.poster = poster.to_owned(); }
-                    }
-                    if let Some(year) = value["year"].as_str().filter(|text| !text.is_empty()) { info.year = year.to_owned(); }
-                    let description = value["desc"].as_str().unwrap_or_default();
-                    if !description.is_empty() { info.description = description.to_owned(); }
-                    info.type_name = value["type_name"].as_str().unwrap_or_default().trim().to_owned();
-                    info.remarks = value["vod_remarks"].as_str().unwrap_or_default().trim().to_owned();
-                    info.douban_id = match &value["douban_id"] {
-                        serde_json::Value::String(id) => id.trim().to_owned(),
-                        serde_json::Value::Number(id) => id.to_string(),
-                        _ => String::new(),
-                    };
-                    info.episodes = strings(&value["episodes"]);
-                    info.episode_titles = strings(&value["episodes_titles"]);
+                    fill_source_info(&mut info, &value);
                     if info.episodes.is_empty() { this.error.set("该源暂无集数，请重试或换源".to_owned()); }
                     let douban_id = info.douban_id.clone();
                     this.info.set(info);
                     this.check_favorite();
                     this.enrich(request, douban_id);
-                    // An automatic source switch continues the episode that
-                    // failed instead of starting the title over.
-                    if let Some((index, position, total)) = this.continue_play.get() {
-                        this.continue_play.set(None);
-                        let count = this.info.get().episodes.len();
-                        if count > 0 {
-                            let target = index.min(count - 1);
-                            if total.is_finite() && total > 0.0 {
-                                let info = this.info.get();
-                                this.pending_resume.set(Some(History {
-                                    key: format!("{}+{}", info.source, info.id),
-                                    title: info.title.clone(), cover: info.poster.clone(),
-                                    year: info.year.clone(), index: (target + 1) as f64,
-                                    play_time: position.clamp(0.0, total), total_time: total,
-                                    save_time: 0.0, source_name: info.source_name.clone(),
-                                }));
-                            } else {
-                                this.play(target);
-                            }
-                        }
-                    }
                     // Carry the episode (and, for the same episode, the local
                     // progress) into the new source before consuming any
                     // pending continuation record.
@@ -470,7 +455,13 @@ impl Controller {
                             this.error.set("记录中的播放时长无效，无法自动续播；可手动选集从头播放".to_owned());
                             return;
                         }
-                        this.play(record.index as usize - 1);
+                        this.start_episode(record.index as usize - 1, this.autoplay.get_untracked());
+                    } else if this.autoplay.get_untracked() && this.page.get_untracked() == "detail" {
+                        if this.info.get_untracked().episodes.is_empty() {
+                            this.error.set("当前片源没有可播放的集数，请换源".to_owned());
+                        } else {
+                            this.start_episode(0, true);
+                        }
                     }
                 }
                 Err(error) => { let message = this.failure(error); this.error.set(message); }
@@ -479,7 +470,6 @@ impl Controller {
             if timeout.request.get() != request { return; }
             // A timed-out switch is retried as a plain reload of that source.
             timeout.switch_from.set(None);
-            timeout.continue_play.set(None);
             timeout.loading.set(false);
             timeout.error.set(format!("加载片源{TIMEOUT_ERROR}，或切换片源"));
         });
@@ -616,6 +606,9 @@ impl Controller {
     /// keep the episode when the new source is long enough, otherwise fall back
     /// to the first episode without inheriting the old episode's progress.
     pub fn switch_source(&self, item: search::SearchItem) {
+        if self.page.get_untracked() == "detail" {
+            self.autoplay.set(false);
+        }
         let info = self.info.get();
         if info.source == item.source && info.id == item.id {
             self.load(item);
@@ -632,7 +625,6 @@ impl Controller {
         self.pending_resume.set(None);
         // A source the user picked by hand starts the automatic switching
         // over, and cancels one that was waiting for its source to load.
-        self.continue_play.set(None);
         self.tried.set(Vec::new());
         self.switch_from.set(from);
         self.record_notice.set(String::new());
@@ -674,13 +666,17 @@ impl Controller {
         let token = self.token.get();
         let notice = self.record_notice.clone();
         let retry = self.migrate_retry.clone();
+        let request = self.source_request.get_untracked();
+        let source_request = self.source_request.clone();
         retry.set(Some((from_source.to_owned(), from_id.to_owned(), index, position, duration)));
         // Best effort, like the web client: a failure only leaves the old
         // record in place and tells the user; playback is never blocked.
         bg(async move {
             match api(&server, &token, "/api/playrecords", "POST", Some(body), true).await {
-                Ok((200..=299, _, _)) => {
-                    match api(&server, &token, &path, "DELETE", None, true).await {
+                Ok((200..=299, _, _)) if source_request.get_untracked() == request => {
+                    let deleted = api(&server, &token, &path, "DELETE", None, true).await;
+                    if source_request.get_untracked() != request { return; }
+                    match deleted {
                         Ok((200..=299, _, _)) => { retry.set(None); }
                         Ok((status, text, _)) => {
                             eprintln!("play record migrate delete HTTP {status}: {text}");
@@ -695,6 +691,7 @@ impl Controller {
                         }
                     }
                 }
+                _ if source_request.get_untracked() != request => {}
                 Ok((status, text, _)) => {
                     eprintln!("play record migrate HTTP {status}: {text}");
                     notice.set(MIGRATE_FAILED.to_owned());
@@ -721,11 +718,129 @@ impl Controller {
         else { self.discover(); }
     }
 
+    pub fn cancel_source(&self) {
+        self.source_request.update(|value| *value = value.wrapping_add(1));
+        self.source_backup.set(None);
+        self.source_busy.set(false);
+        self.source_notice.set(String::new());
+    }
+
+    pub fn source_trial(&self) -> bool {
+        self.source_backup.get_untracked().is_some()
+    }
+
+    pub fn choose_source(&self, item: search::SearchItem, room: watch_room::Controller,
+        checkpoint: impl FnOnce() -> (f64, f64) + 'static) {
+        let selected = self.selection.get_untracked();
+        if room.is_member() || self.source_trial() { return; }
+        if item.source == selected.info.source && item.id == selected.info.id {
+            self.cancel_source();
+            return;
+        }
+        self.tried.set(vec![format!("{}+{}", item.source, item.id)]);
+        self.prepare_source(item, room, checkpoint);
+    }
+
+    fn prepare_source(&self, item: search::SearchItem, room: watch_room::Controller,
+        checkpoint: impl FnOnce() -> (f64, f64) + 'static) {
+        self.source_request.update(|value| *value = value.wrapping_add(1));
+        let request = self.source_request.get_untracked();
+        let selected = self.selection.get_untracked();
+        let server = self.server.get_untracked();
+        let token = self.token.get_untracked();
+        let account = self.username.get_untracked();
+        self.source_notice.set(String::new());
+        self.source_busy.set(true);
+        let this = self.clone();
+        let timeout = self.clone();
+        bg_bounded(async move {
+            let result = api(&server, &token, &source_path(&item), "GET", None, true).await;
+            if this.source_request.get_untracked() != request { return; }
+            if room.is_member() || this.page.get_untracked() != "play" || this.server.get_untracked() != server
+                || this.username.get_untracked() != account || this.token.get_untracked().is_empty()
+                || this.selection.get_untracked() != selected {
+                this.cancel_source();
+                return;
+            }
+            let candidate = match result {
+                Ok((200, body, next)) => {
+                    if this.token.get_untracked() == token { this.accept_token(next); }
+                    serde_json::from_str::<serde_json::Value>(&body).ok()
+                }
+                _ => None,
+            };
+            let Some(value) = candidate else {
+                this.source_busy.set(false);
+                this.source_notice.set("片源加载失败，已保留原片源".to_owned());
+                return;
+            };
+            let mut info = Info {
+                source: item.source.clone(), id: item.id.clone(), source_name: c_source_label(&item),
+                special: item.special, title: selected.info.title.clone(), year: selected.info.year.clone(),
+                poster: selected.info.poster.clone(), ..Default::default()
+            };
+            fill_source_info(&mut info, &value);
+            let index = if selected.index < info.episodes.len() { selected.index } else { 0 };
+            let url = info.episodes.get(index).and_then(|raw| {
+                let address = if raw.starts_with('/') { format!("{}{raw}", server.trim_end_matches('/')) }
+                    else { raw.clone() };
+                url::Url::parse(&address).ok().filter(|url| matches!(url.scheme(), "http" | "https")
+                    && url.host_str().is_some()).map(|_| address)
+            });
+            let Some(url) = url else {
+                this.source_busy.set(false);
+                this.source_notice.set("目标片源没有可播放的地址，已保留原片源".to_owned());
+                return;
+            };
+            let (position, duration) = checkpoint();
+            let mut previous = selected;
+            previous.resume = Some(source_checkpoint(&previous.info, previous.index, position, duration));
+            let (carry, total) = if index == previous.index { (position, duration) } else { (0.0, 0.0) };
+            let resume = Some(source_checkpoint(&info, index, carry, total));
+            this.source_backup.set(Some(previous));
+            this.selection.set(Selection { info, index, url, resume });
+        }, move || {
+            if timeout.source_request.get_untracked() == request {
+                timeout.source_busy.set(false);
+                timeout.source_notice.set(format!("加载片源{TIMEOUT_ERROR}，已保留原片源"));
+            }
+        });
+    }
+
+    pub fn reject_source(&self, reason: &str) -> bool {
+        let Some(previous) = take_signal(self.source_backup) else { return false; };
+        self.cancel_source();
+        self.source_notice.set(format!("{reason}，已恢复原片源"));
+        self.selection.set(previous);
+        true
+    }
+
+    pub fn confirm_source(&self, position: f64, duration: f64) {
+        let Some(previous) = take_signal(self.source_backup) else { return; };
+        let selected = self.selection.get_untracked();
+        self.request.update(|value| *value = value.wrapping_add(1));
+        self.info.set(selected.info.clone());
+        self.last_index.set(Some(selected.index));
+        self.favorite.set(false);
+        self.favorite_busy.set(false);
+        self.favorite_error.set(String::new());
+        self.record_notice.set(String::new());
+        self.migrate_retry.set(None);
+        self.check_favorite();
+        self.source_busy.set(false);
+        if previous.index == selected.index && position > 0.5 && duration.is_finite() && duration > 0.0 {
+            self.migrate_record(&previous.info.source, &previous.info.id, selected.index, position, duration);
+        } else if let Some(record) = previous.resume.as_ref().filter(|record| record.play_time > 0.5 && record.total_time > 0.0) {
+            save_play_record(&self.server.get_untracked(), &self.token.get_untracked(),
+                &previous, record.play_time, record.total_time, self.record_notice.clone());
+        }
+    }
+
     /// Moves the picture to the next source of the same title that has not been
     /// tried, keeping the episode and how far into it playback was. Returns the
     /// new source's key and label, or why there is nowhere to go.
-    pub fn fallback(&self, index: usize, position: f64, total: f64) -> Result<(String, String), String> {
-        let info = self.info.get();
+    pub fn fallback(&self, room: watch_room::Controller, checkpoint: impl FnOnce() -> (f64, f64) + 'static) -> Result<(String, String), String> {
+        let info = self.selection.get_untracked().info;
         if info.source.is_empty() || info.id.is_empty() {
             return Err("没有可切换的片源".to_owned());
         }
@@ -750,8 +865,7 @@ impl Controller {
         let label = c_source_label(&item);
         tried.push(key.clone());
         self.tried.set(tried);
-        self.continue_play.set(Some((index, position, total)));
-        self.load(item);
+        self.prepare_source(item, room, checkpoint);
         Ok((key, label))
     }
 
@@ -859,6 +973,10 @@ impl Controller {
     }
 
     pub fn play(&self, index: usize) {
+        self.start_episode(index, false);
+    }
+
+    fn start_episode(&self, index: usize, direct: bool) {
         if self.loading.get() { return; }
         let info = self.info.get();
         let Some(url) = info.episodes.get(index).cloned() else { return; };
@@ -867,12 +985,51 @@ impl Controller {
             self.error.set("该集不是可交给现有播放器的 HTTP(S) 地址，请换源".to_owned());
             return;
         }
+        self.autoplay.set(false);
+        self.direct_return.set(direct);
         self.last_index.set(Some(index));
         let resume = self.pending_resume.get();
         self.pending_resume.set(None);
         self.selection.set(Selection { info, index, url, resume });
         self.page.set("play");
     }
+}
+
+fn source_checkpoint(info: &Info, index: usize, position: f64, duration: f64) -> History {
+    History {
+        key: format!("{}+{}", info.source, info.id), title: info.title.clone(),
+        cover: info.poster.clone(), year: info.year.clone(), index: (index + 1) as f64,
+        source_name: info.source_name.clone(), save_time: 0.0,
+        play_time: if position.is_finite() { position.max(0.0) } else { 0.0 },
+        total_time: if duration.is_finite() { duration.max(0.0) } else { 0.0 },
+    }
+}
+
+fn source_path(item: &search::SearchItem) -> String {
+    let suffix = if item.special { "&special=1" } else { "" };
+    format!("/api/detail?source={}&id={}{suffix}",
+        urlencoding::encode(&item.source), urlencoding::encode(&item.id))
+}
+
+fn fill_source_info(info: &mut Info, value: &serde_json::Value) {
+    // Some sources answer with empty metadata and only a logo as
+    // the poster; keep what the catalog gave us in that case.
+    if let Some(title) = value["title"].as_str().filter(|text| !text.is_empty()) { info.title = title.to_owned(); }
+    if info.poster.is_empty() {
+        if let Some(poster) = value["poster"].as_str().filter(|text| !text.is_empty()) { info.poster = poster.to_owned(); }
+    }
+    if let Some(year) = value["year"].as_str().filter(|text| !text.is_empty()) { info.year = year.to_owned(); }
+    let description = value["desc"].as_str().unwrap_or_default();
+    if !description.is_empty() { info.description = description.to_owned(); }
+    info.type_name = value["type_name"].as_str().unwrap_or_default().trim().to_owned();
+    info.remarks = value["vod_remarks"].as_str().unwrap_or_default().trim().to_owned();
+    info.douban_id = match &value["douban_id"] {
+        serde_json::Value::String(id) => id.trim().to_owned(),
+        serde_json::Value::Number(id) => id.to_string(),
+        _ => String::new(),
+    };
+    info.episodes = strings(&value["episodes"]);
+    info.episode_titles = strings(&value["episodes_titles"]);
 }
 
 fn dedup_sources(items: &mut Vec<search::SearchItem>) {
@@ -1226,8 +1383,15 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
     let play = controller.clone();
     let meta = controller.info.clone();
     let stills_site = site.clone();
-    scroll().flex_1().child(super::view().p_4().gap_3()
-        .child(super::view().on_press(move || back()).child(text("返回")))
+    let heading = controller.info.clone();
+    super::view().flex_1()
+        .child(super::view().flex_row().h(px(48.0)).items_center().gap_2().px_4()
+            .border_b(px(1.0)).border_color(move || theme().border)
+            .child(super::view().w(px(44.0)).h(px(44.0))
+                .items_center().justify_center().on_press(back).child(text("返回")))
+            .child(text(move || heading.get().title).flex_1().number_of_lines(1)
+                .font_weight(nsh_core::element::FontWeight::SEMIBOLD)))
+        .child(scroll().flex_1().child(super::view().p_4().gap_3()
         .child(super::view().flex_row().gap_3()
             .child(image({ let info = controller.info.clone(); move || image_url(port, &site, &info.get().poster) }).w(px(96.0 * scale))
                 .aspect_ratio(2.0 / 3.0).rounded(px(8.0 * scale)).bg(move || theme().muted))
@@ -1420,6 +1584,56 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                 }
             },
         ))
+        .child(super::view().flex_row().items_center().gap_3()
+            .child(plain_button("选集", scale, move || episode_tab.tab.set("episodes")))
+            .child(plain_button("换源", scale, move || source_tab.tab.set("sources"))))
+        .child(when({ let c = controller.clone(); move || c.loading.get() || c.discovering.get() },
+            || text("正在加载真实片源…").text_color(move || theme().muted_foreground)))
+        .child(text({ let c = controller.clone(); move || c.error.get() })
+            .text_color(move || theme().muted_foreground))
+        .child(text({ let c = controller.clone(); move || c.record_notice.get() })
+            .text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground))
+        .child(when({ let c = controller.clone(); move || !c.record_notice.get().is_empty() },
+            move || { let c = retry_migrate.clone(); super::view().on_press(move || c.retry_migrate())
+                .child(text("重试迁移记录")) }))
+        .child(when({ let c = controller.clone(); move || !c.error.get().is_empty() },
+            move || { let c = retry.clone(); super::view().on_press(move || c.retry()).child(text("重试当前源")) }))
+        .child(text({ let c = controller.clone(); move || c.source_error.get() }))
+        .child(when({ let c = controller.clone(); move || !c.source_error.get().is_empty() },
+            move || { let c = discover.clone(); super::view().on_press(move || c.discover()).child(text("重新查找片源")) }))
+        .child(when({ let c = controller.clone(); move || c.tab.get() == "sources" }, move || {
+            let c = select.clone();
+            let discover = select.clone();
+            super::view().gap_2()
+                .child(super::view().p_3().on_press(move || discover.discover()).child(text("重新查找同名片源")))
+                .child(each(move || source_items.get(),
+                |item: &search::SearchItem| format!("{}:{}", item.source, item.id),
+                move |item: ReadSignal<search::SearchItem>, _| {
+                    let c = c.clone(); let click_item = item.clone();
+                    let selected_info = c.info.clone();
+                    super::view().p_3().rounded(px(8.0)).bg(move || theme().muted)
+                        .on_press(move || c.switch_source(click_item.get()))
+                        .child(text(move || {
+                            let item = item.get();
+                            let info = selected_info.get();
+                            let prefix = if info.source == item.source && info.id == item.id { "当前 · " } else { "" };
+                            format!("{prefix}{}", c_source_label(&item))
+                        }))
+                }))
+        }))
+        .child(when({ let c = controller.clone(); move || c.tab.get() == "episodes" }, move || {
+            let c = play.clone();
+            super::view().gap_2().child(each(move || {
+                let info = episode_info.get();
+                (0..info.episodes.len()).map(|index| (index,
+                    info.episode_titles.get(index).filter(|title| !title.is_empty()).cloned()
+                        .unwrap_or_else(|| format!("第 {} 集", index + 1)))).collect::<Vec<_>>()
+            }, |item: &(usize, String)| item.0, move |item: ReadSignal<(usize, String)>, _| {
+                let c = c.clone(); let click = item.clone();
+                super::view().p_3().rounded(px(8.0)).bg(move || theme().muted)
+                    .on_press(move || c.play(click.get().0)).child(text(move || item.get().1))
+            }))
+        })
         .child(text({ let info = controller.info.clone(); move || info.get().description }).text_size(px(14.0 * scale)).number_of_lines(8))
         .child(when(
             { let i = meta.clone(); move || i.get().tmdb.series_id.is_some() },
@@ -1596,56 +1810,7 @@ pub fn view_detail(controller: Controller, back: impl Fn() + Clone + 'static,
                 }
             },
         ))
-        .child(super::view().flex_row().gap_3()
-            .child(super::view().on_press(move || episode_tab.tab.set("episodes")).child(text("选集")))
-            .child(super::view().on_press(move || source_tab.tab.set("sources")).child(text("换源"))))
-        .child(when({ let c = controller.clone(); move || c.loading.get() || c.discovering.get() },
-            || text("正在加载真实片源…").text_color(move || theme().muted_foreground)))
-        .child(text({ let c = controller.clone(); move || c.error.get() })
-            .text_color(move || theme().muted_foreground))
-        .child(text({ let c = controller.clone(); move || c.record_notice.get() })
-            .text_size(px(11.0 * scale)).text_color(move || theme().muted_foreground))
-        .child(when({ let c = controller.clone(); move || !c.record_notice.get().is_empty() },
-            move || { let c = retry_migrate.clone(); super::view().on_press(move || c.retry_migrate())
-                .child(text("重试迁移记录")) }))
-        .child(when({ let c = controller.clone(); move || !c.error.get().is_empty() },
-            move || { let c = retry.clone(); super::view().on_press(move || c.retry()).child(text("重试当前源")) }))
-        .child(text({ let c = controller.clone(); move || c.source_error.get() }))
-        .child(when({ let c = controller.clone(); move || !c.source_error.get().is_empty() },
-            move || { let c = discover.clone(); super::view().on_press(move || c.discover()).child(text("重新查找片源")) }))
-        .child(when({ let c = controller.clone(); move || c.tab.get() == "sources" }, move || {
-            let c = select.clone();
-            let discover = select.clone();
-            super::view().gap_2()
-                .child(super::view().p_3().on_press(move || discover.discover()).child(text("重新查找同名片源")))
-                .child(each(move || source_items.get(),
-                |item: &search::SearchItem| format!("{}:{}", item.source, item.id),
-                move |item: ReadSignal<search::SearchItem>, _| {
-                    let c = c.clone(); let click_item = item.clone();
-                    let selected_info = c.info.clone();
-                    super::view().p_3().rounded(px(8.0)).bg(move || theme().muted)
-                        .on_press(move || c.switch_source(click_item.get()))
-                        .child(text(move || {
-                            let item = item.get();
-                            let info = selected_info.get();
-                            let prefix = if info.source == item.source && info.id == item.id { "当前 · " } else { "" };
-                            format!("{prefix}{}", c_source_label(&item))
-                        }))
-                }))
-        }))
-        .child(when({ let c = controller.clone(); move || c.tab.get() == "episodes" }, move || {
-            let c = play.clone();
-            super::view().gap_2().child(each(move || {
-                let info = episode_info.get();
-                (0..info.episodes.len()).map(|index| (index,
-                    info.episode_titles.get(index).filter(|title| !title.is_empty()).cloned()
-                        .unwrap_or_else(|| format!("第 {} 集", index + 1)))).collect::<Vec<_>>()
-            }, |item: &(usize, String)| item.0, move |item: ReadSignal<(usize, String)>, _| {
-                let c = c.clone(); let click = item.clone();
-                super::view().p_3().rounded(px(8.0)).bg(move || theme().muted)
-                    .on_press(move || c.play(click.get().0)).child(text(move || item.get().1))
-            }))
-        })))
+        )))
 }
 
 fn c_source_label(item: &search::SearchItem) -> String {

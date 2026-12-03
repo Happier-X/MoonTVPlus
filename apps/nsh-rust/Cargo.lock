@@ -2134,6 +2134,7 @@ dependencies = [
 name = "nsh-app-moontvplus-rust"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "env_logger",
  "fancy-regex 0.20.2",
  "futures-util",

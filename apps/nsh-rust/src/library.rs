@@ -55,6 +55,7 @@ pub fn history_row(records: &[History]) -> Option<Row> {
             source_name: item.source_name.clone(),
             elapsed: human_time(item.play_time),
             resume: Some(item.clone()),
+            release_date: None,
         })
         .collect();
     if items.is_empty() {
@@ -92,8 +93,11 @@ pub struct Controller {
     /// Shared confirmation dialog the app renders: "", "favorites",
     /// "records" or "logout".
     pub confirm: Signal<&'static str>,
-    /// Page the favorites/history screens were opened from.
-    pub origin: Signal<&'static str>,
+    pub overlay: Signal<&'static str>,
+    pub overlay_origin: Signal<&'static str>,
+    pub overlay_offset: Signal<f32>,
+    pub account_origin: Signal<&'static str>,
+    pub notification_origin: Signal<&'static str>,
     // 修改密码
     pub new_password: Signal<String>,
     pub repeat_password: Signal<String>,
@@ -147,7 +151,11 @@ impl Controller {
             devices_error: signal(String::new()),
             revoking: signal(String::new()),
             message,
-            origin: signal("home"),
+            overlay: signal(""),
+            overlay_origin: signal("home"),
+            overlay_offset: signal(0.0),
+            account_origin: signal("home"),
+            notification_origin: signal("me"),
             server,
             token,
             username,
@@ -174,6 +182,7 @@ impl Controller {
                 clear_session();
                 self.token.set(String::new());
                 self.port.set(0);
+                self.overlay.set("");
                 self.page.set("login");
                 "登录已过期，请重新登录".to_owned()
             }
@@ -182,6 +191,12 @@ impl Controller {
     }
 
     pub fn open_me(&self) {
+        let origin = self.page.get_untracked();
+        if origin != "me" {
+            self.account_origin.set(origin);
+        }
+        self.overlay.set("");
+        self.notification_origin.set("me");
         self.page.set("me");
         self.confirm.set("");
         self.load_favorites(None);
@@ -200,7 +215,9 @@ impl Controller {
         self.favorites_error.set(String::new());
         self.records_error.set(String::new());
         self.confirm.set("");
-        self.origin.set("home");
+        self.overlay.set("");
+        self.account_origin.set("home");
+        self.notification_origin.set("me");
         self.new_password.set(String::new());
         self.repeat_password.set(String::new());
         self.password_error.set(String::new());
@@ -358,21 +375,18 @@ impl Controller {
         }, || {});
     }
 
-    fn remember_origin(&self) {
-        let from = self.page.get();
-        self.origin.set(if from == "me" { "me" } else { "home" });
-    }
-
     pub fn open_favorites(&self) {
-        self.remember_origin();
-        self.page.set("favorites");
+        self.overlay_origin.set(self.page.get_untracked());
+        self.overlay_offset.set(0.0);
+        self.overlay.set("favorites");
         self.confirm.set("");
         self.load_favorites(None);
     }
 
     pub fn open_history(&self) {
-        self.remember_origin();
-        self.page.set("history");
+        self.overlay_origin.set(self.page.get_untracked());
+        self.overlay_offset.set(0.0);
+        self.overlay.set("history");
         self.confirm.set("");
         self.load_records(None);
     }
@@ -789,8 +803,8 @@ fn page_header(
         .py(px(8.0 * scale))
         .child(
             view()
-                .w(px(36.0 * scale))
-                .h(px(36.0 * scale))
+                .w(px(44.0))
+                .h(px(44.0))
                 .rounded(px(8.0 * scale))
                 .items_center()
                 .justify_center()
@@ -837,7 +851,7 @@ fn retry_button(run: impl Fn() + Clone + 'static, scale: f32) -> impl IntoElemen
 fn clear_button(kind: &'static str, controller: &Controller, scale: f32) -> impl IntoElement {
     let c = controller.clone();
     view()
-        .px(px(10.0 * scale))
+        .h(px(44.0)).justify_center().px(px(10.0 * scale))
         .py(px(6.0 * scale))
         .rounded(px(8.0 * scale))
         .on_press(move || c.request_clear(kind))
@@ -848,6 +862,43 @@ fn clear_button(kind: &'static str, controller: &Controller, scale: f32) -> impl
         )
 }
 
+fn panel_poster_width() -> f32 {
+    poster_width(mobile_width() - 4.0 * CONTENT_GUTTER)
+}
+
+fn library_panel(
+    title: &'static str,
+    kind: &'static str,
+    controller: &Controller,
+    close: impl Fn() + Clone + 'static,
+    scale: f32,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let dismiss = close.clone();
+    let offset = controller.overlay_offset.clone();
+    let vertical_margin = || {
+        let insets = safe_area();
+        ((window().height.0 - insets.top.0 - insets.bottom.0) * 0.05).max(16.0)
+    };
+    view().absolute().inset_0()
+        .child(view().absolute().inset_0().bg(rgba(0x00000080)).on_press(dismiss))
+        .child(view().absolute().top(move || px(vertical_margin())).bottom(move || px(vertical_margin()))
+            .left(px(CONTENT_GUTTER)).right(px(CONTENT_GUTTER))
+            .rounded(px(16.0)).overflow_hidden().bg(move || theme().background)
+            .child(view().flex_row().h(px(52.0)).px_4().items_center()
+                .border_b(px(1.0)).border_color(move || theme().border)
+                .child(text(title).flex_1().number_of_lines(1)
+                    .font_weight(nsh_core::element::FontWeight::SEMIBOLD))
+                .child(clear_button(kind, controller, scale))
+                .child(view().w(px(44.0)).h(px(44.0)).items_center().justify_center()
+                    .on_press(close).child(text("×").text_size(px(24.0)))))
+            .child(scroll().flex_1()
+                .content_offset(point(px(0.0), px(offset.get_untracked())))
+                .event_throttle(100.0)
+                .on_scroll(move |event: &ScrollEvent| offset.set(event.offset.y.0.max(0.0)))
+                .child(content)))
+}
+
 pub fn favorites_page(
     controller: Controller,
     back: impl Fn() + Clone + 'static,
@@ -856,25 +907,14 @@ pub fn favorites_page(
     site: String,
     scale: f32,
 ) -> impl IntoElement {
-    let content = BASE_WIDTH * scale - 32.0 * scale;
-    let card_w = (content - 16.0 * scale) / 3.0;
+    let card_w = panel_poster_width();
     let items = controller.favorites.clone();
     let loading = controller.favorites_loading.clone();
     let error = controller.favorites_error.clone();
     let retry = controller.clone();
-    scroll().flex_1().child(
-        view()
-            .gap(px(4.0 * scale))
-            .pb(px(24.0 * scale))
-            .child(page_header("我的收藏", back, scale))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .px(px(12.0 * scale))
-                    .child(clear_button("favorites", &controller, scale)),
-            )
+    library_panel(
+        "我的收藏", "favorites", &controller, back, scale,
+        view().gap(px(4.0 * scale)).pb(px(24.0 * scale))
             .child(when(
                 {
                     let loading = loading.clone();
@@ -906,7 +946,7 @@ pub fn favorites_page(
                                     .text_size(px(13.0 * scale))
                                     .text_color(move || theme().muted_foreground),
                             )
-                            .child(retry_button(move || retry.open_favorites(), scale))
+                            .child(retry_button(move || retry.load_favorites(None), scale))
                     }
                 },
             ))
@@ -960,8 +1000,8 @@ pub fn favorites_page(
                         let controller = controller.clone();
                         view()
                             .flex_row()
-                            .gap(px(8.0 * scale))
-                            .px(px(16.0 * scale))
+                            .gap(px(POSTER_GAP))
+                            .px(px(CONTENT_GUTTER))
                             .pb(px(12.0 * scale))
                             .child(each(
                                 move || row.get(),
@@ -1043,28 +1083,7 @@ fn favorite_card(
                     .w_full()
                     .h_full(),
                 )
-                .child(
-                    view()
-                        .absolute()
-                        .top(px(4.0 * scale))
-                        .right(px(4.0 * scale))
-                        .w(px(24.0 * scale))
-                        .h(px(24.0 * scale))
-                        .rounded(px(12.0 * scale))
-                        .bg(rgba(0x000000A6))
-                        .items_center()
-                        .justify_center()
-                        .on_press({
-                            let remove = remove.clone();
-                            let c = c.clone();
-                            move || c.remove_favorite(remove.get().key.clone())
-                        })
-                        .child(
-                            text("×")
-                                .text_size(px(14.0 * scale))
-                                .text_color(rgb(0xffffff)),
-                        ),
-                ),
+
         )
         .child(
             text(move || item.get().title.clone())
@@ -1089,6 +1108,7 @@ fn favorite_card(
             .text_color(move || theme().muted_foreground)
             .number_of_lines(1),
         )
+        .child(library_remove("取消收藏", scale, move || c.remove_favorite(remove.get_untracked().key)))
 }
 
 pub fn history_page(
@@ -1099,23 +1119,14 @@ pub fn history_page(
     site: String,
     scale: f32,
 ) -> impl IntoElement {
+    let card_w = panel_poster_width();
     let records = controller.records.clone();
     let loading = controller.records_loading.clone();
     let error = controller.records_error.clone();
     let retry = controller.clone();
-    scroll().flex_1().child(
-        view()
-            .gap(px(4.0 * scale))
-            .pb(px(24.0 * scale))
-            .child(page_header("播放记录", back, scale))
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .px(px(12.0 * scale))
-                    .child(clear_button("records", &controller, scale)),
-            )
+    library_panel(
+        "播放记录", "records", &controller, back, scale,
+        view().gap(px(4.0 * scale)).pb(px(24.0 * scale))
             .child(when(
                 {
                     let loading = loading.clone();
@@ -1147,7 +1158,7 @@ pub fn history_page(
                                     .text_size(px(13.0 * scale))
                                     .text_color(move || theme().muted_foreground),
                             )
-                            .child(retry_button(move || retry.open_history(), scale))
+                            .child(retry_button(move || retry.load_records(None), scale))
                     }
                 },
             ))
@@ -1179,51 +1190,41 @@ pub fn history_page(
                 },
             ))
             .child(each(
-                move || records.get(),
-                |item: &History| item.key.clone(),
-                {
+                move || records.get().chunks(3).map(|row| row.to_vec()).collect::<Vec<_>>(),
+                |row: &Vec<History>| row.first().map(|item| item.key.clone()).unwrap_or_default(),
+                move |row: ReadSignal<Vec<History>>, _| {
                     let site = site.clone();
                     let open = open.clone();
                     let controller = controller.clone();
-                    move |item: ReadSignal<History>, _index| {
-                        record_row(
-                            item,
-                            controller.clone(),
-                            open.clone(),
-                            port,
-                            site.clone(),
-                            scale,
-                        )
-                    }
+                    view().flex_row().gap(px(POSTER_GAP)).px(px(CONTENT_GUTTER)).pb_3()
+                        .child(each(move || row.get(), |item: &History| item.key.clone(),
+                            move |item: ReadSignal<History>, _| {
+                                history_card(item, controller.clone(), open.clone(), port, site.clone(), scale, card_w)
+                            }))
                 },
             )),
     )
 }
 
-fn record_row(
+fn history_card(
     item: ReadSignal<History>,
     controller: Controller,
     open: impl Fn(Movie) + Clone + 'static,
     port: u16,
     site: String,
     scale: f32,
+    card_w: f32,
 ) -> impl IntoElement {
     let selected = item.clone();
     let pick = open.clone();
     let site_for_image = site;
     let key = item.get().key.clone();
     view()
-        .flex_row()
-        .items_center()
-        .gap(px(10.0 * scale))
-        .px(px(16.0 * scale))
-        .py(px(8.0 * scale))
+        .w(px(card_w))
+        .gap(px(6.0 * scale))
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0 * scale))
-                .flex_1()
+                .gap(px(6.0 * scale))
                 .on_press({
                     let pick = pick.clone();
                     let selected = selected.clone();
@@ -1231,8 +1232,8 @@ fn record_row(
                 })
                 .child(
                     view()
-                        .w(px(112.0 * scale))
-                        .aspect_ratio(16.0 / 9.0)
+                        .w(px(card_w))
+                        .aspect_ratio(2.0 / 3.0)
                         .rounded(px(6.0 * scale))
                         .overflow_hidden()
                         .bg(move || theme().muted)
@@ -1249,9 +1250,7 @@ fn record_row(
                         ),
                 )
                 .child(
-                    view()
-                        .flex_1()
-                        .gap(px(4.0 * scale))
+                    view().gap(px(4.0 * scale))
                         .child(
                             text(move || item.get().title.clone())
                                 .text_size(px(14.0 * scale))
@@ -1298,22 +1297,12 @@ fn record_row(
                         ),
                 ),
         )
-        .child(
-            view()
-                .px(px(8.0 * scale))
-                .py(px(4.0 * scale))
-                .rounded(px(6.0 * scale))
-                .on_press({
-                    let c = controller.clone();
-                    let key = key.clone();
-                    move || c.remove_record(key.clone())
-                })
-                .child(
-                    text("删除")
-                        .text_size(px(12.0 * scale))
-                        .text_color(move || theme().muted_foreground),
-                ),
-        )
+        .child(library_remove("删除记录", scale, move || controller.remove_record(key.clone())))
+}
+
+fn library_remove(label: &'static str, scale: f32, remove: impl Fn() + 'static) -> impl IntoElement {
+    view().h(px(44.0)).justify_center().items_center().on_press(remove)
+        .child(text(label).text_size(px(12.0 * scale)).text_color(move || theme().muted_foreground))
 }
 
 pub(crate) const REPO_URL: &str = "https://github.com/Happier-X/MoonTVPlus";
@@ -1346,11 +1335,9 @@ pub fn me_page(
     let records = controller.records.clone();
     let open_favorites = controller.clone();
     let open_history = controller.clone();
-    scroll().flex_1().child(
-        view()
-            .gap(px(10.0 * scale))
-            .pb(px(24.0 * scale))
-            .child(page_header("我的", back, scale))
+    view().flex_1().child(page_header("我的", back, scale))
+        .child(scroll().flex_1().child(
+        view().gap(px(10.0 * scale)).pb(px(24.0 * scale))
             .child(
                 view()
                     .items_center()
@@ -1551,7 +1538,7 @@ pub fn me_page(
                             .text_color(rgb(0xCC2222)),
                     ),
             ),
-    )
+    ))
 }
 
 fn switch_pill(on: bool, scale: f32) -> impl IntoElement {

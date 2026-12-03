@@ -5,6 +5,8 @@ use nsh_core::element::{ScrollEvent, Scrollable};
 use nsh_core::geometry::point;
 
 const PAGE_SIZE: usize = 25;
+const PREFETCH_DISTANCE: f32 = 120.0;
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 type OptionItem = (&'static str, &'static str);
 
 #[derive(Clone, PartialEq)]
@@ -26,10 +28,28 @@ impl Default for Filters {
     }
 }
 
+impl Filters {
+    fn schedule(&self) -> bool {
+        self.kind == "anime" && self.category == "时刻表"
+    }
+
+    fn weekly(&self) -> bool {
+        self.kind == "anime" && matches!(self.category.as_str(), "每日放送" | "时刻表")
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct ScheduleDay {
+    label: String,
+    slots: Vec<(String, Vec<Movie>)>,
+    unknown: Vec<Movie>,
+}
+
 #[derive(Clone)]
 pub struct Controller {
     pub filters: Signal<Filters>,
     pub items: Signal<Vec<Movie>>,
+    schedule: Signal<Option<Vec<ScheduleDay>>>,
     pub loading: Signal<bool>,
     pub appending: Signal<bool>,
     pub error: Signal<String>,
@@ -48,7 +68,7 @@ pub struct Controller {
 impl Controller {
     pub fn new(server: Signal<String>, token: Signal<String>, page: Signal<&'static str>) -> Self {
         Self { filters: signal(Filters::default()), items: signal(Vec::new()),
-            loading: signal(false), appending: signal(false), error: signal(String::new()),
+            schedule: signal(None), loading: signal(false), appending: signal(false), error: signal(String::new()),
             append_error: signal(String::new()), more: signal(false), offset: signal(0.0),
             revision: signal(0), next_start: signal(0), initialized: signal(false),
             site: signal(String::new()), server, token, page }
@@ -95,9 +115,12 @@ impl Controller {
         }
         if let Some(value) = type_value { filters.type_value = value; }
         if let Some(value) = weekday { filters.weekday = value; }
-        if filters == self.filters.get() { return; }
+        let previous = self.filters.get_untracked();
+        if filters == previous { return; }
+        let reuse_week = previous.schedule() && filters.schedule() && self.schedule.get_untracked().is_some();
         self.filters.set(filters);
-        self.reload();
+        if reuse_week { self.reset_view(); }
+        else { self.reload(); }
     }
 
     pub fn choose_extra(&self, field: &str, value: String) {
@@ -114,13 +137,18 @@ impl Controller {
     }
 
     pub fn reload(&self) {
+        self.reset_view();
+        self.schedule.set(None);
+        self.load(false);
+    }
+
+    fn reset_view(&self) {
         self.revision.set(self.revision.get() + 1);
         self.offset.set(0.0);
         self.items.set(Vec::new());
         self.next_start.set(0);
         self.error.set(String::new()); self.append_error.set(String::new());
         self.loading.set(false); self.appending.set(false); self.more.set(false);
-        self.load(false);
     }
 
     pub fn load(&self, append: bool) {
@@ -139,9 +167,15 @@ impl Controller {
             // The site's middleware requires the session for every `/api` path,
             // the catalog included: without the token these answer 401.
             let response = api(&server, &token, &path, "GET", None, true).await;
-            if this.revision.get() != revision || this.server.get() != server || this.token.get() != token { return; }
+            if this.revision.get() != revision || this.server.get() != server { return; }
             this.loading.set(false); this.appending.set(false);
             let result = match response {
+                // Keep results tied to the original request, but leave the footer retryable.
+                _ if this.token.get() != token => Err("登录状态已更新，请重试".into()),
+                Ok((200, body, _)) if filters.schedule() => decode_schedule(&body).map(|days| {
+                    this.schedule.set(Some(days));
+                    Vec::new()
+                }),
                 Ok((200, body, _)) => decode(&filters, &body),
                 Ok((status, _, _)) => Err(format!("加载失败 HTTP {status}")),
                 Err(ApiError::Network(message)) => Err(message),
@@ -155,8 +189,7 @@ impl Controller {
                     for item in page {
                         if !items.iter().any(|old| old.id == item.id) { items.push(item); }
                     }
-                    this.more.set(!(filters.kind == "anime" && filters.category == "每日放送")
-                        && received == PAGE_SIZE && items.len() > old_len);
+                    this.more.set(!filters.weekly() && received == PAGE_SIZE && items.len() > old_len);
                     // Advance by the server's page, not the deduplicated count.
                     this.next_start.set(start + PAGE_SIZE);
                     this.items.set(items);
@@ -176,14 +209,12 @@ impl Controller {
 }
 
 fn today() -> String {
-    // NSH's calendar uses Mon..Sun. UTC day is only an initial selection;
-    // the explicit weekday pills let the user choose their local day.
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_secs() / 86400;
-    ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize].into()
+    use chrono::Datelike;
+    WEEKDAYS[chrono::Local::now().weekday().num_days_from_monday() as usize].to_owned()
 }
 
 fn request_path(filters: &Filters, start: usize) -> String {
+    if filters.schedule() { return "/api/bangumi/schedule".into(); }
     if filters.kind == "anime" && filters.category == "每日放送" { return "/api/bangumi/calendar".into(); }
     let kind = if filters.kind == "movie" || (filters.kind == "anime" && filters.category == "剧场版") { "movie" } else { "tv" };
     let params = if filters.category == "全部" || filters.kind == "anime" {
@@ -216,10 +247,46 @@ fn decode(filters: &Filters, body: &str) -> Result<Vec<Movie>, String> {
     Ok(parse_movies(body))
 }
 
+fn schedule_movies<'a>(items: impl Iterator<Item = &'a serde_json::Value>) -> Vec<Movie> {
+    items.filter_map(|item| {
+        let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+        let title = item["name_cn"].as_str().filter(|name| !name.is_empty()).or_else(|| item["name"].as_str())?;
+        if title.is_empty() { return None; }
+        let poster = ["large", "common", "medium", "small", "grid"].iter()
+            .find_map(|key| item["images"][*key].as_str().filter(|value| !value.is_empty()))
+            .unwrap_or_default();
+        Some(Movie {
+            id: id.to_owned(), title: title.to_owned(), poster: poster.to_owned(),
+            rate: item["rating"].as_str().unwrap_or_default().to_owned(),
+            year: item["air_date"].as_str().and_then(|date| date.get(..4)).unwrap_or_default().to_owned(),
+            ..Movie::default()
+        })
+    }).collect()
+}
+
+fn decode_schedule(body: &str) -> Result<Vec<ScheduleDay>, String> {
+    let value: serde_json::Value = serde_json::from_str(body).map_err(|_| "时刻表响应不是有效 JSON".to_owned())?;
+    let days = value["days"].as_array().filter(|days| days.len() == WEEKDAYS.len()).ok_or("时刻表缺少星期数据")?;
+    days.iter().enumerate().map(|(index, day)| {
+        let slots = day["slots"].as_array().ok_or("时刻表缺少放送时段")?.iter().filter_map(|slot| {
+            let time = slot["time"].as_str()?.to_owned();
+            let items = schedule_movies(slot["items"].as_array()?.iter());
+            (!items.is_empty()).then_some((time, items))
+        }).collect();
+        let unknown = if let Some(items) = day["unknown"].as_array() {
+            schedule_movies(items.iter())
+        } else {
+            schedule_movies(value["unknown"].as_array().into_iter().flatten()
+                .filter(|item| item["weekday"].as_u64() == Some(index as u64)))
+        };
+        Ok(ScheduleDay { label: day["cn"].as_str().unwrap_or(WEEKDAYS[index]).to_owned(), slots, unknown })
+    }).collect()
+}
+
 fn primary(kind: &str) -> Vec<OptionItem> {
     match kind {
         "movie" => vec![("全部", "全部"), ("热门电影", "热门"), ("最新电影", "最新"), ("豆瓣高分", "豆瓣高分"), ("冷门佳片", "冷门佳片")],
-        "anime" => vec![("每日放送", "每日放送"), ("番剧", "番剧"), ("剧场版", "剧场版")],
+        "anime" => vec![("每日放送", "每日放送"), ("时刻表", "时刻表"), ("番剧", "番剧"), ("剧场版", "剧场版")],
         _ => vec![("全部", "全部"), ("最近热门", "最近热门")],
     }
 }
@@ -303,56 +370,166 @@ fn pills(options: Vec<OptionItem>, selected: String, scale: f32,
 }
 
 pub fn page(controller: Controller, open: impl Fn(Movie) + Clone + 'static,
+    show: impl Fn(Movie) + Clone + 'static,
     back: impl Fn() + Clone + 'static, port: u16, site: String, scale: f32) -> impl IntoElement {
     let c = controller.clone();
     let refresh = controller.clone();
     view().flex_1().gap_2()
         .child(view().flex_row().items_center().justify_between().px_4()
-            .child(view().on_press(move || back()).child(text("返回")))
+            .child(plain_button("返回", scale, back))
             .child(text({ let filters = c.filters.clone(); move || match filters.get().kind.as_str() {
                 "tv" => "剧集", "show" => "综艺", "anime" => "动漫", _ => "电影" } }).text_size(px(18.0 * scale)))
-            .child(view().on_press(move || refresh.reload()).child(text("刷新"))))
+            .child(plain_button("刷新", scale, move || refresh.reload())))
         // Only this subtree remounts on filter reset. Native content_offset is
         // initial-only; a revision key resets it without remounting on append.
         .child(each({ let c = c.clone(); move || vec![c.revision.get()] }, |revision: &u64| *revision, move |_, _| {
             let filters = c.filters.get();
             let category = c.clone(); let type_value = c.clone(); let weekday = c.clone();
             let scrolled = c.clone(); let rows = c.items.clone(); let row_site = site.clone();
-            let open = open.clone(); let footer = c.clone();
-            view().flex_1().gap_2()
+            let open = open.clone(); let show = show.clone(); let footer = c.clone();
+            let timeline = c.schedule.clone();
+            let schedule_mode = filters.schedule();
+            let day = WEEKDAYS.iter().position(|weekday| *weekday == filters.weekday.as_str()).unwrap_or(0);
+            let width = poster_width(mobile_width() - 2.0 * CONTENT_GUTTER);
+            let revision = c.revision.get_untracked();
+            let initial_offset = c.offset.get_untracked();
+            let restoring = std::cell::Cell::new(initial_offset > 0.5);
+            let requested_extent = std::cell::Cell::new(None::<f32>);
+            let mounted = std::rc::Rc::new(std::cell::Cell::new(true));
+            nsh_core::element::reactive::cleanup({
+                let mounted = mounted.clone();
+                move || mounted.set(false)
+            });
+            scroll().flex_1().content_offset(point(px(0.0), px(initial_offset)))
+                .event_throttle(100.0)
+                .on_scroll(move |event: &ScrollEvent| {
+                    if !mounted.get() || scrolled.page.get_untracked() != "browse"
+                        || scrolled.revision.get_untracked() != revision { return; }
+
+                    let y = event.offset.y.0;
+                    if !y.is_finite() { return; }
+                    let (content, viewport) = (event.content_size.height.0, event.size.height.0);
+                    let measured = content.is_finite() && viewport.is_finite() && content > 0.0 && viewport > 0.0;
+                    let offset = if measured { y.clamp(0.0, (content - viewport).max(0.0)) }
+                        else { y.max(0.0) };
+                    if restoring.get() {
+                        // Some hosts report zero before applying the restored offset.
+                        if offset > 0.5 {
+                            restoring.set(false);
+                            scrolled.offset.set(offset);
+                        }
+                        return;
+                    }
+
+                    let previous = scrolled.offset.get_untracked();
+                    scrolled.offset.set(offset);
+                    if !measured || content <= viewport { return; }
+                    if content - viewport - offset > PREFETCH_DISTANCE {
+                        requested_extent.set(None);
+                    } else if offset > previous + 0.5
+                        && requested_extent.get().is_none_or(|last| (last - content).abs() > 1.0)
+                        && scrolled.more.get_untracked() && !scrolled.loading.get_untracked()
+                        && !scrolled.appending.get_untracked() && scrolled.append_error.get_untracked().is_empty()
+                    {
+                        requested_extent.set(Some(content));
+                        scrolled.load(true);
+                    }
+                })
+                .child(
+                    view().gap_2().px(px(CONTENT_GUTTER)).pb_8()
                 .child(pills(primary(&filters.kind), filters.category.clone(), scale, move |value| category.choose(Some(value), None, None)))
                 .child(pills(secondary(&filters), filters.type_value.clone(), scale, move |value| type_value.choose(None, Some(value), None)))
-                .child(when({ let f = filters.clone(); move || f.kind == "anime" && f.category == "每日放送" }, move || {
+                .child(when({ let f = filters.clone(); move || f.weekly() }, move || {
                     let c = weekday.clone();
                     pills(vec![("周一", "Mon"), ("周二", "Tue"), ("周三", "Wed"), ("周四", "Thu"), ("周五", "Fri"), ("周六", "Sat"), ("周日", "Sun")], c.filters.get().weekday, scale,
                         move |value| c.choose(None, None, Some(value)))
                 }))
-                .child(when({ let f = filters.clone(); move || f.category == "全部" || (f.kind == "anime" && f.category != "每日放送") }, {
+                .child(when({ let f = filters.clone(); move || f.category == "全部" || (f.kind == "anime" && !f.weekly()) }, {
                     let c = c.clone();
                     move || {
                         let f = c.filters.get();
                         let platform = f.kind == "tv" || f.kind == "show" || (f.kind == "anime" && f.category == "番剧");
-                        view().gap_1().px_4()
+                        view().gap_1()
                             .child(extra_filter(c.clone(), "region", "地区", scale))
                             .child(extra_filter(c.clone(), "year", "年代", scale))
                             .child(when(move || platform, { let c = c.clone(); move || extra_filter(c.clone(), "platform", "平台", scale) }))
                             .child(extra_filter(c.clone(), "sort", "排序", scale))
                     }
                 }))
-                .child(scroll().flex_1().content_offset(point(px(0.0), px(c.offset.get())))
-                    .event_throttle(100.0)
-                    .on_scroll(move |event: &ScrollEvent| scrolled.offset.set(event.offset.y.0.max(0.0)))
-                    .child(view().gap(px(12.0 * scale)).px(px(16.0 * scale)).pb_8()
+                        .child(when(move || schedule_mode && timeline.get().is_some(), {
+                            let site = row_site.clone();
+                            let open = open.clone();
+                            let show = show.clone();
+                            move || schedule_view(timeline, day, port, site.clone(), scale, open.clone(), show.clone())
+                        }))
                         .child(each(move || rows.get().chunks(3).map(|row| row.to_vec()).collect::<Vec<_>>(),
                             |row: &Vec<Movie>| row.first().map(|item| item.id.clone()).unwrap_or_default(), {
                                 let open = open.clone();
-                                move |row: ReadSignal<Vec<Movie>>, _| view().flex_row().gap(px(8.0 * scale)).child(each(
+                                let show = show.clone();
+                                move |row: ReadSignal<Vec<Movie>>, _| view().flex_row().gap(px(POSTER_GAP)).child(each(
                                     move || row.get(), |item: &Movie| item.id.clone(), {
-                                        let open = open.clone(); let site = row_site.clone();
-                                        move |item: ReadSignal<Movie>, _| card(item.get(), port, scale, site.clone(), open.clone())
+                                        let open = open.clone(); let show = show.clone(); let site = row_site.clone();
+                                        move |item: ReadSignal<Movie>, _| card(item.get(), port, scale, width, site.clone(), open.clone(), show.clone())
                                     }))
                             }))
-                        .child(status(footer, scale))))
+                        .child(status(footer, scale)))
+        }))
+}
+
+fn schedule_view(
+    schedule: Signal<Option<Vec<ScheduleDay>>>, weekday: usize, port: u16, site: String, scale: f32,
+    open: impl Fn(Movie) + Clone + 'static, show: impl Fn(Movie) + Clone + 'static,
+) -> impl IntoElement {
+    let day = schedule.get().and_then(|days| days.get(weekday).cloned());
+    let heading = day.as_ref().map(|day| {
+        let count = day.slots.iter().map(|(_, items)| items.len()).sum::<usize>() + day.unknown.len();
+        if count == 0 { format!("{}暂无放送安排", day.label) }
+        else { format!("{} · 北京时间 · 共 {count} 部", day.label) }
+    }).unwrap_or_default();
+    let slots = day.as_ref().map(|day| day.slots.clone()).unwrap_or_default();
+    let unknown = day.map(|day| day.unknown).unwrap_or_default();
+    let has_slots = !slots.is_empty();
+    let unknown_count = unknown.len();
+    let unknown_width = ((mobile_width() - 2.0 * CONTENT_GUTTER - POSTER_GAP) / 2.0).clamp(1.0, 128.0);
+    let timeline_site = site.clone();
+    let timeline_open = open.clone();
+    let timeline_show = show.clone();
+    view().gap_3().child(text(heading).text_size(px(16.0)))
+        .child(when(move || has_slots, move || {
+            let site = timeline_site.clone();
+            let open = timeline_open.clone();
+            let show = timeline_show.clone();
+            let slots = slots.clone();
+            view().relative()
+                .child(view().absolute().left(px(60.0)).top_0().bottom_0().w(px(1.0)).bg(move || theme().border))
+                .child(view().gap_3().child(each(move || slots.clone(), |slot: &(String, Vec<Movie>)| slot.0.clone(),
+                    move |slot: ReadSignal<(String, Vec<Movie>)>, _| {
+                        let site = site.clone();
+                        let open = open.clone();
+                        let show = show.clone();
+                        view().flex_row()
+                            .child(text(move || slot.get().0).w(px(52.0)).text_size(px(13.0)))
+                            .child(view().w(px(16.0)).items_center().pt_1()
+                                .child(view().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(BRAND)))
+                            .child(scroll().horizontal().flex_1().min_w(px(0.0))
+                                .child(view().flex_row().gap_2().child(each(move || slot.get().1,
+                                    |movie: &Movie| movie.id.clone(), move |item: ReadSignal<Movie>, _| {
+                                        view().flex_shrink_0().child(card(item.get(), port, scale, 128.0,
+                                            site.clone(), open.clone(), show.clone()))
+                                    }))))
+                    })))
+        }))
+        .child(when(move || unknown_count > 0, move || {
+            let site = site.clone();
+            let open = open.clone();
+            let show = show.clone();
+            let unknown = unknown.clone();
+            view().pt_3().gap_2().border_t(px(1.0)).border_color(move || theme().border)
+                .child(text(format!("未知时间 · 共 {unknown_count} 部")).text_size(px(14.0)))
+                .child(view().grid().grid_cols(2u16).gap(px(POSTER_GAP))
+                    .child(each(move || unknown.clone(), |movie: &Movie| movie.id.clone(),
+                        move |item: ReadSignal<Movie>, _| card(item.get(), port, scale, unknown_width,
+                            site.clone(), open.clone(), show.clone()))))
         }))
 }
 
@@ -364,6 +541,7 @@ fn status(c: Controller, scale: f32) -> impl IntoElement {
             else if c.appending.get() { "正在加载更多…".into() }
             else if !c.error.get().is_empty() { c.error.get() }
             else if !c.append_error.get().is_empty() { format!("追加加载失败：{}", c.append_error.get()) }
+            else if c.filters.get().schedule() { String::new() }
             else if c.items.get().is_empty() { "暂无内容，换个分类试试".into() }
             else if !c.more.get() { "已全部加载".into() } else { String::new() }
         }}).text_color(move || theme().muted_foreground).text_size(px(14.0 * scale)))
