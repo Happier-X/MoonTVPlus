@@ -269,6 +269,50 @@ fn playback_feedback(device: &Device) -> (bool, &'static str) {
     (false, "已发送播放指令，未能读取电视状态")
 }
 
+fn resume_on_tv(
+    device: &Device,
+    seconds: u64,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (bool, String) {
+    use std::sync::atomic::Ordering;
+
+    if cancel.load(Ordering::Acquire) {
+        return (false, "投屏已取消".into());
+    }
+    let mut playback = playback_feedback(device);
+    if seconds == 0 {
+        return (playback.0, playback.1.into());
+    }
+    // Play can return while the renderer is still opening the stream.
+    for _ in 0..4 {
+        if playback.0 || cancel.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        playback = playback_feedback(device);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return (playback.0, "投屏已取消".into());
+    }
+    if !playback.0 {
+        return (false, format!("{}，未能续播到手机进度", playback.1));
+    }
+
+    let target = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let arguments = format!("<Unit>REL_TIME</Unit><Target>{target}</Target>");
+    if cancel.load(Ordering::Acquire) {
+        return (true, "投屏已取消".into());
+    }
+    let feedback = match soap(device, "Seek", &arguments) {
+        Ok(()) => format!("电视已接受跳转到 {target} 的指令，实际位置请以电视画面为准"),
+        Err(error) => format!("电视报告正在播放，未能续播到 {target}。{error}"),
+    };
+    (true, feedback)
+}
+
 fn work<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
     finish: impl FnOnce(Result<T, String>) + 'static,
@@ -326,13 +370,22 @@ fn shareable(raw: &str) -> Option<url::Url> {
     }
 }
 
-pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: Signal<u16>, quality: Signal<usize>, site: Signal<String>) -> impl IntoElement {
+pub fn panel(
+    selection: Signal<detail::Selection>,
+    position: Signal<f64>,
+    paused: Signal<bool>,
+    port: Signal<u16>,
+    quality: Signal<usize>,
+    site: Signal<String>,
+    starting: std::rc::Rc<std::cell::Cell<bool>>,
+) -> impl IntoElement {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     let relay = std::rc::Rc::new(std::cell::RefCell::new(None::<cast_relay::Relay>));
     let devices = signal(Vec::<Device>::new());
     let current = signal(None::<Device>);
     let active = std::rc::Rc::new(std::cell::Cell::new(true));
     let busy = signal(false);
+    let can_cancel = signal(false);
     let status = signal(String::new());
     let generation = signal(0u64);
     let pending = std::rc::Rc::new(std::cell::RefCell::new(None::<Arc<AtomicBool>>));
@@ -343,6 +396,7 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: S
             let _ = (selection.get(), port.get(), quality.get(), site.get());
             generation.set(generation.get_untracked().wrapping_add(1));
             if let Some(cancel) = pending.borrow_mut().take() { cancel.store(true, Ordering::Release); }
+            can_cancel.set(false);
             relay.borrow_mut().take();
             current.set(None);
             status.set(String::new());
@@ -398,6 +452,10 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: S
             if busy.get_untracked() || current.get_untracked().is_some() {
                 return;
             }
+            if starting.get() {
+                status.set("正在结束上一次投屏，请稍后重试".into());
+                return;
+            }
             let selected = selection.get_untracked();
             let direct = playback::is_direct_file(&selected);
             let original = shareable(&selected.url);
@@ -405,11 +463,17 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: S
                 status.set("当前片源地址不支持直接投屏，请选择电视可独立访问的 HTTP(S) 片源".into());
                 return;
             };
+            let seconds = position.get_untracked();
+            let seconds = if seconds.is_finite() { seconds as u64 } else { 0 };
+            starting.set(true);
             busy.set(true);
+            can_cancel.set(true);
             status.set("正在连接投屏设备…".into());
             let ticket = generation.get_untracked();
             let cancel = Arc::new(AtomicBool::new(false));
             pending.replace(Some(cancel.clone()));
+            let completion_pending = pending.clone();
+            let starting = starting.clone();
             let relay = relay.clone();
             let local_port = port.get_untracked();
             let site = site.get_untracked();
@@ -433,16 +497,35 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: S
                     soap(&target, "SetAVTransportURI", &arguments)?;
                     if cancel.load(Ordering::Acquire) { return Err("投屏已取消".into()); }
                     soap(&target, "Play", "<Speed>1</Speed>")?;
-                    Ok((playback_feedback(&target), stream))
+                    Ok((resume_on_tv(&target, seconds, &cancel), stream))
                 },
                 move |result| {
-                    if !active.get() {
+                    let stale = !active.get() || generation.get_untracked() != ticket;
+                    if stale || !can_cancel.get_untracked() {
+                        // Keep new starts blocked until the old session's Stop completes.
+                        let finish = move |stop: Result<(), String>| {
+                            starting.set(false);
+                            if !stale && active.get() && generation.get_untracked() == ticket {
+                                completion_pending.borrow_mut().take();
+                                busy.set(false);
+                                can_cancel.set(false);
+                                status.set(match stop {
+                                    Ok(()) => "已取消投屏".into(),
+                                    Err(error) => format!("已取消续播，未能确认电视已停止。{error}"),
+                                });
+                            }
+                        };
                         if result.is_ok() {
-                            work(move || soap(&device, "Stop", ""), |_| {});
+                            drop(result);
+                            work(move || soap(&device, "Stop", ""), finish);
+                        } else {
+                            finish(Ok(()));
                         }
                         return;
                     }
-                    if generation.get_untracked() != ticket { return; }
+                    starting.set(false);
+                    completion_pending.borrow_mut().take();
+                    can_cancel.set(false);
                     busy.set(false);
                     match result {
                         Ok(((playing, feedback), stream)) => {
@@ -455,6 +538,13 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: S
                     }
                 },
             );
+        }
+    };
+    let cancel_start = move || {
+        if let Some(cancel) = pending.borrow().as_ref() {
+            cancel.store(true, Ordering::Release);
+            can_cancel.set(false);
+            status.set("正在取消投屏…".into());
         }
     };
     let remote = move |action: &'static str, arguments: &'static str| {
@@ -500,6 +590,7 @@ pub fn panel(selection: Signal<detail::Selection>, paused: Signal<bool>, port: S
                 .child(text("查找设备").text_color(rgba(0xFFFFFFFF)))))
         .child(when(move || !status.get().is_empty(), move ||
             text(move || status.get()).text_size(px(13.0)).text_color(rgba(0xFFFFFFCC))))
+        .child(when(move || can_cancel.get(), move || plain_button("取消投屏", 1.0, cancel_start.clone())))
         .child(when(move || !devices.get().is_empty(), move || {
             let cast = cast.clone();
             scroll().max_h(px(102.0)).child(view().child(each(
