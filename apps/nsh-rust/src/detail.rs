@@ -239,6 +239,12 @@ impl Controller {
         self.request.update(|value| *value = value.wrapping_add(1));
     }
 
+    pub fn show_details(&self) {
+        self.leave();
+        self.pending_resume.set(None);
+        self.page.set("detail");
+    }
+
     fn open_title(
         &self,
         movie: Movie,
@@ -270,7 +276,7 @@ impl Controller {
         self.loading.set(false);
         self.discovering.set(false);
         self.tab.set("episodes");
-        self.page.set("detail");
+        self.page.set(if autoplay { "play-loading" } else { "detail" });
         self.last_index.set(None);
         self.switch_from.set(None);
         self.tried.set(Vec::new());
@@ -360,7 +366,7 @@ impl Controller {
     }
 
     fn try_initial_fallback(&self) -> bool {
-        if self.page.get_untracked() != "detail" || !self.autoplay.get_untracked() { return false; }
+        if self.page.get_untracked() != "play-loading" || !self.autoplay.get_untracked() { return false; }
         let info = self.info.get_untracked();
         let index = self.pending_resume.get_untracked()
             .map_or(0, |record| (record.index as usize).saturating_sub(1));
@@ -416,7 +422,7 @@ impl Controller {
             // A source switch started from the player must land while the
             // player is still the page on screen.
             if this.request.get() != request
-                || (this.page.get() != "detail" && this.page.get() != "play")
+                || !matches!(this.page.get(), "detail" | "play-loading" | "play")
                 || this.server.get() != request_server || this.token.get().is_empty()
                 || this.username.get() != request_username { return; }
             this.loading.set(false);
@@ -501,7 +507,7 @@ impl Controller {
                         }
                         this.pending_resume.set((record.play_time.is_finite() && record.play_time >= 0.0).then_some(record));
                         this.start_episode(index, this.autoplay.get_untracked());
-                    } else if this.autoplay.get_untracked() && this.page.get_untracked() == "detail" {
+                    } else if this.autoplay.get_untracked() && this.page.get_untracked() == "play-loading" {
                         if this.info.get_untracked().episodes.is_empty() {
                             this.error.set("当前片源没有可播放的集数，请换源".to_owned());
                         } else {

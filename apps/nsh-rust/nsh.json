@@ -1,8 +1,8 @@
 {
   "name": "MoonTVPlus Rust",
   "id": "com.moontvplus.phone",
-  "version": "1.9.41",
-  "build": 51,
+  "version": "1.9.42",
+  "build": 52,
   "icon": "../../public/logo.png",
   "rust": ".",
   "root": "App",

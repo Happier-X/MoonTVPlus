@@ -217,7 +217,8 @@ fn query_value(path: &str, key: &str) -> Option<String> {
 
 fn fetch_playlist(original: &str, config: &ProxyConfig) -> std::io::Result<(u16, String, Vec<u8>)> {
     if is_site_url(original, &config.site)
-        && url::Url::parse(original).is_ok_and(|url| url.path() == "/api/web-live/proxy/proxy.m3u8"
+        && url::Url::parse(original).is_ok_and(|url| matches!(url.path(),
+            "/api/proxy-m3u8" | "/api/proxy/vod/m3u8" | "/api/web-live/proxy/proxy.m3u8")
             || (url.path().starts_with("/api/offline-download/local/") && url.path().ends_with("/playlist.m3u8")))
     {
         let (status, content_type, _, body) = fetch(original, config, None)?;

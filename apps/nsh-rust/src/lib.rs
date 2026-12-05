@@ -1595,7 +1595,7 @@ pub fn App() -> impl IntoElement {
                 }
                 // The playback modal handles Back and saves progress itself.
                 "home" | "login" | "play" => return false,
-                "detail" => { detail_back(); return true; }
+                "detail" | "play-loading" => { detail_back(); return true; }
                 "search" => search_origin.get_untracked(),
                 "me" => account_origin.get_untracked(),
                 "notifications" => notification_origin.get_untracked(),
@@ -1627,7 +1627,7 @@ pub fn App() -> impl IntoElement {
                         let page = page.clone();
                         // The player is its own full-screen window: no top bar
                         // may take room from the picture.
-                        move || !matches!(page.get(), "login" | "search" | "detail" | "play")
+                        move || !matches!(page.get(), "login" | "search" | "detail" | "play-loading" | "play")
                     },
                     {
                         let scale = scale.clone();
@@ -1961,6 +1961,40 @@ pub fn App() -> impl IntoElement {
                         let scale = scale.clone();
                         let back = detail_back.clone();
                         move || detail::view_detail(details.clone(), back.clone(), port.get(), site.get(), scale.get())
+                    },
+                ))
+                .child(when(
+                    { let page = page.clone(); move || page.get() == "play-loading" },
+                    {
+                        let details = details.clone();
+                        let back = detail_back.clone();
+                        move || {
+                            let status = details.clone();
+                            let failure = details.clone();
+                            let show = details.clone();
+                            view().flex_1().w_full().flex_col().bg(rgba(0x000000FF))
+                                .child(view().flex_row().items_center().gap_2().px_3().py_2()
+                                    .child(view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
+                                        .on_press(back.clone())
+                                        .child(image(ICON_BACK).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
+                                    .child(text({ let info = details.info.clone(); move || info.get().title })
+                                        .flex_1().min_w(px(0.0)).number_of_lines(2).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF))))
+                                .child(view().flex_1().items_center().justify_center().gap_3().px_4()
+                                    .child(text(move || {
+                                        if status.discovering.get() { return "正在查找可用片源…".to_owned(); }
+                                        if status.loading.get() { return "正在加载片源…".to_owned(); }
+                                        let source_error = status.source_error.get();
+                                        if !source_error.is_empty() { return source_error; }
+                                        let error = status.error.get();
+                                        if error.is_empty() { "正在准备播放…".to_owned() } else { error }
+                                    }).text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))
+                                    .child(when(move || !failure.loading.get() && !failure.discovering.get()
+                                        && (!failure.error.get().is_empty() || !failure.source_error.get().is_empty()),
+                                        move || primary_button("查看详情", scale.get(), {
+                                            let show = show.clone();
+                                            move || show.show_details()
+                                        }))))
+                        }
                     },
                 ))
                 .child(when(
@@ -2403,7 +2437,7 @@ pub fn App() -> impl IntoElement {
             {
                 let page = page.clone();
                 // Same on the bottom: a playing picture covers the shell.
-                move || !matches!(page.get(), "login" | "detail" | "play")
+                move || !matches!(page.get(), "login" | "detail" | "play-loading" | "play")
             },
             {
                 let page = page.clone();
