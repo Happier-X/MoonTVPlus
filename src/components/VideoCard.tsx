@@ -945,9 +945,9 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
     return (
       <>
         <div
-          className={`group relative w-full rounded-lg bg-transparent transition-all duration-300 ease-in-out hover:scale-[1.05] hover:z-[500] ${
+          className={`group relative w-full bg-transparent transition-transform duration-300 ease-in-out hover:z-[500] ${
             isUpcoming ? 'cursor-default' : 'cursor-pointer'
-          } ${showUpcomingInfo ? 'scale-[1.05] z-[500]' : ''}`}
+          } ${showUpcomingInfo ? '-translate-y-1 z-[500]' : ''}`}
           onClick={handleClick}
           {...longPressProps}
           style={
@@ -991,7 +991,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
         >
           {/* 海报容器：不在外层 overflow-hidden，避免裁切来源数量浮层 */}
           <div
-            className={`relative rounded-lg ${
+            className={`relative ui-poster ${
               origin === 'live'
                 ? 'ring-1 ring-gray-300/80 dark:ring-gray-600/80'
                 : ''
@@ -1011,7 +1011,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
             }}
           >
             {/* 仅图片层做圆角裁剪 */}
-            <div className='absolute inset-0 overflow-hidden rounded-lg'>
+            <div className='absolute inset-0 overflow-hidden rounded-2xl'>
               {/* 骨架屏 */}
               {!isLoading && !isDirectPlaySource && (
                 <ImagePlaceholder
@@ -1033,10 +1033,10 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                   fill
                   className={
                     origin === 'live'
-                      ? 'object-contain'
+                      ? 'object-contain transition-transform duration-500 ease-out group-hover:scale-[1.03]'
                       : orientation === 'horizontal'
-                      ? 'object-cover object-center'
-                      : 'object-cover'
+                      ? 'object-cover object-center transition-transform duration-500 ease-out group-hover:scale-[1.05]'
+                      : 'object-cover transition-transform duration-500 ease-out group-hover:scale-[1.05]'
                   }
                   referrerPolicy='no-referrer'
                   loading='lazy'
@@ -1251,7 +1251,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
             {/* 季度徽章 */}
             {seasonNumber && (
               <div
-                className='absolute top-2 left-2 bg-blue-500/80 text-white text-xs font-medium px-2 py-1 rounded backdrop-blur-sm shadow-sm transition-all duration-300 ease-out group-hover:opacity-90'
+                className='absolute top-2 left-2 bg-blue-500/80 text-white text-xs font-medium px-2.5 py-1 rounded-full backdrop-blur-sm shadow-sm transition-opacity duration-300 ease-out group-hover:opacity-90'
                 style={
                   {
                     WebkitUserSelect: 'none',
@@ -2030,7 +2030,7 @@ const VideoCard = forwardRef<VideoCardHandle, VideoCardProps>(
                   }
                 >
                   <span
-                    className='block text-sm font-semibold truncate text-gray-900 dark:text-gray-100 transition-colors duration-300 ease-in-out group-hover:text-green-600 dark:group-hover:text-green-400 peer'
+                    className='block text-sm font-medium truncate text-gray-700 dark:text-gray-200 transition-colors duration-200 ease-in-out group-hover:text-green-600 dark:group-hover:text-green-400 peer'
                     style={
                       {
                         WebkitUserSelect: 'none',

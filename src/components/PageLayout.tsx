@@ -98,7 +98,7 @@ const PageLayout = ({ children, activePath = '/', hideNavigation = false }: Page
 
             {/* 桌面端顶部按钮 */}
             {!hideNavigation && (
-              <div className='absolute top-2 right-4 z-20 hidden md:flex items-center gap-2'>
+              <div className='absolute top-3 right-6 z-20 hidden md:flex items-center gap-1 rounded-full ui-surface px-1.5 py-1 shadow-sm'>
                 <ThemeToggle />
                 <UserMenu />
                 <UpdateNotification />

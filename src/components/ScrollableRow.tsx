@@ -104,67 +104,47 @@ export default function ScrollableRow({
     >
       <div
         ref={containerRef}
-        className={`flex space-x-2 sm:space-x-4 overflow-x-auto scrollbar-hide py-1 sm:py-2 ${bottomPadding} px-4 sm:px-6`}
+        className={`flex space-x-3 sm:space-x-4 overflow-x-auto scrollbar-hide py-2 sm:py-3 ${bottomPadding} px-1 sm:px-2`}
         onScroll={checkScroll}
       >
         {children}
       </div>
       {showLeftScroll && (
-        <div
-          className={`hidden sm:flex absolute left-0 top-0 bottom-0 w-16 items-center justify-center z-[600] transition-opacity duration-200 ${
-            isHovered ? 'opacity-100' : 'opacity-0'
-          }`}
-          style={{
-            background: 'transparent',
-            pointerEvents: 'none', // 允许点击穿透
-          }}
-        >
+        <>
+          <div className='hidden sm:block ui-row-fade-left' />
           <div
-            className='absolute inset-0 flex items-center justify-center'
-            style={{
-              top: '40%',
-              bottom: '60%',
-              left: '-4.5rem',
-              pointerEvents: 'auto',
-            }}
+            className={`hidden sm:flex absolute left-0 top-1/2 -translate-y-1/2 z-[600] transition-opacity duration-200 ${
+              isHovered ? 'opacity-100' : 'opacity-0'
+            }`}
           >
             <button
               onClick={handleScrollLeftClick}
-              className='w-12 h-12 bg-white/95 rounded-full shadow-lg flex items-center justify-center hover:bg-white border border-gray-200 transition-transform hover:scale-105 dark:bg-gray-800/90 dark:hover:bg-gray-700 dark:border-gray-600'
+              aria-label='向左滚动'
+              className='-ml-3 flex h-9 w-9 items-center justify-center rounded-full ui-surface shadow-md transition-transform hover:scale-105'
             >
-              <ChevronLeft className='w-6 h-6 text-gray-600 dark:text-gray-300' />
+              <ChevronLeft className='h-4 w-4 text-gray-600 dark:text-gray-300' />
             </button>
           </div>
-        </div>
+        </>
       )}
 
       {showRightScroll && (
-        <div
-          className={`hidden sm:flex absolute right-0 top-0 bottom-0 w-16 items-center justify-center z-[600] transition-opacity duration-200 ${
-            isHovered ? 'opacity-100' : 'opacity-0'
-          }`}
-          style={{
-            background: 'transparent',
-            pointerEvents: 'none', // 允许点击穿透
-          }}
-        >
+        <>
+          <div className='hidden sm:block ui-row-fade-right' />
           <div
-            className='absolute inset-0 flex items-center justify-center'
-            style={{
-              top: '40%',
-              bottom: '60%',
-              right: '-4.5rem',
-              pointerEvents: 'auto',
-            }}
+            className={`hidden sm:flex absolute right-0 top-1/2 -translate-y-1/2 z-[600] transition-opacity duration-200 ${
+              isHovered ? 'opacity-100' : 'opacity-0'
+            }`}
           >
             <button
               onClick={handleScrollRightClick}
-              className='w-12 h-12 bg-white/95 rounded-full shadow-lg flex items-center justify-center hover:bg-white border border-gray-200 transition-transform hover:scale-105 dark:bg-gray-800/90 dark:hover:bg-gray-700 dark:border-gray-600'
+              aria-label='向右滚动'
+              className='-mr-3 flex h-9 w-9 items-center justify-center rounded-full ui-surface shadow-md transition-transform hover:scale-105'
             >
-              <ChevronRight className='w-6 h-6 text-gray-600 dark:text-gray-300' />
+              <ChevronRight className='h-4 w-4 text-gray-600 dark:text-gray-300' />
             </button>
           </div>
-        </div>
+        </>
       )}
     </div>
   );

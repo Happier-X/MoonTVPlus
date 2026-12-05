@@ -1246,3 +1246,123 @@ html[data-loading-style='grid'] .mtv-err-box {
 .mtv-rate .mtv-rate-disc {
   display: none !important;
 }
+
+/* ===================== 网页端统一视觉变量 =====================
+   只定义取值的单一来源，组件里不再各写各的圆角/阴影/页边距。
+   后台自定义主题仍可覆盖同名变量。 */
+:root {
+  --ui-radius-card: 16px;
+  --ui-radius-control: 999px;
+  --ui-page-x: 1rem;
+  --ui-page-max: 1440px;
+  --ui-card-border: rgba(15, 23, 42, 0.06);
+  --ui-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 24px -12px rgba(15, 23, 42, 0.12);
+  --ui-card-shadow-hover: 0 4px 10px -2px rgba(15, 23, 42, 0.08),
+    0 18px 40px -16px rgba(15, 23, 42, 0.24);
+  --ui-surface: rgba(255, 255, 255, 0.86);
+  --ui-surface-border: rgba(15, 23, 42, 0.08);
+  --ui-ring: rgba(39, 174, 96, 0.35);
+  --ui-fade: rgba(248, 249, 250, 1);
+}
+
+.dark {
+  --ui-card-border: rgba(255, 255, 255, 0.06);
+  --ui-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.4),
+    0 8px 24px -12px rgba(0, 0, 0, 0.6);
+  --ui-card-shadow-hover: 0 4px 10px -2px rgba(0, 0, 0, 0.5),
+    0 18px 40px -16px rgba(0, 0, 0, 0.8);
+  --ui-surface: rgba(24, 24, 24, 0.82);
+  --ui-surface-border: rgba(255, 255, 255, 0.08);
+  --ui-ring: rgba(82, 199, 122, 0.4);
+  --ui-fade: rgba(18, 18, 18, 1);
+}
+
+@media (min-width: 640px) {
+  :root {
+    --ui-page-x: 2.5rem;
+  }
+}
+
+@layer components {
+  /* 统一的页面容器：左右留白与最大宽度只在这里定义 */
+  .ui-page {
+    width: 100%;
+    max-width: var(--ui-page-max);
+    margin-left: auto;
+    margin-right: auto;
+    padding-left: var(--ui-page-x);
+    padding-right: var(--ui-page-x);
+  }
+
+  /* 玻璃态面板：侧边栏浮层、顶部工具条、筛选面板共用 */
+  .ui-surface {
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-surface-border);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+  }
+
+  /* 描边胶囊按钮：首页入口、筛选开关等次级操作共用 */
+  .ui-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    height: 2.25rem;
+    padding: 0 0.875rem;
+    border-radius: var(--ui-radius-control);
+    border: 1px solid var(--ui-surface-border);
+    background: var(--ui-surface);
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    transition: background-color 200ms ease, border-color 200ms ease,
+      color 200ms ease, box-shadow 200ms ease;
+  }
+
+  .ui-pill:hover {
+    border-color: var(--ui-ring);
+    box-shadow: 0 0 0 3px var(--ui-ring);
+  }
+
+  /* 海报卡片：hover 只做轻微上浮与阴影，不放大外框 */
+  .ui-poster {
+    border-radius: var(--ui-radius-card);
+    box-shadow: var(--ui-card-shadow);
+    transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @media (hover: hover) {
+    .ui-poster:hover {
+      transform: translateY(-4px);
+      box-shadow: var(--ui-card-shadow-hover);
+    }
+  }
+
+  /* 横向列表两侧的渐隐遮罩 */
+  .ui-row-fade-left,
+  .ui-row-fade-right {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 4rem;
+    pointer-events: none;
+    z-index: 20;
+  }
+
+  .ui-row-fade-left {
+    left: 0;
+    background: linear-gradient(
+      to right,
+      var(--ui-fade) 0%,
+      transparent 100%
+    );
+  }
+
+  .ui-row-fade-right {
+    right: 0;
+    background: linear-gradient(to left, var(--ui-fade) 0%, transparent 100%);
+  }
+}

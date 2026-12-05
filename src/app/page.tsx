@@ -384,12 +384,12 @@ function HomeClient() {
         return (
           <section key='hotMovies' className='mb-8'>
             <div className='mb-4 flex items-center justify-between'>
-              <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+              <h2 className='text-lg sm:text-xl font-semibold tracking-tight text-gray-900 dark:text-gray-100'>
                 热门电影
               </h2>
               <Link
                 href='/douban?type=movie'
-                className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                className='group flex items-center gap-0.5 rounded-full px-2.5 py-1 text-sm text-gray-500 transition-colors hover:bg-gray-500/10 hover:text-green-600 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-green-400'
               >
                 查看更多
                 <ChevronRight className='w-4 h-4 ml-1' />
@@ -402,7 +402,7 @@ function HomeClient() {
                       key={index}
                       className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
                     >
-                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-lg animate-pulse mb-2' />
+                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-2xl animate-pulse mb-2' />
                       <div className='h-4 bg-gray-200 dark:bg-gray-700 rounded animate-pulse w-3/4' />
                     </div>
                   ))
@@ -432,12 +432,12 @@ function HomeClient() {
         return (
           <section key='hotDuanju' className='mb-8'>
             <div className='mb-4 flex items-center justify-between'>
-              <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+              <h2 className='text-lg sm:text-xl font-semibold tracking-tight text-gray-900 dark:text-gray-100'>
                 热播短剧
               </h2>
               <Link
                 href='/duanju'
-                className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                className='group flex items-center gap-0.5 rounded-full px-2.5 py-1 text-sm text-gray-500 transition-colors hover:bg-gray-500/10 hover:text-green-600 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-green-400'
               >
                 查看更多
                 <ChevronRight className='w-4 h-4 ml-1' />
@@ -450,7 +450,7 @@ function HomeClient() {
                       key={index}
                       className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
                     >
-                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-lg animate-pulse mb-2' />
+                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-2xl animate-pulse mb-2' />
                       <div className='h-4 bg-gray-200 dark:bg-gray-700 rounded animate-pulse w-3/4' />
                     </div>
                   ))
@@ -487,12 +487,12 @@ function HomeClient() {
         return (
           <section key='bangumiCalendar' className='mb-8'>
             <div className='mb-4 flex items-center justify-between'>
-              <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+              <h2 className='text-lg sm:text-xl font-semibold tracking-tight text-gray-900 dark:text-gray-100'>
                 新番放送
               </h2>
               <Link
                 href='/douban?type=anime'
-                className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                className='group flex items-center gap-0.5 rounded-full px-2.5 py-1 text-sm text-gray-500 transition-colors hover:bg-gray-500/10 hover:text-green-600 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-green-400'
               >
                 查看更多
                 <ChevronRight className='w-4 h-4 ml-1' />
@@ -505,7 +505,7 @@ function HomeClient() {
                       key={index}
                       className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
                     >
-                      <div className='relative aspect-[2/3] w-full overflow-hidden rounded-lg bg-gray-200 animate-pulse dark:bg-gray-800'>
+                      <div className='relative aspect-[2/3] w-full overflow-hidden rounded-2xl bg-gray-200 animate-pulse dark:bg-gray-800'>
                         <div className='absolute inset-0 bg-gray-300 dark:bg-gray-700'></div>
                       </div>
                       <div className='mt-2 h-4 bg-gray-200 rounded animate-pulse dark:bg-gray-800'></div>
@@ -560,12 +560,12 @@ function HomeClient() {
         return (
           <section key='hotTvShows' className='mb-8'>
             <div className='mb-4 flex items-center justify-between'>
-              <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+              <h2 className='text-lg sm:text-xl font-semibold tracking-tight text-gray-900 dark:text-gray-100'>
                 热门剧集
               </h2>
               <Link
                 href='/douban?type=tv'
-                className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                className='group flex items-center gap-0.5 rounded-full px-2.5 py-1 text-sm text-gray-500 transition-colors hover:bg-gray-500/10 hover:text-green-600 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-green-400'
               >
                 查看更多
                 <ChevronRight className='w-4 h-4 ml-1' />
@@ -578,7 +578,7 @@ function HomeClient() {
                       key={index}
                       className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
                     >
-                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-lg animate-pulse mb-2' />
+                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-2xl animate-pulse mb-2' />
                       <div className='h-4 bg-gray-200 dark:bg-gray-700 rounded animate-pulse w-3/4' />
                     </div>
                   ))
@@ -607,12 +607,12 @@ function HomeClient() {
         return (
           <section key='hotVarietyShows' className='mb-8'>
             <div className='mb-4 flex items-center justify-between'>
-              <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+              <h2 className='text-lg sm:text-xl font-semibold tracking-tight text-gray-900 dark:text-gray-100'>
                 热门综艺
               </h2>
               <Link
                 href='/douban?type=show'
-                className='flex items-center text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                className='group flex items-center gap-0.5 rounded-full px-2.5 py-1 text-sm text-gray-500 transition-colors hover:bg-gray-500/10 hover:text-green-600 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-green-400'
               >
                 查看更多
                 <ChevronRight className='w-4 h-4 ml-1' />
@@ -625,7 +625,7 @@ function HomeClient() {
                       key={index}
                       className='min-w-[96px] w-24 sm:min-w-[180px] sm:w-44'
                     >
-                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-lg animate-pulse mb-2' />
+                      <div className='aspect-[2/3] bg-gray-200 dark:bg-gray-700 rounded-2xl animate-pulse mb-2' />
                       <div className='h-4 bg-gray-200 dark:bg-gray-700 rounded animate-pulse w-3/4' />
                     </div>
                   ))
@@ -657,7 +657,7 @@ function HomeClient() {
         return (
           <section key='upcomingContent' className='mb-8'>
             <div className='mb-4 flex items-center justify-between'>
-              <h2 className='text-xl font-bold text-gray-800 dark:text-gray-200'>
+              <h2 className='text-lg sm:text-xl font-semibold tracking-tight text-gray-900 dark:text-gray-100'>
                 即将上映
               </h2>
             </div>
@@ -698,30 +698,30 @@ function HomeClient() {
       <FireworksCanvas />
       {/* 桌面端为主题和账号入口留出紧凑顶栏，移动端沿用固定页头。 */}
       <div className='px-2 sm:px-10 pt-3 md:pt-16 pb-4 sm:pb-8 overflow-visible'>
-        <div className='max-w-[95%] mx-auto'>
+        <div className='ui-page'>
           {/* 首页内容 */}
           <>
             {/* 源站寻片和AI问片入口 */}
-            <div className='flex items-center justify-end gap-2 mb-4'>
+            <div className='flex items-center justify-end gap-2 mb-6'>
               <button
                 onClick={handleDirectPlay}
-                className='p-1.5 rounded-lg text-blue-500 hover:text-blue-600 transition-colors'
+                className='ui-pill text-gray-600 hover:text-green-600 dark:text-gray-300 dark:hover:text-green-400'
                 title='直链播放'
               >
-                <LinkIcon size={18} />
+                <LinkIcon size={16} />
+                <span>直链播放</span>
               </button>
-
-              
 
               {/* 源站寻片入口 */}
               {sourceSearchEnabled && (
                 <Link href='/source-search'>
-                  <button
-                    className='p-2 rounded-lg text-blue-500 hover:text-blue-600 transition-colors'
+                  <span
+                    className='ui-pill text-gray-600 hover:text-green-600 dark:text-gray-300 dark:hover:text-green-400'
                     title='源站寻片'
                   >
-                    <ListVideo size={20} />
-                  </button>
+                    <ListVideo size={16} />
+                    <span>源站寻片</span>
+                  </span>
                 </Link>
               )}
 
@@ -729,10 +729,11 @@ function HomeClient() {
               {aiEnabled && (
                 <button
                   onClick={() => setShowAIChat(true)}
-                  className='p-2 rounded-lg text-purple-500 hover:text-purple-600 transition-colors'
+                  className='ui-pill text-gray-600 hover:text-green-600 dark:text-gray-300 dark:hover:text-green-400'
                   title='AI问片'
                 >
-                  <Bot size={20} />
+                  <Bot size={16} />
+                  <span>AI 问片</span>
                 </button>
               )}
             </div>

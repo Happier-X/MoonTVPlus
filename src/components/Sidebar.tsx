@@ -243,7 +243,7 @@ const Sidebar = ({ onToggle, activePath = '/' }: SidebarProps) => {
       <div className='hidden md:flex'>
         <aside
           data-sidebar
-          className={`fixed top-0 left-0 h-screen bg-white/40 backdrop-blur-xl transition-all duration-300 border-r border-gray-200/50 z-10 shadow-lg dark:bg-gray-900/70 dark:border-gray-700/50 ${isCollapsed ? 'w-16' : 'w-64'
+          className={`fixed top-0 left-0 h-screen ui-surface border-y-0 border-l-0 transition-all duration-300 z-10 ${isCollapsed ? 'w-16' : 'w-64'
             }`}
           style={{
             backdropFilter: 'blur(20px)',
@@ -280,11 +280,11 @@ const Sidebar = ({ onToggle, activePath = '/' }: SidebarProps) => {
                   e.currentTarget.blur();
                 }}
                 data-active={active === '/'}
-                className={`group flex items-center rounded-lg px-2 py-2 pl-4 text-gray-700 hover:bg-gray-100/30 hover:text-green-600 data-[active=true]:bg-green-500/20 data-[active=true]:text-green-700 font-medium transition-colors duration-200 min-h-[40px] dark:text-gray-300 dark:hover:text-green-400 dark:data-[active=true]:bg-green-500/10 dark:data-[active=true]:text-green-400 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
-                  } gap-3 justify-start`}
+                className={`group relative flex items-center justify-start gap-3 rounded-xl px-2 py-2 pl-4 min-h-[40px] text-sm font-medium text-gray-600 transition-all duration-200 hover:bg-gray-500/10 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-gray-100 data-[active=true]:bg-green-600 data-[active=true]:text-white data-[active=true]:shadow-sm before:absolute before:left-0 before:top-1/2 before:h-5 before:w-1 before:-translate-y-1/2 before:rounded-r-full before:bg-green-600 before:opacity-0 before:transition-opacity data-[active=true]:before:opacity-100 dark:data-[active=true]:bg-green-600 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
+                  }`}
               >
-                <div className='w-4 h-4 flex items-center justify-center'>
-                  <Home className='h-4 w-4 text-gray-500 group-hover:text-green-600 data-[active=true]:text-green-700 dark:text-gray-400 dark:group-hover:text-green-400 dark:data-[active=true]:text-green-400' />
+                <div className='w-4 h-4 flex items-center justify-center shrink-0'>
+                  <Home className='h-4 w-4 text-gray-400 transition-colors group-hover:text-gray-700 group-data-[active=true]:text-white dark:text-gray-500 dark:group-hover:text-gray-200' />
                 </div>
                 {!isCollapsed && (
                   <span className='whitespace-nowrap transition-opacity duration-200 opacity-100'>
@@ -295,11 +295,11 @@ const Sidebar = ({ onToggle, activePath = '/' }: SidebarProps) => {
               <Link
                 href={searchHref}
                 data-active={active === searchHref}
-                className={`group flex items-center rounded-lg px-2 py-2 pl-4 text-gray-700 hover:bg-gray-100/30 hover:text-green-600 data-[active=true]:bg-green-500/20 data-[active=true]:text-green-700 font-medium transition-colors duration-200 min-h-[40px] dark:text-gray-300 dark:hover:text-green-400 dark:data-[active=true]:bg-green-500/10 dark:data-[active=true]:text-green-400 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
-                  } gap-3 justify-start`}
+                className={`group relative flex items-center justify-start gap-3 rounded-xl px-2 py-2 pl-4 min-h-[40px] text-sm font-medium text-gray-600 transition-all duration-200 hover:bg-gray-500/10 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-gray-100 data-[active=true]:bg-green-600 data-[active=true]:text-white data-[active=true]:shadow-sm before:absolute before:left-0 before:top-1/2 before:h-5 before:w-1 before:-translate-y-1/2 before:rounded-r-full before:bg-green-600 before:opacity-0 before:transition-opacity data-[active=true]:before:opacity-100 dark:data-[active=true]:bg-green-600 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
+                  }`}
               >
-                <div className='w-4 h-4 flex items-center justify-center'>
-                  <Search className='h-4 w-4 text-gray-500 group-hover:text-green-600 data-[active=true]:text-green-700 dark:text-gray-400 dark:group-hover:text-green-400 dark:data-[active=true]:text-green-400' />
+                <div className='w-4 h-4 flex items-center justify-center shrink-0'>
+                  <Search className='h-4 w-4 text-gray-400 transition-colors group-hover:text-gray-700 group-data-[active=true]:text-white dark:text-gray-500 dark:group-hover:text-gray-200' />
                 </div>
                 {!isCollapsed && (
                   <span className='whitespace-nowrap transition-opacity duration-200 opacity-100'>
@@ -336,11 +336,11 @@ const Sidebar = ({ onToggle, activePath = '/' }: SidebarProps) => {
                       key={item.label}
                       href={item.href}
                       data-active={isActive}
-                      className={`group flex items-center rounded-lg px-2 py-2 pl-4 text-sm text-gray-700 hover:bg-gray-100/30 hover:text-green-600 data-[active=true]:bg-green-500/20 data-[active=true]:text-green-700 transition-colors duration-200 min-h-[40px] dark:text-gray-300 dark:hover:text-green-400 dark:data-[active=true]:bg-green-500/10 dark:data-[active=true]:text-green-400 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
-                        } gap-3 justify-start`}
+                      className={`group relative flex items-center justify-start gap-3 rounded-xl px-2 py-2 pl-4 min-h-[40px] text-sm font-medium text-gray-600 transition-all duration-200 hover:bg-gray-500/10 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-white/5 dark:hover:text-gray-100 data-[active=true]:bg-green-600 data-[active=true]:text-white data-[active=true]:shadow-sm before:absolute before:left-0 before:top-1/2 before:h-5 before:w-1 before:-translate-y-1/2 before:rounded-r-full before:bg-green-600 before:opacity-0 before:transition-opacity data-[active=true]:before:opacity-100 dark:data-[active=true]:bg-green-600 ${isCollapsed ? 'w-full max-w-none mx-0' : 'mx-0'
+                        }`}
                     >
-                      <div className='w-4 h-4 flex items-center justify-center'>
-                        <Icon className='h-4 w-4 text-gray-500 group-hover:text-green-600 data-[active=true]:text-green-700 dark:text-gray-400 dark:group-hover:text-green-400 dark:data-[active=true]:text-green-400' />
+                      <div className='w-4 h-4 flex items-center justify-center shrink-0'>
+                        <Icon className='h-4 w-4 text-gray-400 transition-colors group-hover:text-gray-700 group-data-[active=true]:text-white dark:text-gray-500 dark:group-hover:text-gray-200' />
                       </div>
                       {!isCollapsed && (
                         <span className='whitespace-nowrap transition-opacity duration-200 opacity-100'>
