@@ -84,6 +84,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         record.play_time.min(record.total_time)
     } else { record.play_time }).unwrap_or(0.0);
     let position = signal(initial_position);
+    // The last position native playback actually reported. A media error can
+    // leave the player reporting 0; retries and record writes must fall back
+    // to this instead of overwriting a real record with the start of the episode.
+    let last_valid_position = signal(initial_position);
     let cast_visible = signal(false);
     let cast_checkpoint = signal(None::<(u64, f64)>);
     let duration = signal(initial_total);
@@ -152,21 +156,67 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         }
     }
     let error = signal(String::new());
+    // Set only by a native media error. Progress events from a failed player
+    // are ignored until a new media generation reports LOAD.
+    let media_failed = signal(false);
     let qualities = signal(Vec::<String>::new());
     let quality = signal(0_usize);
     let bar_width = signal(0.0_f32);
-    let controls_height = signal(72.0_f32);
+    let controls_height = signal(80.0_f32);
     let bar_start = signal(None::<f32>);
     let seek_target = signal(if initial_position > 0.0 { Some(initial_position) } else { None::<f64> });
     // Target remains pending until native progress confirms the seek.
     let seek_issued = signal(false);
     let manual_seek = signal(false);
+    // An explicit seek to the start must not be mistaken for a failed player's
+    // transient 0 when the record is written.
+    let seek_to_start = signal(false);
     let restore_pending = signal(!standalone_mode && initial.resume.is_none());
     let restore_failed = signal(false);
     let seek_generation = signal(0_u64);
     let restart_attempt = signal(0_u64);
     let record_retry = signal(0_u64);
     let record_failed = signal(false);
+    // A source switch carries the last position in Selection::resume; apply it
+    // before the new media prepares so the switch resumes instead of starting
+    // over. Episode changes keep their own local-progress path.
+    {
+        let change = selection.clone();
+        let position = position.clone();
+        let duration = duration.clone();
+        let target = seek_target.clone();
+        let issued = seek_issued.clone();
+        let loaded = loaded.clone();
+        let error = error.clone();
+        let restart = restart_attempt.clone();
+        let last_valid = last_valid_position.clone();
+        let manual = manual_seek.clone();
+        let start = seek_to_start.clone();
+        let failed = restore_failed.clone();
+        let previous = std::cell::RefCell::new(format!("{}+{}", initial.info.source, initial.info.id));
+        effect(move || {
+            let selected = change.get();
+            let key = format!("{}+{}", selected.info.source, selected.info.id);
+            if *previous.borrow() == key { return; }
+            *previous.borrow_mut() = key.clone();
+            let resume = selected.resume.as_ref().filter(|record| {
+                record.key == key && record.index == (selected.index + 1) as f64
+                    && record.play_time.is_finite() && record.total_time.is_finite()
+            }).map(|record| (record.play_time.max(0.0), record.total_time.max(0.0)));
+            let (at, total) = resume.unwrap_or((0.0, 0.0));
+            position.set(at);
+            duration.set(total);
+            last_valid.set(at);
+            target.set(Some(at));
+            issued.set(false);
+            loaded.set(false);
+            manual.set(false);
+            start.set(false);
+            failed.set(false);
+            error.set(String::new());
+            restart.set(restart.get_untracked() + 1);
+        });
+    }
     // Each target change owns a deadline; obsolete deadlines cannot fail a newer seek.
     effect({
         let target = seek_target.clone(); let error = error.clone();
@@ -208,6 +258,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let resume_token = token.clone();
     let resume_duration = duration.clone();
     let resume_position = position.clone();
+    let resume_last_valid = last_valid_position.clone();
     let resume_target = seek_target.clone();
     let resume_loaded = loaded.clone();
     let resume_instance = current_instance.clone();
@@ -225,6 +276,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let token = resume_token.get();
         let resume_duration = resume_duration.clone();
         let resume_position = resume_position.clone();
+        let resume_last_valid = resume_last_valid.clone();
         let resume_target = resume_target.clone();
         let resume_loaded = resume_loaded.clone();
         let resume_index = selected.index + 1;
@@ -259,6 +311,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             // Retain the last known total while the native player prepares.
                             resume_duration.set(total);
                             resume_position.set(watched);
+                            resume_last_valid.set(watched);
                             resume_target.set(Some(watched));
                             if resume_loaded.get() { active_handle.get().seek(watched); seek_issued.set(true); }
                         }
@@ -347,10 +400,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let save_token = token.clone();
     let save_loaded = loaded.clone();
     let save_target = seek_target.clone();
+    let save_last_valid = last_valid_position.clone();
+    let save_seek_to_start = seek_to_start.clone();
     let last_saved = std::sync::Arc::new(std::sync::Mutex::new(0.0_f64));
     let save_progress = {
         let current_instance = current_instance.clone();
         let last_saved = last_saved.clone();
+        let last_valid = save_last_valid.clone();
+        let seek_to_start = save_seek_to_start.clone();
         let notice = save_notice.clone();
         let snapshot = last_save.clone();
         move |force: bool| {
@@ -365,8 +422,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         if restore_pending.get() || !save_loaded.get() || source_busy.get() { return; }
         // A seek that is not confirmed yet means the user asked for that spot:
         // save where they are going, not where the picture still is.
-        let position = save_target.get().unwrap_or_else(|| save_position.get());
-        if position <= 0.5 { return; }
+        let target = save_target.get();
+        let mut position = target.unwrap_or_else(|| save_position.get());
+        // A failed player can report 0 (or a second or two) while the real
+        // position is much further in. Never let that overwrite the last good
+        // position; an explicit seek to 0 is left to the seek path, which does
+        // not write a record.
+        if position <= 1.0 && target != Some(0.0) && !seek_to_start.get_untracked() {
+            let last = last_valid.get_untracked();
+            if last > 1.0 { position = last; }
+        }
+        if position <= 1.0 { return; }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|value| value.as_secs_f64()).unwrap_or(0.0);
             let mut last = last_saved.lock().unwrap_or_else(|error| error.into_inner());
@@ -388,6 +454,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         .unwrap_or(0.0)
                 }
             };
+            if duration > 0.0 && position > duration {
+                position = (duration - 0.5).max(0.0);
+            }
+            if position <= 1.0 { return; }
             snapshot.set(Some((selected.clone(), position, duration)));
             save_play_record(&save_server.get(), &save_token.get(), &selected, position, duration, notice.clone());
             // Per-episode local progress, as the web keeps before a switch.
@@ -401,10 +471,15 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
 
     let source_checkpoint = move || {
         let selected = selection.get_untracked();
+        let last = last_valid_position.get_untracked();
+        let start = seek_to_start.get_untracked();
         let time = seek_target.get_untracked().or_else(|| {
             cast_checkpoint.get_untracked().filter(|(attempt, _)| *attempt == restart_attempt.get_untracked())
                 .map(|(_, checkpoint)| checkpoint)
-        }).unwrap_or_else(|| position.get_untracked());
+        }).unwrap_or_else(|| {
+            let current = position.get_untracked();
+            if current <= 1.0 && last > 1.0 && !start { last } else { current }
+        });
         let total = duration.get_untracked();
         store_episode_progress(&selected.info, selected.index, time, total);
         (time, total)
@@ -481,6 +556,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let switch_save = save_progress.clone();
     let switch_position = position.clone();
     let switch_duration = duration.clone();
+    let switch_last_valid = last_valid_position.clone();
+    let switch_seek_to_start = seek_to_start.clone();
     let switch_target = seek_target.clone();
     let switch_issued = seek_issued.clone();
     let switch_loaded = loaded.clone();
@@ -489,6 +566,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let switch_error = error.clone();
     let switch_manual = manual_seek.clone();
     let switch_restart = restart_attempt.clone();
+    let switch_media_failed = media_failed.clone();
     let switch_paused = paused.clone();
     let switch_intro_done = intro_skipped.clone();
     let switch_outro_done = outro_skipped.clone();
@@ -512,24 +590,37 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         // Keep the outgoing episode's record and local position first. A
         // failed local write must not block the switch, but it is kept for retry.
         switch_save(true);
-        let outgoing_position = switch_position.get();
+        let outgoing_position = switch_target.get().unwrap_or_else(|| {
+            let current = switch_position.get();
+            if current <= 1.0 && !switch_seek_to_start.get_untracked() {
+                switch_last_valid.get_untracked()
+            } else {
+                current
+            }
+        });
         let outgoing_duration = switch_duration.get();
-        switch_snapshot.set(Some((selected.clone(), outgoing_position, outgoing_duration)));
+        if outgoing_position > 1.0 {
+            switch_snapshot.set(Some((selected.clone(), outgoing_position, outgoing_duration)));
+        }
         if !store_episode_progress(&info, selected.index, outgoing_position, outgoing_duration) {
             switch_notice.set("上一集本机进度未保存，可重试".to_owned());
         } else if switch_notice.get().starts_with("上一集") {
             switch_notice.set(String::new());
         }
         let local = load_episode_progress(&info, target_index);
-        switch_position.set(local.map(|(position, _)| position).unwrap_or(0.0));
+        let local_position = local.map(|(position, _)| position).unwrap_or(0.0);
+        switch_position.set(local_position);
         switch_duration.set(local.map(|(_, duration)| duration).unwrap_or(0.0));
+        switch_last_valid.set(local_position);
         switch_target.set(local.map(|(position, _)| position));
         switch_issued.set(false);
         switch_loaded.set(false);
         switch_pending.set(true);
         switch_failed.set(false);
         switch_manual.set(false);
+        switch_seek_to_start.set(false);
         switch_error.set(String::new());
+        switch_media_failed.set(false);
         switch_paused.set(false);
         switch_intro_done.set(false);
         switch_outro_done.set(false);
@@ -561,6 +652,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let generation = hide_generation.clone();
         let paused = paused.clone();
         let panel = panel.clone();
+        let playback_error = error.clone();
         move || {
             controls.set(true);
             let current = generation.get() + 1;
@@ -569,11 +661,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let generation = generation.clone();
             let paused = paused.clone();
             let panel = panel.clone();
+            let playback_error = playback_error.clone();
             let task = spawn(async move {
                 timer(Duration::from_secs(3)).await;
                 // A newer touch owns the next deadline; a paused player and an
-                // open panel keep the controls where the user put them.
+                // open panel keep the controls where the user put them. An
+                // error layer must outlive the auto-hide timer.
                 if generation.get() == current && !paused.get() && !dragging.get()
+                    && playback_error.get_untracked().is_empty()
                     && !source_busy.get_untracked() && panel.get().is_empty() {
                     controls.set(false);
                 }
@@ -581,12 +676,28 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             std::mem::forget(task);
         }
     };
+    let has_other_source = {
+        let sources = sources.clone();
+        let selection = selection.clone();
+        move || {
+            let selected = selection.get();
+            sources.sources.get().iter().any(|item| {
+                item.source != selected.info.source || item.id != selected.info.id
+            })
+        }
+    };
     let open_sources = {
         let room = room.clone();
         let sources = sources.clone();
         let poke = poke.clone();
+        let flash = flash.clone();
+        let has_other = has_other_source.clone();
         move || {
             if room.is_member() || sources.source_trial() { return; }
+            if !has_other() {
+                flash("暂无其他片源".to_string());
+                return;
+            }
             cast_visible.set(false);
             panel.set("sources");
             poke();
@@ -597,6 +708,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let poke = poke.clone();
         let panel = panel.clone();
         let sources = sources.clone();
+        let playback_error = error.clone();
         move || {
             if panel.get() == "sources" {
                 sources.cancel_source();
@@ -606,7 +718,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 panel.set("");
                 poke();
             } else if controls.get() {
-                controls.set(false);
+                if playback_error.get_untracked().is_empty() { controls.set(false); }
             } else {
                 poke();
             }
@@ -630,6 +742,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let panel = panel.clone();
             let poke = poke.clone();
             let sources = sources.clone();
+            let playback_error = error.clone();
             move || {
                 if sources.reject_source("已取消换源") { return; }
                 if panel.get() == "sources" {
@@ -639,7 +752,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 } else if matches!(panel.get(), "danmaku" | "episodes") {
                     panel.set("");
                     poke();
-                } else if controls.get() {
+                } else if controls.get() && playback_error.get_untracked().is_empty() {
                     controls.set(false);
                 } else if landscape.get() {
                     // Back out of full screen before leaving the episode.
@@ -670,7 +783,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 .child(super::keep_awake::element())
                 .child(super::orientation::element(landscape.clone()))
                 // The stage: the picture and its controls. Full screen takes
-                // all of it; the mobile web player uses a 300-point stage.
+                // all of it; in portrait a 16:9 picture leaves the details
+                // room without a black band between them.
                 .child(view().relative().w_full().overflow_hidden()
                     .h({
                         let page = page_size.clone();
@@ -679,9 +793,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             if landscape.get() {
                                 relative(1.0)
                             } else {
-                                let (_, height) = page.get();
-                                if height > 1.0 {
-                                    relative((300.0 / height).min(1.0))
+                                let (width, height) = page.get();
+                                if height > 1.0 && width > 1.0 {
+                                    relative((width * 9.0 / 16.0 / height).min(1.0))
                                 } else {
                                     relative(0.3)
                                 }
@@ -693,6 +807,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let sources = sources.clone();
             let room = room.clone();
             let cast_in_flight = cast_starting.clone();
+            let on_load_poke = poke.clone();
             move |attempt: ReadSignal<u64>, _| {
             let generation = attempt.get();
             let trial = sources.clone();
@@ -729,10 +844,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             .volume(volume.clone())
             .element_ref(&ref_handle)
             .on_load({ let valid = valid.clone(); let seek_issued = seek_issued.clone(); let duration = duration.clone(); let loaded = loaded.clone(); let target = seek_target.clone(); let handle = ref_handle.clone();
+                let media_failed = media_failed.clone(); let last_valid = last_valid_position.clone();
+                let poke = on_load_poke.clone();
                 move |info: &nsh_core::element::VideoInfo| {
                     if !valid() || (load_room.is_member() && confirmed.reject_source("房员不能切换片源")) { return; }
                     let total = info.duration as f64;
                     if total.is_finite() && total > 0.0 { duration.set(total); }
+                    if media_failed.get_untracked() {
+                        error.set(String::new());
+                        poke();
+                    }
+                    media_failed.set(false);
                     if error.get_untracked() == "播放线路响应超时" {
                         error.set(String::new());
                     }
@@ -741,6 +863,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         if confirmed.source_trial() && total.is_finite() && total > 0.0 && seconds >= total {
                             seconds = (total - 1.0).max(0.0);
                             target.set(Some(seconds));
+                            last_valid.set(seconds);
                         }
                         handle.seek(seconds);
                         seek_issued.set(true);
@@ -760,8 +883,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let next_episode = video_next_episode.clone(); let selection = selection.clone();
                 let confirmed = sources.clone();
                 let room = room.clone();
+                let media_failed = media_failed.clone();
+                let last_valid = last_valid_position.clone();
+                let seek_to_start = seek_to_start.clone();
                 move |info: &nsh_core::element::VideoProgress| {
                     if !valid() || (room.is_member() && confirmed.reject_source("房员不能切换片源")) { return; }
+                    // The failed generation must not replace the last good
+                    // position with the 0 a dead MediaPlayer often reports.
+                    if media_failed.get_untracked() { return; }
                     let total = info.duration as f64;
                     let current = info.current_time as f64;
                     // Native preparation/seek events may report an unknown total (0).
@@ -790,6 +919,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     }
                     if current.is_finite() && current >= 0.0 {
                         position.set(current);
+                        if current > 1.0 {
+                            last_valid.set(current);
+                            seek_to_start.set(false);
+                        }
                         if loaded.get_untracked() && target.get().is_none() {
                             confirmed.confirm_source(current, duration.get_untracked());
                         }
@@ -859,8 +992,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             })
             .on_end({ let valid = valid.clone(); let position = position.clone(); let duration = duration.clone(); let save = save_progress.clone();
                 let next_episode = video_next_episode.clone(); let selection = selection.clone();
+                let media_failed = media_failed.clone();
                 move || {
-                    if !valid() { return; }
+                    if !valid() || media_failed.get_untracked() { return; }
                     let ended_at = position.get();
                     let total = duration.get();
                     // Only a genuine end may replace the saved playback position.
@@ -882,16 +1016,31 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             })
             .on_error({ let valid = valid.clone(); let error = error.clone(); let notice = notice.clone();
                 let selection = selection.clone();
+                let controls = controls_visible.clone();
+                let panel = panel.clone();
+                let save = save_progress.clone();
+                let media_failed = media_failed.clone();
                 move |message: &str| {
                     if !valid() { return; }
-                    let text = if message.is_empty() { "播放失败".to_owned() } else { message.to_owned() };
+                    let text = if message.is_empty() { "播放失败".to_owned() } else { format!("播放中断：{message}") };
+                    panel.set("");
+                    // Save the position the viewer actually reached before a
+                    // failed player reports 0; the save path falls back to the
+                    // last valid position.
+                    save(true);
+                    media_failed.set(true);
+                    controls.set(true);
                     if failure.reject_source(&text) { return; }
                     error.set(text.clone());
                     if standalone(&selection.get_untracked()) || room.is_member()
                         || source_busy.get_untracked() || !source_notice.get_untracked().is_empty() { return; }
                     cast_visible.set(false);
                     match failure.fallback(room.clone(), source_checkpoint) {
-                        Ok((_, label)) => notice.set(format!("{text}，正在尝试「{label}」")),
+                        Ok((_, label)) => {
+                            // Keep the old error until the new source actually
+                            // loads; a failed switch must still offer retry.
+                            notice.set(format!("{text}，正在尝试「{label}」"));
+                        }
                         Err(reason) => error.set(format!("{text}（{reason}）")),
                     }
                 }
@@ -1062,6 +1211,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let record_failed_a = record_failed.clone();
             let switch_a = open_sources.clone();
             let room_a = room.clone();
+            let last_valid_a = last_valid_position.clone();
+            let media_failed_a = media_failed.clone();
+            let seek_to_start_a = seek_to_start.clone();
+            let retry_poke_a = poke.clone();
+            let has_other_a = has_other_source.clone();
             let exit_sources = sources.clone();
             let retry_sources = sources.clone();
             let record_retry_a = record_retry.clone();
@@ -1080,6 +1234,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let dragging_d = dragging.clone();
             let seek_from_bar = {
                 let save = save_progress.clone();
+                let start = seek_to_start.clone();
                 move |x: f32| {
                     let width = bar_width.get();
                     let total = duration.get();
@@ -1087,6 +1242,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         return;
                     }
                     let seconds = (x / width).clamp(0.0, 1.0) as f64 * total;
+                    start.set(seconds <= 1.0);
                     manual_seek.set(true);
                     seek_target.set(Some(seconds));
                     seek_issued.set(true);
@@ -1111,12 +1267,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let danmaku_settings = danmaku_toggle.clone();
             view().absolute().inset_0().flex_col().p_safe_area()
                 .child(view().relative().flex_1().flex_col()
-                // The top bar carries the way out and what is playing.
-                .child(view().flex_row().items_center().gap_3().px_3().py_2()
+                // The top bar carries the way out; in landscape it also says
+                // what is playing, since the details are hidden there.
+                .child(view().flex_row().items_center().gap_2().px_3().h(px(48.0)).flex_shrink_0()
                     .bg_linear(deg(180.0))
-                    .gradient_from(rgba(0x000000E6))
+                    .gradient_from(rgba(0x000000CC))
                     .gradient_to(rgba(0x00000000))
-                    .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
+                    .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
                         .on_press({
                             let save = save_top.clone();
                             let back = back_top.clone();
@@ -1128,11 +1285,15 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         })
                         .child(image(super::ICON_BACK).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                     .child(view().flex_1().min_w(px(0.0)).flex_col()
-                        .child(text({ let selection = selection.clone(); move || selection.get().info.title })
-                            .number_of_lines(1).truncate().text_size(px(15.0)).text_color(rgba(0xFFFFFFFF)))
-                        .child(text({ let selection = selection.clone(); move || {
-                            format!("第 {} 集", selection.get().index + 1)
-                        }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFA6))))
+                        .child(when({ let landscape = landscape.clone(); move || landscape.get() }, {
+                            let selection = selection.clone();
+                            move || view().flex_col()
+                                .child(text({ let selection = selection.clone(); move || selection.get().info.title })
+                                    .number_of_lines(1).truncate().text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))
+                                .child(text({ let selection = selection.clone(); move || {
+                                    format!("第 {} 集", selection.get().index + 1)
+                                }}).text_size(px(11.0)).text_color(rgba(0xFFFFFFA6)))
+                        })))
                     .child(when(move || !standalone_mode, {
                         let danmaku_toggle = danmaku_toggle.clone();
                         let panel = panel_d.clone();
@@ -1177,33 +1338,52 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 .on_press({ let error = error_a.clone(); let restart = restart_a.clone();
                                     let position = position.clone(); let target = target.clone();
                                     let paused = paused.clone();
+                                    let last_valid = last_valid_a.clone();
+                                    let media_failed = media_failed_a.clone();
+                                    let start = seek_to_start_a.clone();
+                                    let retry_poke = retry_poke_a.clone();
                                     move || {
                                         if !retry_sources.source_trial() { retry_sources.cancel_source(); }
                                         error.set(String::new());
-                                        if record_failed_a.get() {
+                                        if record_failed_a.get() && !media_failed.get_untracked() {
                                             record_retry_a.set(record_retry_a.get() + 1);
                                             return;
                                         }
-                                        let now = target.get().unwrap_or(position.get());
+                                        let now = target.get().unwrap_or_else(|| {
+                                            let current = position.get();
+                                            if current > 1.0 { current } else { last_valid.get_untracked() }
+                                        });
+                                        media_failed.set(false);
                                         paused.set(false);
                                         restore_failed_a.set(false);
                                         loaded_a.set(false);
                                         issued_a.set(false);
                                         target.set(Some(now));
+                                        last_valid.set(now);
+                                        if now > 1.0 { start.set(false); }
                                         restart.set(restart.get() + 1);
+                                        retry_poke();
                                     }
-                                }).child(text(move || if record_failed_a.get() { "重试读取" } else { "重试播放" }).text_color(rgba(0xFFFFFFFF))))
-                                .child(view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1A))
-                                    .on_press({
-                                        let switch = switch_a.clone();
-                                        let back = back_top.clone();
-                                        let room = room_a.clone();
-                                        move || if standalone_mode || room.is_member() { back() } else { switch() }
-                                    })
-                                    .child(text({
-                                        let room = room_a.clone();
-                                        move || if standalone_mode || room.is_member() { "返回" } else { "换源" }
-                                    }).text_color(rgba(0xFFFFFFFF)))))
+                                }).child(text(move || if record_failed_a.get() && !media_failed_a.get() { "重试读取" } else { "重试播放" }).text_color(rgba(0xFFFFFFFF))))
+                                .child(when({
+                                    let has_other = has_other_a.clone();
+                                    let room = room_a.clone();
+                                    move || standalone_mode || room.is_member() || has_other()
+                                }, {
+                                    let switch = switch_a.clone();
+                                    let back = back_top.clone();
+                                    let room = room_a.clone();
+                                    move || {
+                                        let switch = switch.clone();
+                                        let back = back.clone();
+                                        let press_room = room.clone();
+                                        let label_room = room.clone();
+                                        view().px_4().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1A))
+                                            .on_press(move || if standalone_mode || press_room.is_member() { back() } else { switch() })
+                                            .child(text(move || if standalone_mode || label_room.is_member() { "返回" } else { "换源" })
+                                                .text_color(rgba(0xFFFFFFFF)))
+                                    }
+                                })))
                       }
                     }))
                     .child(when(move || panel_d.get() != "sources" && (source_busy.get() || !source_notice.get().is_empty()),
@@ -1226,6 +1406,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26))
                                 .on_press(move || {
                                     let Some((selected, position, duration)) = snapshot.get() else { return; };
+                                    if position <= 1.0 || !duration.is_finite() || duration <= 0.0 || position > duration {
+                                        return;
+                                    }
                                     // Retry is best effort again; nothing blocks playback here.
                                     save_play_record(&server.get(), &token.get(), &selected, position, duration, notice.clone());
                                     if store_episode_progress(&selected.info, selected.index, position, duration) {
@@ -1236,19 +1419,19 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 })
                                 .child(text("重试保存").text_color(rgba(0xFFFFFFFF))))
                     })))
-                // The bar under the picture: how far along it is, then the
-                // controls that change how it plays.
-                .child(view().flex_col().gap_2().px_3().pb_2().pt_2()
+                // The bar under the picture: one thin progress rail and one
+                // row of controls, so a landscape picture keeps its height.
+                .child(view().flex_col().px_2().pt_1().pb_1()
                     .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| {
                         let height = bounds.size.height.0;
                         if (controls_height.get_untracked() - height).abs() > 0.5 { controls_height.set(height); }
                     })
                     .bg_linear(deg(0.0))
                     .gradient_from(rgba(0x00000000))
-                    .gradient_to(rgba(0x000000E6))
+                    .gradient_to(rgba(0x000000D9))
                     // The visible rail stays thin. Keep the hit area and timestamps
                     // in place under the finger even while the slider is held.
-                    .child(view().relative().h(px(44.0)).flex_shrink_0()
+                    .child(view().relative().h(px(28.0)).flex_shrink_0()
                         .child(view().absolute().inset_0().items_center()
                             .child(view().relative().w_full().h(px(4.0)).rounded(px(2.0)).bg(rgba(0xFFFFFF3D))
                                 .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0))
@@ -1290,15 +1473,15 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 seek_from_bar(start + event.translation.x.0);
                             }
                         }))
-                    .child(view().flex_row().items_center().gap_1()
-                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
+                    .child(view().flex_row().items_center().gap(px(2.0))
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = bar_poke.clone(); move || {
                                 let selected = selection.get();
                                 if selected.index > 0 { switch(selected.index - 1); }
                                 poke();
                             }})
-                            .child(image(super::ICON_PREV).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
-                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
+                            .child(image(super::ICON_PREV).w(px(22.0)).h(px(22.0)).tint_color(rgba(0xFFFFFFFF))))
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let paused = paused.clone(); let save = save_progress.clone(); let poke = pause_poke.clone(); move || {
                                 let next = !paused.get();
                                 if next { save(true); }
@@ -1306,30 +1489,20 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 poke();
                             }})
                             .child(when({ let paused = paused.clone(); move || paused.get() },
-                                || image(super::ICON_PLAY).w(px(26.0)).h(px(26.0)).tint_color(rgba(0xFFFFFFFF))))
+                                || image(super::ICON_PLAY).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
                             .child(when({ let paused = paused.clone(); move || !paused.get() },
-                                || image(super::ICON_PAUSE).w(px(26.0)).h(px(26.0)).tint_color(rgba(0xFFFFFFFF)))))
-                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
+                                || image(super::ICON_PAUSE).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF)))))
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let switch = switch_episode.clone(); let selection = selection.clone(); let poke = bar_poke.clone(); move || {
                                 let selected = selection.get();
                                 let next = selected.index + 1;
                                 if next < selected.info.episodes.len() { switch(next); }
                                 poke();
                             }})
-                            .child(image(super::ICON_NEXT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
+                            .child(image(super::ICON_NEXT).w(px(22.0)).h(px(22.0)).tint_color(rgba(0xFFFFFFFF))))
                         .child(text({ let position = position.clone(); let duration = duration.clone();
                             move || format!("{} / {}", time(position.get()), time(duration.get())) })
-                            .flex_1().min_w(px(0.0)).truncate().text_size(px(12.0)).text_color(rgba(0xFFFFFFB3)))
-                        .child(view().w(px(44.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center()
-                            .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
-                                landscape.set(!landscape.get());
-                                poke();
-                            }})
-                            .child(when({ let landscape = landscape.clone(); move || landscape.get() },
-                                || image(super::ICON_FULLSCREEN_EXIT).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
-                            .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
-                                || image(super::ICON_FULLSCREEN).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))))
-                    .child(view().flex_row().items_center().justify_end().gap_1()
+                            .flex_1().min_w(px(0.0)).truncate().text_size(px(11.0)).text_color(rgba(0xFFFFFFB3)))
                         .child(when({ let landscape = landscape.clone(); move || landscape.get() }, {
                             let position = position.clone(); let duration = duration.clone();
                             let target = seek_target.clone(); let issued = seek_issued.clone();
@@ -1343,7 +1516,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             let save = save.clone(); let flash = flash.clone();
                             let poke = poke.clone(); let handle = handle.clone();
                             let manual = manual.clone();
-                            view().px_2().py_2()
+                            view().w(px(40.0)).h(px(40.0)).items_center().justify_center()
                                 .on_press(move || {
                                     let total = duration.get();
                                     let now = target.get().unwrap_or(position.get());
@@ -1354,21 +1527,21 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     manual.set(true);
                                     target.set(Some(next)); issued.set(true);
                                     handle.get().seek(next); position.set(next); save(true);
-                                    flash("快进 90 秒".to_owned());
+                                    flash("快进 90 秒".to_string());
                                     poke();
                                 })
-                                .child(text("+90s").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                                .child(text("+90s").text_size(px(11.0)).text_color(rgba(0xFFFFFFFF)))
                             }
                         }))
-                        .child(view().px_2().py_2()
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let panel = panel_d.clone(); let poke = speed_poke.clone(); move || {
                                 let open = panel.get() == "speed";
                                 panel.set(if open { "" } else { "speed" });
                                 poke();
                             }})
                             .child(text({ let rates = rate_e.clone(); move || format!("{}x", rates.get()) })
-                                .text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
-                        .child(view().px_2().py_2()
+                                .text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
                             .on_press({ let panel = panel_d.clone(); let poke = bar_poke.clone(); move || {
                                 let open = panel.get() == "quality";
                                 panel.set(if open { "" } else { "quality" });
@@ -1376,22 +1549,39 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             }})
                             .child(text({ let qualities = qualities_e.clone(); let current = quality_e.clone(); move || {
                                 if qualities.get().get(current.get()).is_some() { "画质" } else { "自动" }
-                            }}).text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
-                        .child(view().px_2().py_2()
-                            .on_press({ let panel = panel_d.clone(); let poke = bar_poke.clone(); move || {
-                                let open = panel.get() == "episodes";
-                                panel.set(if open { "" } else { "episodes" });
+                            }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
+                        .child(when({ let landscape = landscape.clone(); move || landscape.get() }, {
+                            let panel = panel_d.clone();
+                            let room = room.clone();
+                            let poke = bar_poke.clone();
+                            move || view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
+                                .on_press({ let panel = panel.clone(); let poke = poke.clone(); move || {
+                                    let open = panel.get() == "episodes";
+                                    panel.set(if open { "" } else { "episodes" });
+                                    poke();
+                                }})
+                                .child(text({
+                                    let room = room.clone();
+                                    move || if room.is_member() { "片头片尾" } else { "选集" }
+                                }).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                        }))
+                        .child(when({ let room = room.clone(); let landscape = landscape.clone(); let has_other = has_other_source.clone();
+                            let playback_error = error.clone();
+                            move || landscape.get() && playback_error.get().is_empty()
+                                && !standalone_mode && !room.is_member() && has_other() }, {
+                            let open = open_sources.clone();
+                            move || view().w(px(40.0)).h(px(40.0)).items_center().justify_center().on_press(open.clone())
+                                .child(text("换源").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                        }))
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
+                            .on_press({ let landscape = landscape.clone(); let poke = bar_poke.clone(); move || {
+                                landscape.set(!landscape.get());
                                 poke();
                             }})
-                            .child(text({
-                                let room = room.clone();
-                                move || if room.is_member() { "片头片尾" } else { "选集" }
-                            }).text_size(px(14.0)).text_color(rgba(0xFFFFFFFF))))
-                        .child(when({ let room = room.clone(); move || !standalone_mode && !room.is_member() }, {
-                            let open = open_sources.clone();
-                            move || view().h(px(44.0)).px_2().justify_center().on_press(open.clone())
-                                .child(text("换源").text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))
-                        }))))
+                            .child(when({ let landscape = landscape.clone(); move || landscape.get() },
+                                || image(super::ICON_FULLSCREEN_EXIT).w(px(22.0)).h(px(22.0)).tint_color(rgba(0xFFFFFFFF))))
+                            .child(when({ let landscape = landscape.clone(); move || !landscape.get() },
+                                || image(super::ICON_FULLSCREEN).w(px(22.0)).h(px(22.0)).tint_color(rgba(0xFFFFFFFF)))))))
                 .child(when({ let room = room.clone(); move || panel_d.get() == "sources" && !room.is_member() }, {
                     let sources = sources.clone();
                     let room = room.clone();
@@ -1556,13 +1746,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             format!("{}  {}", info.title, info.rating)
                         };
                         scroll().w_full().flex_1().child(
-                            view().w_full().flex_col().gap_2().px_4().pt_4().pb_safe_area_plus(px(16.0))
-                                .child(text({ let selection = selection.clone(); move || format!("{}  ·  第 {} 集", title, selection.get().index + 1) }).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
+                            view().w_full().flex_col().gap(px(8.0)).px_4().pt_2().pb_safe_area_plus(px(16.0))
+                                .child(text({ let selection = selection.clone(); move || format!("{} · 第 {} 集", title, selection.get().index + 1) }).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
                                 .child(when({ let meta = meta.clone(); move || !meta.is_empty() }, move || {
                                     text(meta.clone()).text_size(px(12.0)).text_color(rgba(0xFFFFFF99))
                                 }))
                                 .child(view().flex_row().flex_wrap().items_center().gap_2()
-                                    .child(view().px_3().py_2().rounded(px(8.0))
+                                    .child(view().h(px(36.0)).px_3().justify_center().rounded(px(8.0))
                                         .bg({
                                             let busy = favorite_busy.clone();
                                             move || if busy.get() {
@@ -1578,17 +1768,24 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         })
                                         .child(text({
                                             let saved = favorite.clone();
-                                            move || if saved.get() { "已收藏" } else { "收藏" }.to_owned()
+                                            move || if saved.get() { "已收藏" } else { "收藏" }.to_string()
                                         }).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
-                                    .child(when({ let room = room.clone(); move || !room.is_member() }, {
+                                    .child(when({ let room = room.clone(); let has_other = has_other_source.clone();
+                                        let playback_error = error.clone();
+                                        move || playback_error.get().is_empty() && !room.is_member() && has_other() }, {
                                         let switch = switch_out.clone();
-                                        move || view().h(px(44.0)).px_3().justify_center().rounded(px(8.0))
+                                        move || view().h(px(36.0)).px_3().justify_center().rounded(px(8.0))
                                             .bg(rgba(0xFFFFFF1F)).on_press(switch.clone())
                                             .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
                                     }))
-                                    .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF1F)).on_press(move || {
+                                    .child(view().h(px(36.0)).px_3().justify_center().rounded(px(8.0)).bg(rgba(0xFFFFFF1F)).on_press(move || {
                                         if !source_busy.get_untracked() { shown.set(!shown.get_untracked()); }
                                     }).child(text("投屏").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
+                                // The episodes come straight after the title
+                                // block, not below the cast and download blocks.
+                                .child(episode_selector(picker.clone(), selection, room.clone(), move |index| {
+                                    switch(index);
+                                }))
                                 .child(when({
                                     let offline = offline.clone();
                                     let selection = selection.clone();
@@ -1648,9 +1845,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                         )
                                     })
                                 })
-                                .child(episode_selector(picker.clone(), selection, room.clone(), move |index| {
-                                    switch(index);
-                                }))
                                 .child(when({ let info = info.clone(); move || !info.description.is_empty() }, move || {
                                     let info = info.clone();
                                     view().flex_col().gap_2()
@@ -1755,41 +1949,41 @@ fn episode_selector(
                 if count < 2 || width <= 0.0 { return; }
                 let group = current.visible_group(selection.get().index);
                 let display = if sort.get() { count - 1 - group } else { group };
-                // A chip is 80dp wide, with an 8dp gap between chips.
-                let x = (display as f32 * 88.0 + 40.0 - width / 2.0).max(0.0);
+                // A chip is 72dp wide, with a 6dp gap between chips.
+                let x = (display as f32 * 78.0 + 36.0 - width / 2.0).max(0.0);
                 tabs.scroll_to(point(px(x), px(0.0)), true);
             }
         });
-        view().gap_2()
-            .child(view().flex_row().items_center().gap_2()
+        view().gap(px(6.0))
+            .child(view().flex_row().items_center().gap_1()
                 .child(text(move || format!("当前第 {} 集", selection.get().index + 1))
-                    .flex_1().min_w(px(0.0)).truncate().text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
-                .child(view().h(px(44.0)).px_2().justify_center().on_press(move || {
+                    .flex_1().min_w(px(0.0)).truncate().text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                .child(view().h(px(36.0)).px_2().justify_center().on_press(move || {
                     browse.set(None);
                     locate.update(|value| *value = value.wrapping_add(1));
                 })
-                    .child(text("定位当前集").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
-                .child(view().h(px(44.0)).px_2().justify_center().on_press(move || sort.update(|value| *value = !*value))
+                    .child(text("定位当前集").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
+                .child(view().h(px(36.0)).px_2().justify_center().on_press(move || sort.update(|value| *value = !*value))
                     .child(text(move || if sort.get() { "倒序" } else { "正序" })
-                        .text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
+                        .text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))))
             .child(when(move || groups.len() > 1, move || {
                 let chooser = chooser.clone();
                 let group_order = group_order.clone();
-                scroll().horizontal().h(px(44.0)).element_ref(&tabs)
+                scroll().horizontal().h(px(36.0)).element_ref(&tabs)
                     .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| tabs_width.set(bounds.size.width.0))
-                    .child(view().flex_row().gap_2().child(each(group_order, |group: &usize| *group,
+                    .child(view().flex_row().gap(px(6.0)).child(each(group_order, |group: &usize| *group,
                         move |group: ReadSignal<usize>, _| {
                             let index = group.get_untracked();
                             let chooser = chooser.clone();
                             let label = chooser.groups[index].0.clone();
-                            view().w(px(80.0)).h(px(44.0)).flex_shrink_0().items_center().justify_center().rounded(px(8.0))
+                            view().w(px(72.0)).h(px(36.0)).flex_shrink_0().items_center().justify_center().rounded(px(8.0))
                                 .bg(move || if chooser.visible_group(selection.get().index) == index { BRAND }
                                     else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
                                 .on_press(move || browse.set(Some(index)))
-                                .child(text(label).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                                .child(text(label).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
                         })))
             }))
-            .child(view().grid().grid_cols(4u16).gap_2().child(each(
+            .child(view().grid().grid_cols(4u16).gap(px(6.0)).child(each(
                 move || {
                     let selected = selection.get();
                     let Some((_, group)) = cells.groups.get(cells.visible_group(selected.index)) else { return Vec::new(); };
@@ -1807,12 +2001,12 @@ fn episode_selector(
                     let index = item.get_untracked().0;
                     let room = room.clone();
                     let play = play.clone();
-                    view().min_w(px(0.0)).h(px(44.0)).px_1().items_center().justify_center().rounded(px(8.0))
+                    view().min_w(px(0.0)).h(px(36.0)).px_1().items_center().justify_center().rounded(px(8.0))
                         .bg(move || if selection.get().index == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
                         .on_press(move || {
                             if !room.is_member() && selection.get_untracked().index != index { play(index); }
                         })
-                        .child(text(move || item.get().1).number_of_lines(2).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                        .child(text(move || item.get().1).number_of_lines(2).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
                 },
             )))
     })
@@ -1885,6 +2079,17 @@ fn source_panel(
     let notice = sources.source_notice.clone();
     let busy = sources.source_busy.clone();
     let close = sources.clone();
+    let others = {
+        let candidates = candidates.clone();
+        let selection = selection.clone();
+        move || {
+            let selected = selection.get();
+            candidates.get().into_iter().filter(|item| {
+                item.source != selected.info.source || item.id != selected.info.id
+            }).collect::<Vec<_>>()
+        }
+    };
+    let empty = { let others = others.clone(); move || others().is_empty() };
     scroll().absolute().left(px(12.0)).right(px(12.0)).top(px(48.0))
         .bottom(move || px(bar_height.get()))
         .child(view().p_2().gap_1().rounded(px(12.0)).bg(rgba(0x000000E6))
@@ -1893,22 +2098,21 @@ fn source_panel(
                 panel.set("");
             }).child(text("关闭换源").text_color(rgba(0xFFFFFFFF))))
             .child(text(move || if busy.get() { "正在加载片源…".to_owned() }
-                else if candidates.get().is_empty() { "暂无其他片源".to_owned() }
+                else if empty() { "暂无其他片源".to_owned() }
                 else { notice.get() }).text_color(rgba(0xFFFFFFCC)))
-            .child(each(move || candidates.get(), |item: &search::SearchItem| (item.source.clone(), item.id.clone()),
+            .child(each(others, |item: &search::SearchItem| (item.source.clone(), item.id.clone()),
                 move |item: ReadSignal<search::SearchItem>, _| {
                     let source = sources.clone();
                     let room = room.clone();
                     let checkpoint = checkpoint.clone();
                     view().h(px(44.0)).px_2().justify_center()
-                        .on_press(move || source.choose_source(item.get_untracked(), room.clone(), checkpoint.clone()))
+                        .on_press(move || {
+                            source.choose_source(item.get_untracked(), room.clone(), checkpoint.clone());
+                            panel.set("");
+                        })
                         .child(text(move || {
                             let item = item.get();
-                            let selected = selection.get();
-                            let name = if item.source_name.is_empty() { &item.source } else { &item.source_name };
-                            if selected.info.source == item.source && selected.info.id == item.id {
-                                format!("当前 · {name}")
-                            } else { name.clone() }
+                            if item.source_name.is_empty() { item.source.clone() } else { item.source_name.clone() }
                         }).number_of_lines(1).text_color(rgba(0xFFFFFFFF)))
                 })))
 }

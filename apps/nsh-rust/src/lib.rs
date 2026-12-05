@@ -2099,17 +2099,31 @@ pub fn App() -> impl IntoElement {
                         move || {
                             let source = page.get();
                             let controller = if source == "web-live" { &web_live } else { &live };
-                            live::page(controller.clone(), {
-                                let selection = selection.clone();
-                                let page = page.clone();
-                                let live_room = live_room.clone();
-                                move |name: String, link: String, id: String, locator: String| {
-                                    if page.get_untracked() != source { return; }
-                                    live_room.publish_live(&id, &name, &locator);
-                                    selection.set(standalone_selection(source, name, link));
-                                    page.set("play");
-                                }
-                            }, back.clone(), scale.get())
+                            live::page(
+                                controller.clone(),
+                                proxy_port.clone(),
+                                {
+                                    let selection = selection.clone();
+                                    let page = page.clone();
+                                    move |name: String, link: String, id: String, locator: String| {
+                                        if page.get_untracked() != source { return; }
+                                        selection.set(standalone_selection(source, name, link));
+                                        page.set("play");
+                                    }
+                                },
+                                {
+                                    let live_room = live_room.clone();
+                                    move |id: String, name: String, locator: String| {
+                                        live_room.publish_live(&id, &name, &locator);
+                                    }
+                                },
+                                {
+                                    let live_room = live_room.clone();
+                                    move || live_room.live_cue()
+                                },
+                                back.clone(),
+                                scale.get(),
+                            )
                         }
                     },
                 ))

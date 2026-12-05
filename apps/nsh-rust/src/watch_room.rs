@@ -170,6 +170,15 @@ impl Controller {
         self.config.get().is_some()
     }
 
+    pub(super) fn live_cue(&self) -> Option<(String, String, String)> {
+        if self.owns.get() {
+            return None;
+        }
+        self.live
+            .get()
+            .map(|feed| (feed.id, feed.name, feed.locator))
+    }
+
     pub fn clear(&self) {
         self.leave();
         self.config.set(None);
