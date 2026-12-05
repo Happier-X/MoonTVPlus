@@ -57,6 +57,15 @@ pub fn factory() -> nsh::ComponentFactory {
             .l()?;
         for _ in 0..8 {
             if env.is_instance_of(&context, "android/app/Activity")? {
+                let resources = env.call_method(
+                    &context, "getResources", "()Landroid/content/res/Resources;", &[],
+                )?.l()?;
+                let config = env.call_method(
+                    &resources, "getConfiguration", "()Landroid/content/res/Configuration;", &[],
+                )?.l()?;
+                let smallest_width = env.get_field(&config, "smallestScreenWidthDp", "I")?.i()?;
+                // 平板跟随系统方向，避免方向锁触发系统的兼容留边。
+                let requested = if smallest_width >= 600 { -1 } else { requested };
                 env.call_method(
                     &context,
                     "setRequestedOrientation",

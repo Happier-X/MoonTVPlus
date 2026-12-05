@@ -51,14 +51,18 @@ impl Download {
         self.state.clone()
     }
 
-    pub fn is_busy(&self) -> bool {
-        matches!(*self.shared.lock().unwrap(), State::Running { .. } | State::Verifying)
+    fn is_busy(&self) -> bool {
+        matches!(self.state.get_untracked(), State::Running { .. } | State::Verifying)
     }
 
-    pub fn reset(&self) {
+    pub fn reset(&self) -> bool {
+        if self.is_busy() {
+            return false;
+        }
         self.cancel.store(false, Ordering::Relaxed);
         *self.shared.lock().unwrap() = State::Idle;
         self.state.set(State::Idle);
+        true
     }
 
     fn fail(&self, message: String) {
@@ -169,6 +173,25 @@ fn fetch(
         return failed(format!("无法创建下载目录：{error}"));
     }
     let path = dir.join(format!("moontvplus-{version}.apk"));
+    let sha256 = sha256.trim();
+    if !sha256.is_empty() {
+        if let Ok(mut file) = std::fs::File::open(&path) {
+            *shared.lock().unwrap() = State::Verifying;
+            let mut hasher = Sha256::new();
+            let cached = std::io::copy(&mut file, &mut hasher);
+            if cancel.load(Ordering::Relaxed) {
+                *shared.lock().unwrap() = State::Cancelled;
+                return;
+            }
+            if cached.is_ok_and(|bytes| size.filter(|size| *size > 0).is_none_or(|size| size == bytes))
+                && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(sha256)
+            {
+                *shared.lock().unwrap() = State::Ready(path.to_string_lossy().into_owned());
+                return;
+            }
+            *shared.lock().unwrap() = State::Running { done: 0, total: size.unwrap_or(0) };
+        }
+    }
     let mut last = String::new();
     for target in [url, mirrored(&version)] {
         let digest = match retrieve(&target, &path, size, &shared, &cancel) {
@@ -182,7 +205,7 @@ fn fetch(
             }
         };
         *shared.lock().unwrap() = State::Verifying;
-        if !sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(sha256.trim()) {
+        if !sha256.is_empty() && !digest.eq_ignore_ascii_case(sha256) {
             let _ = std::fs::remove_file(&path);
             last = "校验失败（SHA-256 不一致）".to_owned();
             continue;

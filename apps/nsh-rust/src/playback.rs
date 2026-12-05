@@ -79,10 +79,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             && record.total_time.is_finite() && record.total_time >= 0.0
             && record.play_time.is_finite() && record.play_time >= 0.0
     });
-    let initial_total = carried.map(|record| record.total_time).unwrap_or(0.0);
-    let initial_position = carried.map(|record| if record.total_time > 0.0 {
-        record.play_time.min(record.total_time)
-    } else { record.play_time }).unwrap_or(0.0);
+    let local = if standalone_mode { None } else { load_episode_progress(&initial.info, initial.index) };
+    let (initial_position, initial_total) = match (carried, local) {
+        (Some(record), Some((position, duration, saved_at))) if record.save_time > 0.0 && saved_at > record.save_time => {
+            (position, duration)
+        }
+        (Some(record), _) => (if record.total_time > 0.0 {
+            record.play_time.min(record.total_time)
+        } else { record.play_time }, record.total_time),
+        (None, Some((position, duration, _))) => (position, duration),
+        (None, None) => (0.0, 0.0),
+    };
     let position = signal(initial_position);
     // The last position native playback actually reported. A media error can
     // leave the player reporting 0; retries and record writes must fall back
@@ -92,6 +99,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let cast_checkpoint = signal(None::<(u64, f64)>);
     let duration = signal(initial_total);
     let loaded = signal(false);
+    let buffering_attempt = signal(None::<u64>);
+    let playing_attempt = signal(None::<u64>);
     if !standalone_mode {
         effect({
             let room = room.clone();
@@ -176,6 +185,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let seek_generation = signal(0_u64);
     let restart_attempt = signal(0_u64);
     let record_retry = signal(0_u64);
+    let record_request = signal(0_u64);
     let record_failed = signal(false);
     // A source switch carries the last position in Selection::resume; apply it
     // before the new media prepares so the switch resumes instead of starting
@@ -222,19 +232,23 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let target = seek_target.clone(); let error = error.clone();
         let current_instance = current_instance.clone();
         let sources = sources.clone();
+        let room = room.clone();
         move || {
             let pending = target.get();
             let _attempt = restart_attempt.get();
+            let is_paused = paused.get();
             let generation = seek_generation.get_untracked() + 1;
             seek_generation.set(generation);
-            if pending.is_none() { return; }
+            // Android 暂停时不发送进度事件，恢复播放后再开始等待定位确认。
+            if pending.is_none() || is_paused { return; }
             let target = target.clone(); let error = error.clone();
             let valid = current_instance.clone();
             let sources = sources.clone();
+            let room = room.clone();
             let task = spawn(async move {
                 timer(PAGE_TIMEOUT).await;
                 if valid() && seek_generation.get() == generation && target.get().is_some() {
-                    if sources.reject_source("新片源进度恢复超时") { return; }
+                    if sources.reject_source("新片源进度恢复超时", Some(room)) { return; }
                     // Give the seek up instead of holding it forever: a target
                     // that never confirms freezes the clock and the save path.
                     target.set(None);
@@ -263,11 +277,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let resume_loaded = loaded.clone();
     let resume_instance = current_instance.clone();
     effect(move || {
-        let retry = record_retry.get();
+        let _retry = record_retry.get();
         let selected = resume_selection.get();
+        let request = record_request.get_untracked().wrapping_add(1);
+        record_request.set(request);
         // A carried record initializes state before Video mounts: no late GET
         // may overwrite the user's subsequent seek or newly saved position.
-        if standalone_mode || selected.resume.is_some() { return; }
+        if standalone_mode || selected.resume.is_some() {
+            restore_pending.set(false);
+            return;
+        }
         restore_pending.set(true);
         record_failed.set(false);
         let key = format!("{}+{}", selected.info.source, selected.info.id);
@@ -287,7 +306,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let current_instance = resume_instance.clone();
         let task = spawn(async move {
             let result = bounded(api(&server, &token, "/api/playrecords", "GET", None, true), timer(PAGE_TIMEOUT)).await;
-            if !current_instance() || record_retry.get() != retry { return; }
+            if !current_instance() || record_request.get_untracked() != request { return; }
             match result {
                 Ok(Ok((200, text, _))) => {
                     restore_failed.set(false);
@@ -306,7 +325,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         let watched = record["play_time"].as_f64().unwrap_or(0.0);
                         let total = record["total_time"].as_f64().unwrap_or(0.0);
                         let saved_index = record["index"].as_u64().unwrap_or(0) as usize;
+                        let saved_at = record["save_time"].as_f64().unwrap_or(0.0);
+                        let local_saved_at = load_episode_progress(&selected.info, selected.index)
+                            .map_or(0.0, |(_, _, saved_at)| saved_at);
                         if !manual_seek.get() && saved_index == resume_index && watched.is_finite() && watched > 0.0
+                            && (local_saved_at == 0.0 || saved_at > local_saved_at)
                             && total.is_finite() && total > watched + 15.0 {
                             // Retain the last known total while the native player prepares.
                             resume_duration.set(total);
@@ -414,12 +437,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         if !current_instance() { return; }
         let selected = save_selection.get();
         if selected.url.is_empty() || standalone(&selected) { return; }
-        // Reading the old record and writing a new one are separate jobs, but
-        // the read must finish first: until it does, the clock still shows the
-        // start of the episode and would overwrite a real record with it. A
-        // read that failed never blocks writes — that used to lose the whole
-        // episode after one bad answer.
-        if restore_pending.get() || !save_loaded.get() || source_busy.get() { return; }
+        if !save_loaded.get() || source_busy.get() { return; }
+        if restore_pending.get() && !force { return; }
         // A seek that is not confirmed yet means the user asked for that spot:
         // save where they are going, not where the picture still is.
         let target = save_target.get();
@@ -459,12 +478,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             }
             if position <= 1.0 { return; }
             snapshot.set(Some((selected.clone(), position, duration)));
-            save_play_record(&save_server.get(), &save_token.get(), &selected, position, duration, notice.clone());
-            // Per-episode local progress, as the web keeps before a switch.
+            // 退出时先落本机。站点记录仍在读取时，暂缓覆盖站点进度。
             if !store_episode_progress(&selected.info, selected.index, position, duration) {
                 if notice.get().is_empty() { notice.set("本机进度保存失败，可重试".to_owned()); }
             } else if notice.get() == "本机进度保存失败，可重试" {
                 notice.set(String::new());
+            }
+            if !restore_pending.get() {
+                save_play_record(&save_server.get(), &save_token.get(), &selected, position, duration, notice.clone());
             }
         }
     };
@@ -608,11 +629,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             switch_notice.set(String::new());
         }
         let local = load_episode_progress(&info, target_index);
-        let local_position = local.map(|(position, _)| position).unwrap_or(0.0);
+        let local_position = local.map(|(position, _, _)| position).unwrap_or(0.0);
         switch_position.set(local_position);
-        switch_duration.set(local.map(|(_, duration)| duration).unwrap_or(0.0));
+        switch_duration.set(local.map(|(_, duration, _)| duration).unwrap_or(0.0));
         switch_last_valid.set(local_position);
-        switch_target.set(local.map(|(position, _)| position));
+        switch_target.set(local.map(|(position, _, _)| position));
         switch_issued.set(false);
         switch_loaded.set(false);
         switch_pending.set(true);
@@ -744,7 +765,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let sources = sources.clone();
             let playback_error = error.clone();
             move || {
-                if sources.reject_source("已取消换源") { return; }
+                if sources.reject_source("已取消换源", None) { return; }
                 if panel.get() == "sources" {
                     sources.cancel_source();
                     panel.set("");
@@ -812,20 +833,18 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             }
                         }).flex_1().min_w(px(0.0)).number_of_lines(2).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
                 }))
-                // The stage: the picture and its controls. Full screen takes
-                // all of it; in portrait a 16:9 picture leaves the details
-                // room without a black band between them.
+                // 全屏和独立播放占满窗口。普通播放给标题与选集留出空间。
                 .child(view().relative().w_full().overflow_hidden().flex_shrink_0()
                     .h({
                         let page = page_size.clone();
                         let landscape = landscape.clone();
                         move || {
-                            if landscape.get() {
+                            if landscape.get() || standalone_mode {
                                 relative(1.0)
                             } else {
                                 let (width, height) = page.get();
                                 if height > 1.0 && width > 1.0 {
-                                    relative((width * 9.0 / 16.0 / height).min(1.0))
+                                    relative((width * 9.0 / 16.0 / height).min(0.7))
                                 } else {
                                     relative(0.3)
                                 }
@@ -854,12 +873,17 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let valid = valid.clone();
                 let loaded = loaded.clone();
                 let error = error.clone();
+                let room = room.clone();
                 bg(async move {
                     timer(Duration::from_secs(20)).await;
                     if valid() && !loaded.get_untracked() && error.get_untracked().is_empty() {
-                        if !trial.reject_source("新片源响应超时") {
-                            error.set("播放线路响应超时".into());
-                        }
+                        if trial.reject_source("新片源响应超时", Some(room.clone())) { return; }
+                        let message = if standalone_mode || room.is_member() { "播放线路响应超时".to_owned() }
+                            else { match trial.fallback(room, source_checkpoint()) {
+                                Ok(status) => format!("播放线路响应超时，{status}"),
+                                Err(reason) => format!("播放线路响应超时（{reason}）"),
+                            } };
+                        error.set(message);
                     }
                 });
             }
@@ -870,14 +894,25 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 return selected.url;
             }
             format!("{}&r={attempt}", proxy::playback_source(make_source_port.get(), &selected.url, video_quality.get()))
-        }).flex_1().controls(false).paused(paused.clone()).rate(rate.clone())
+        }).flex_1().controls(false).paused({
+            let paused = paused.clone();
+            move || paused.get() || restore_pending.get() || (seek_target.get().is_some() && !seek_issued.get())
+        }).rate(rate.clone())
             .volume(volume.clone())
             .element_ref(&ref_handle)
+            .on_buffer({
+                let valid = valid.clone();
+                move |buffering: &bool| {
+                    if valid() {
+                        buffering_attempt.set(buffering.then_some(generation));
+                    }
+                }
+            })
             .on_load({ let valid = valid.clone(); let seek_issued = seek_issued.clone(); let duration = duration.clone(); let loaded = loaded.clone(); let target = seek_target.clone(); let handle = ref_handle.clone();
                 let media_failed = media_failed.clone(); let last_valid = last_valid_position.clone();
                 let poke = on_load_poke.clone();
                 move |info: &nsh_core::element::VideoInfo| {
-                    if !valid() || (load_room.is_member() && confirmed.reject_source("房员不能切换片源")) { return; }
+                    if !valid() || (load_room.is_member() && confirmed.reject_source("房员不能切换片源", None)) { return; }
                     let total = info.duration as f64;
                     if total.is_finite() && total > 0.0 { duration.set(total); }
                     if media_failed.get_untracked() {
@@ -885,12 +920,12 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         poke();
                     }
                     media_failed.set(false);
-                    if error.get_untracked() == "播放线路响应超时" {
+                    if error.get_untracked().starts_with("播放线路响应超时") {
                         error.set(String::new());
                     }
                     loaded.set(true);
                     if let Some(mut seconds) = target.get() {
-                        if confirmed.source_trial() && total.is_finite() && total > 0.0 && seconds >= total {
+                        if total.is_finite() && total > 0.0 && seconds >= total {
                             seconds = (total - 1.0).max(0.0);
                             target.set(Some(seconds));
                             last_valid.set(seconds);
@@ -917,7 +952,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let last_valid = last_valid_position.clone();
                 let seek_to_start = seek_to_start.clone();
                 move |info: &nsh_core::element::VideoProgress| {
-                    if !valid() || (room.is_member() && confirmed.reject_source("房员不能切换片源")) { return; }
+                    if !valid() || (room.is_member() && confirmed.reject_source("房员不能切换片源", None)) { return; }
                     // The failed generation must not replace the last good
                     // position with the 0 a dead MediaPlayer often reports.
                     if media_failed.get_untracked() { return; }
@@ -948,6 +983,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         }
                     }
                     if current.is_finite() && current >= 0.0 {
+                        if playing_attempt.get_untracked() != Some(generation) {
+                            playing_attempt.set(Some(generation));
+                        }
                         position.set(current);
                         if current > 1.0 {
                             last_valid.set(current);
@@ -1060,16 +1098,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     save(true);
                     media_failed.set(true);
                     controls.set(true);
-                    if failure.reject_source(&text) { return; }
+                    if failure.reject_source(&text, Some(room.clone())) { return; }
                     error.set(text.clone());
                     if standalone(&selection.get_untracked()) || room.is_member()
                         || source_busy.get_untracked() || !source_notice.get_untracked().is_empty() { return; }
                     cast_visible.set(false);
-                    match failure.fallback(room.clone(), source_checkpoint) {
-                        Ok((_, label)) => {
+                    match failure.fallback(room.clone(), source_checkpoint()) {
+                        Ok(status) => {
                             // Keep the old error until the new source actually
                             // loads; a failed switch must still offer retry.
-                            notice.set(format!("{text}，正在尝试「{label}」"));
+                            notice.set(format!("{text}，{status}"));
                         }
                         Err(reason) => error.set(format!("{text}（{reason}）")),
                     }
@@ -1088,6 +1126,34 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         }))
         // 弹幕铺在画面之上、手势之下：它不接收触摸，播放器的手势照旧。
         .child(super::danmaku::overlay(&danmaku_overlay))
+        .child(when({
+            let error = error.clone();
+            let loaded = loaded.clone();
+            let paused = paused.clone();
+            let source_busy = source_busy.clone();
+            move || error.get().is_empty() && (source_busy.get() || restore_pending.get() || !loaded.get()
+                || (!paused.get() && (playing_attempt.get() != Some(restart_attempt.get())
+                    || buffering_attempt.get() == Some(restart_attempt.get()))))
+        }, {
+            let loaded = loaded.clone();
+            let paused = paused.clone();
+            let source_busy = source_busy.clone();
+            move || view().absolute().inset_0().items_center().justify_center()
+                .pointer_events(nsh_core::PointerEvents::None)
+                .bg({
+                    let paused = paused.clone();
+                    move || if restore_pending.get() || (!paused.get() && playing_attempt.get() != Some(restart_attempt.get())) {
+                        rgba(0x000000FF)
+                    } else { rgba(0x00000000) }
+                })
+                .child(view().px_4().py_2().rounded(px(20.0)).bg(rgba(0x000000B3))
+                    .child(text(move || {
+                        if source_busy.get() { "正在加载片源…" }
+                        else if restore_pending.get() { "正在读取续播进度…" }
+                        else if !loaded.get() || playing_attempt.get() != Some(restart_attempt.get()) { "正在加载视频…" }
+                        else { "正在缓冲…" }
+                    }).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
+        }))
         // The picture's own gestures, as a player is used: a tap shows the
         // controls, a double tap pauses, a horizontal drag seeks, a vertical one
         // sets the volume (right half) or the brightness (left half), and a held
@@ -1229,7 +1295,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let episode_picker = episode_picker.clone();
             let save_top = save_progress.clone();
             let back_top = back.clone();
-            let toggle_top = toggle_controls.clone();
             move || {
             // Each conditional below owns its captures (this closure is called
             // again on every build); the faces keep their own handles.
@@ -1295,8 +1360,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let speed_poke = poke.clone();
             let settings_poke = poke.clone();
             let danmaku_settings = danmaku_toggle.clone();
-            view().absolute().inset_0().flex_col().p_safe_area()
-                .child(view().relative().flex_1().flex_col()
+            view().absolute().inset_0().flex_col().p_safe_area().pointer_events(nsh_core::PointerEvents::BoxNone)
+                .child(view().relative().flex_1().flex_col().pointer_events(nsh_core::PointerEvents::BoxNone)
                 // The top bar carries the way out; in landscape it also says
                 // what is playing, since the details are hidden there.
                 .child(view().flex_row().items_center().gap_2().px_3().h(px(48.0)).flex_shrink_0()
@@ -1347,13 +1412,12 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         }})
                         .child(text("设置").text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
                     })))
-                // The picture itself: a tap shows and hides, and whatever a
-                // gesture just changed is said here, centred, for a moment.
+                // 中间的空白让手势穿透，错误面板内的按钮仍可点击。
                 .child(view().flex_1().flex_col().items_center().justify_center().gap_3()
-                    .on_press({ let toggle = toggle_top.clone(); move || toggle() })
+                    .pointer_events(nsh_core::PointerEvents::BoxNone)
                     .child(when({ let hint = hint_d.clone(); move || !hint.get().is_empty() }, move || {
                         let hint = hint_d.clone();
-                        view().px_4().py_2().rounded(px(20.0)).bg(rgba(0x000000B3))
+                        view().px_4().py_2().rounded(px(20.0)).bg(rgba(0x000000B3)).pointer_events(nsh_core::PointerEvents::None)
                             .child(text({ let hint = hint.clone(); move || hint.get() }).text_color(rgba(0xFFFFFFFF)))
                     }))
                     .child(when({ let error = error_a.clone(); move || !error.get().is_empty() }, {
@@ -1416,8 +1480,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 })))
                       }
                     }))
-                    .child(when(move || panel_d.get() != "sources" && (source_busy.get() || !source_notice.get().is_empty()),
-                        move || text(move || if source_busy.get() { "正在加载片源…".to_owned() } else { source_notice.get() })
+                    .child(when(move || panel_d.get() != "sources" && !source_busy.get() && !source_notice.get().is_empty(),
+                        move || text(move || source_notice.get())
                             .text_color(rgba(0xFFFFFFCC))))
                     .child(when(move || !record_notice.get().is_empty(), move || {
                         text(move || record_notice.get()).text_color(rgba(0xFFFFFFCC))
@@ -2086,21 +2150,22 @@ fn store_episode_progress(info: &detail::Info, index: usize, position: f64, dura
 
 /// Local progress of an episode saved under another source, so a source switch
 /// on the detail page can resume the same episode on the new source.
-pub(crate) fn episode_progress(source: &str, id: &str, index: usize) -> Option<(f64, f64)> {
+pub(crate) fn episode_progress(source: &str, id: &str, index: usize) -> Option<(f64, f64, f64)> {
     if source.is_empty() || id.is_empty() { return None; }
     load_episode_progress(&detail::Info { source: source.to_owned(), id: id.to_owned(),
         ..Default::default() }, index)
 }
 
-fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64)> {
+fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64, f64)> {
     if info.source.is_empty() || info.id.is_empty() { return None; }
     let text = Storage::get_item(&progress_key(info, index))?;
     let mut parts = text.split('|');
     let position = parts.next()?.parse::<f64>().ok()?;
     let duration = parts.next()?.parse::<f64>().ok()?;
+    let saved_at = parts.next().and_then(|value| value.parse::<f64>().ok()).unwrap_or(0.0);
     if !position.is_finite() || !duration.is_finite()
         || position <= 1.0 || duration <= 0.0 || position >= duration { return None; }
-    Some((position, duration))
+    Some((position, duration, saved_at))
 }
 
 fn source_panel(

@@ -1566,8 +1566,9 @@ pub fn App() -> impl IntoElement {
         let download = download.clone();
         move || {
             if update.show().get_untracked() {
-                download.reset();
-                update.close();
+                if download.reset() {
+                    update.close();
+                }
                 return true;
             }
             if !confirm.get_untracked().is_empty() {
@@ -2593,8 +2594,9 @@ pub fn App() -> impl IntoElement {
                 let update = update.clone();
                 let download = download.clone();
                 move || {
-                    download.reset();
-                    update.close()
+                    if download.reset() {
+                        update.close();
+                    }
                 }
             },
         ))
@@ -2790,7 +2792,7 @@ fn install_status(state: &install::State, size: Option<u64>) -> (String, f32) {
             1.0,
         ),
         install::State::Failed(message) => (message.clone(), 0.0),
-        install::State::Cancelled => ("已取消下载，临时文件已删除。".to_owned(), 0.0),
+        install::State::Cancelled => ("已取消更新。".to_owned(), 0.0),
     }
 }
 
@@ -3092,25 +3094,29 @@ fn row_view(
                                 let open = open.clone();
                                 let watch = open.clone();
                                 let show = show.clone();
-                                let movie = movie.get();
+                                let current_movie = movie;
+                                let movie = current_movie.get();
                                 let kind_row = kind_row.clone();
                                 view().child(
                                     when(
                                         move || kind_row.get().kind == "history",
                                         {
-                                            let movie = movie.clone();
                                             let site = site.clone();
                                             let watch_outer = watch.clone();
-                                            move || {
-                                                let watch = watch_outer.clone();
-                                                history_card(
-                                                    movie.clone(),
-                                                    port,
-                                                    scale,
-                                                    site.clone(),
-                                                    move |value| watch(value),
-                                                )
-                                            }
+                                            move || dynamic({
+                                                let site = site.clone();
+                                                let watch_outer = watch_outer.clone();
+                                                move || {
+                                                    let watch = watch_outer.clone();
+                                                    history_card(
+                                                        current_movie.get(),
+                                                        port,
+                                                        scale,
+                                                        site.clone(),
+                                                        move |_| watch(current_movie.get_untracked()),
+                                                    )
+                                                }
+                                            })
                                         },
                                     )
                                     .otherwise({

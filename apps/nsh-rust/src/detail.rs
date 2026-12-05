@@ -135,6 +135,8 @@ pub struct Controller {
     pub source_notice: Signal<String>,
     source_request: Signal<u64>,
     source_backup: Signal<Option<Selection>>,
+    automatic_source: Signal<bool>,
+    searched_sources: Signal<bool>,
     /// Episode the user last opened from this detail page, kept across a source
     /// switch so the new source can continue the same episode.
     last_index: Signal<Option<usize>>,
@@ -178,6 +180,7 @@ impl Controller {
             autoplay: signal(false), direct_return: signal(false),
             source_busy: signal(false), source_notice: signal(String::new()),
             source_request: signal(0), source_backup: signal(None),
+            automatic_source: signal(false), searched_sources: signal(false),
             last_index: signal(None), switch_from: signal(None),
             tried: signal(Vec::new()),
             stills_cache: signal(None),
@@ -271,6 +274,7 @@ impl Controller {
         self.last_index.set(None);
         self.switch_from.set(None);
         self.tried.set(Vec::new());
+        self.searched_sources.set(false);
         self.pending_resume.set(movie.resume.clone());
         if let Some(record) = movie.resume {
             let Some((source, id)) = record.key.split_once('+').filter(|(source, id)| !source.is_empty() && !id.is_empty()) else {
@@ -314,15 +318,14 @@ impl Controller {
         let this = self.clone();
         let generation = self.generation.get();
         let info = self.info.get();
-        let title = info.title;
-        let special = info.special;
+        let source_request = self.request.get_untracked();
         let timeout = self.clone();
         bg_bounded(async move {
-            let suffix = if special { "&special=1" } else { "" };
-            let path = format!("/api/search?q={}{suffix}", urlencoding::encode(&title));
+            let path = source_search_path(&info);
             let result = api(&this.server.get(), &this.token.get(), &path, "GET", None, true).await;
             if this.generation.get() != generation { return; }
             this.discovering.set(false);
+            if this.request.get_untracked() != source_request { return; }
             match result {
                 Ok((status, body, next)) => {
                     this.accept_token(next);
@@ -330,19 +333,18 @@ impl Controller {
                         this.source_error.set(format!("查找片源失败 HTTP {status}，请重试"));
                         return;
                     }
-                    let parsed = serde_json::from_str::<serde_json::Value>(&body);
-                    let mut items = match parsed.ok().and_then(|value| value["results"].as_array().cloned()) {
-                        Some(items) => items.iter().filter_map(search::parse_item).collect::<Vec<_>>(),
-                        None => {
-                            this.source_error.set("片源响应格式错误，请重试".to_owned());
-                            return;
-                        }
+                    let Some(items) = matching_sources(&body, &info) else {
+                        this.source_error.set("片源响应格式错误，请重试".to_owned());
+                        return;
                     };
-                    let year = this.info.get().year;
-                    items.iter_mut().for_each(|item| item.special = special);
-                    items.retain(|item| item.title.trim() == title.trim()
-                        && (year.is_empty() || item.year.is_empty() || item.year == year));
-                    dedup_sources(&mut items);
+                    this.searched_sources.set(true);
+                    if this.autoplay.get_untracked() && !this.tried.get_untracked().is_empty() {
+                        this.sources.set(items);
+                        if !this.try_initial_fallback() {
+                            this.source_error.set("没有包含原集数的可用备用片源".to_owned());
+                        }
+                        return;
+                    }
                     let first = items.first().cloned();
                     this.sources.set(items);
                     if let Some(first) = first { this.load(first); }
@@ -355,6 +357,24 @@ impl Controller {
             timeout.discovering.set(false);
             timeout.source_error.set(format!("查找片源{TIMEOUT_ERROR}"));
         });
+    }
+
+    fn try_initial_fallback(&self) -> bool {
+        if self.page.get_untracked() != "detail" || !self.autoplay.get_untracked() { return false; }
+        let info = self.info.get_untracked();
+        let index = self.pending_resume.get_untracked()
+            .map_or(0, |record| (record.index as usize).saturating_sub(1));
+        let current = format!("{}+{}", info.source, info.id);
+        if let Some(item) = self.next_backup(&current, index) {
+            self.load(item);
+            return true;
+        }
+        if self.tried.get_untracked().len() < 4 && !self.searched_sources.get_untracked() {
+            self.searched_sources.set(true);
+            self.discover();
+            return true;
+        }
+        false
     }
 
     pub fn load(&self, item: search::SearchItem) {
@@ -392,26 +412,31 @@ impl Controller {
         let request_token = self.token.get();
         let request_username = self.username.get();
         bg_bounded(async move {
-            let result = api(&this.server.get(), &this.token.get(), &source_path(&item), "GET", None, true).await;
+            let result = api(&request_server, &request_token, &source_path(&item), "GET", None, true).await;
             // A source switch started from the player must land while the
             // player is still the page on screen.
             if this.request.get() != request
                 || (this.page.get() != "detail" && this.page.get() != "play")
-                || this.server.get() != request_server || this.token.get() != request_token
+                || this.server.get() != request_server || this.token.get().is_empty()
                 || this.username.get() != request_username { return; }
             this.loading.set(false);
             match result {
                 Ok((status, body, next)) => {
-                    this.accept_token(next);
+                    if this.token.get_untracked() == request_token { this.accept_token(next); }
                     let value = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
                     if status != 200 {
                         let message = value["error"].as_str().unwrap_or("片源加载失败");
                         this.error.set(format!("{message}（HTTP {status}），请重试或换源"));
+                        if status != 401 { this.try_initial_fallback(); }
                         return;
                     }
                     let mut info = this.info.get();
                     fill_source_info(&mut info, &value);
-                    if info.episodes.is_empty() { this.error.set("该源暂无集数，请重试或换源".to_owned()); }
+                    if info.episodes.is_empty() {
+                        this.error.set("该源暂无集数，请重试或换源".to_owned());
+                        this.try_initial_fallback();
+                        return;
+                    }
                     let douban_id = info.douban_id.clone();
                     this.info.set(info);
                     this.check_favorite();
@@ -428,7 +453,7 @@ impl Controller {
                                 playback::episode_progress(&from_source, &from_id, target)
                             } else { None };
                             match carried {
-                                Some((position, duration)) => {
+                                Some((position, duration, _)) => {
                                     let info = this.info.get();
                                     this.pending_resume.set(Some(History {
                                         key: format!("{}+{}", info.source, info.id),
@@ -444,18 +469,38 @@ impl Controller {
                             }
                         }
                     }
-                    if let Some(record) = this.pending_resume.get() {
+                    if let Some(mut record) = this.pending_resume.get() {
+                        let episode_count = this.info.get_untracked().episodes.len();
+                        if episode_count == 0 { return; }
                         if !record.index.is_finite() || record.index < 1.0 || record.index.fract() != 0.0
-                            || record.index > this.info.get().episodes.len() as f64 {
-                            this.error.set("记录中的集数已不可用，请手动选集".to_owned());
+                            || record.index > episode_count as f64 {
+                            if !this.tried.get_untracked().is_empty() {
+                                this.error.set("备用片源缺少原集数".to_owned());
+                                this.try_initial_fallback();
+                                return;
+                            }
+                            this.pending_resume.set(None);
+                            this.start_episode(0, this.autoplay.get_untracked());
                             return;
                         }
-                        if !record.total_time.is_finite() || record.total_time <= 0.0
-                            || !record.play_time.is_finite() || record.play_time < 0.0 {
-                            this.error.set("记录中的播放时长无效，无法自动续播；可手动选集从头播放".to_owned());
-                            return;
+                        if !record.total_time.is_finite() || record.total_time < 0.0 {
+                            record.total_time = 0.0;
                         }
-                        this.start_episode(record.index as usize - 1, this.autoplay.get_untracked());
+                        let index = record.index as usize - 1;
+                        let info = this.info.get_untracked();
+                        let key = format!("{}+{}", info.source, info.id);
+                        if record.key != key && !this.tried.get_untracked().is_empty() {
+                            if let Some((source, id)) = record.key.split_once('+')
+                                && let Some((position, duration, saved_at)) = playback::episode_progress(source, id, index)
+                                && saved_at > record.save_time {
+                                record.play_time = position;
+                                record.total_time = duration;
+                            }
+                            record.key = key;
+                            record.save_time = 0.0;
+                        }
+                        this.pending_resume.set((record.play_time.is_finite() && record.play_time >= 0.0).then_some(record));
+                        this.start_episode(index, this.autoplay.get_untracked());
                     } else if this.autoplay.get_untracked() && this.page.get_untracked() == "detail" {
                         if this.info.get_untracked().episodes.is_empty() {
                             this.error.set("当前片源没有可播放的集数，请换源".to_owned());
@@ -463,6 +508,13 @@ impl Controller {
                             this.start_episode(0, true);
                         }
                     }
+                }
+                Err(ApiError::AuthExpired) if this.token.get_untracked() != request_token => {
+                    this.error.set("登录状态已更新，请重试加载片源".to_owned());
+                }
+                Err(ApiError::Network(message)) => {
+                    this.error.set(message);
+                    this.try_initial_fallback();
                 }
                 Err(error) => { let message = this.failure(error); this.error.set(message); }
             }
@@ -472,6 +524,7 @@ impl Controller {
             timeout.switch_from.set(None);
             timeout.loading.set(false);
             timeout.error.set(format!("加载片源{TIMEOUT_ERROR}，或切换片源"));
+            timeout.try_initial_fallback();
         });
     }
 
@@ -721,6 +774,7 @@ impl Controller {
     pub fn cancel_source(&self) {
         self.source_request.update(|value| *value = value.wrapping_add(1));
         self.source_backup.set(None);
+        self.automatic_source.set(false);
         self.source_busy.set(false);
         self.source_notice.set(String::new());
     }
@@ -738,11 +792,11 @@ impl Controller {
             return;
         }
         self.tried.set(vec![format!("{}+{}", item.source, item.id)]);
-        self.prepare_source(item, room, checkpoint);
+        self.prepare_source(item, room, checkpoint, None);
     }
 
     fn prepare_source(&self, item: search::SearchItem, room: watch_room::Controller,
-        checkpoint: impl FnOnce() -> (f64, f64) + 'static) {
+        checkpoint: impl FnOnce() -> (f64, f64) + 'static, automatic: Option<(f64, f64)>) {
         self.source_request.update(|value| *value = value.wrapping_add(1));
         let request = self.source_request.get_untracked();
         let selected = self.selection.get_untracked();
@@ -753,6 +807,7 @@ impl Controller {
         self.source_busy.set(true);
         let this = self.clone();
         let timeout = self.clone();
+        let timeout_room = room.clone();
         bg_bounded(async move {
             let result = api(&server, &token, &source_path(&item), "GET", None, true).await;
             if this.source_request.get_untracked() != request { return; }
@@ -770,8 +825,7 @@ impl Controller {
                 _ => None,
             };
             let Some(value) = candidate else {
-                this.source_busy.set(false);
-                this.source_notice.set("片源加载失败，已保留原片源".to_owned());
+                this.fail_source(room, automatic, "片源加载失败");
                 return;
             };
             let mut info = Info {
@@ -780,7 +834,7 @@ impl Controller {
                 poster: selected.info.poster.clone(), ..Default::default()
             };
             fill_source_info(&mut info, &value);
-            let index = if selected.index < info.episodes.len() { selected.index } else { 0 };
+            let index = if automatic.is_some() || selected.index < info.episodes.len() { selected.index } else { 0 };
             let url = info.episodes.get(index).and_then(|raw| {
                 let address = if raw.starts_with('/') { format!("{}{raw}", server.trim_end_matches('/')) }
                     else { raw.clone() };
@@ -788,8 +842,7 @@ impl Controller {
                     && url.host_str().is_some()).map(|_| address)
             });
             let Some(url) = url else {
-                this.source_busy.set(false);
-                this.source_notice.set("目标片源没有可播放的地址，已保留原片源".to_owned());
+                this.fail_source(room, automatic, "目标片源没有本集的可播放地址");
                 return;
             };
             let (position, duration) = checkpoint();
@@ -797,26 +850,44 @@ impl Controller {
             previous.resume = Some(source_checkpoint(&previous.info, previous.index, position, duration));
             let (carry, total) = if index == previous.index { (position, duration) } else { (0.0, 0.0) };
             let resume = Some(source_checkpoint(&info, index, carry, total));
+            this.automatic_source.set(automatic.is_some());
             this.source_backup.set(Some(previous));
             this.selection.set(Selection { info, index, url, resume });
         }, move || {
             if timeout.source_request.get_untracked() == request {
-                timeout.source_busy.set(false);
-                timeout.source_notice.set(format!("加载片源{TIMEOUT_ERROR}，已保留原片源"));
+                timeout.fail_source(timeout_room, automatic, "加载备用片源超时");
             }
         });
     }
 
-    pub fn reject_source(&self, reason: &str) -> bool {
+    fn fail_source(&self, room: watch_room::Controller, automatic: Option<(f64, f64)>, reason: &str) {
+        self.source_busy.set(false);
+        let message = match automatic {
+            Some(position) => match self.fallback(room, position) {
+                Ok(_) => return,
+                Err(error) => format!("{reason}，{error}"),
+            },
+            None => format!("{reason}，已保留原片源"),
+        };
+        self.source_notice.set(message);
+    }
+
+    pub fn reject_source(&self, reason: &str, retry: Option<watch_room::Controller>) -> bool {
         let Some(previous) = take_signal(self.source_backup) else { return false; };
+        let automatic = self.automatic_source.get_untracked();
+        let checkpoint = previous.resume.as_ref().map(|record| (record.play_time, record.total_time));
         self.cancel_source();
         self.source_notice.set(format!("{reason}，已恢复原片源"));
         self.selection.set(previous);
+        if automatic && let Some(room) = retry {
+            self.fail_source(room, checkpoint, reason);
+        }
         true
     }
 
     pub fn confirm_source(&self, position: f64, duration: f64) {
         let Some(previous) = take_signal(self.source_backup) else { return; };
+        self.automatic_source.set(false);
         let selected = self.selection.get_untracked();
         self.request.update(|value| *value = value.wrapping_add(1));
         self.info.set(selected.info.clone());
@@ -836,37 +907,68 @@ impl Controller {
         }
     }
 
-    /// Moves the picture to the next source of the same title that has not been
-    /// tried, keeping the episode and how far into it playback was. Returns the
-    /// new source's key and label, or why there is nowhere to go.
-    pub fn fallback(&self, room: watch_room::Controller, checkpoint: impl FnOnce() -> (f64, f64) + 'static) -> Result<(String, String), String> {
-        let info = self.selection.get_untracked().info;
-        if info.source.is_empty() || info.id.is_empty() {
+    fn next_backup(&self, current: &str, index: usize) -> Option<search::SearchItem> {
+        let mut tried = self.tried.get_untracked();
+        if !tried.iter().any(|key| key == current) { tried.push(current.to_owned()); }
+        let item = if tried.len() < 4 {
+            self.sources.get_untracked().into_iter().find(|item| {
+                let key = format!("{}+{}", item.source, item.id);
+                item.episodes > index && !tried.contains(&key)
+            })
+        } else { None };
+        if let Some(item) = &item { tried.push(format!("{}+{}", item.source, item.id)); }
+        self.tried.set(tried);
+        item
+    }
+
+    pub fn fallback(&self, room: watch_room::Controller, checkpoint: (f64, f64)) -> Result<String, String> {
+        let selected = self.selection.get_untracked();
+        let info = &selected.info;
+        if room.is_member() || self.page.get_untracked() != "play" || info.source.is_empty() || info.id.is_empty() {
             return Err("没有可切换的片源".to_owned());
         }
         let current = format!("{}+{}", info.source, info.id);
-        let mut tried = self.tried.get();
-        if !tried.iter().any(|key| key == &current) { tried.push(current.clone()); }
-        // Three switches is enough: past that the title itself is the problem,
-        // and the user should choose rather than watch us guess.
-        if tried.len() >= 4 {
-            self.tried.set(tried);
-            return Err("已自动尝试多个片源".to_owned());
+        if let Some(item) = self.next_backup(&current, selected.index) {
+            let label = c_source_label(&item);
+            self.prepare_source(item, room, move || checkpoint, Some(checkpoint));
+            return Ok(format!("正在尝试「{label}」"));
         }
-        let next = self.sources.get().into_iter().find(|item| {
-            let key = format!("{}+{}", item.source, item.id);
-            key != current && !tried.iter().any(|seen| seen == &key)
+        if self.tried.get_untracked().len() >= 4 || self.searched_sources.get_untracked() {
+            return Err("没有其他包含本集的可用片源".to_owned());
+        }
+        self.searched_sources.set(true);
+        self.source_request.update(|value| *value = value.wrapping_add(1));
+        let request = self.source_request.get_untracked();
+        self.source_busy.set(true);
+        self.source_notice.set(String::new());
+        let this = self.clone();
+        let timeout = self.clone();
+        let server = self.server.get_untracked();
+        let token = self.token.get_untracked();
+        let account = self.username.get_untracked();
+        bg_bounded(async move {
+            let result = api(&server, &token, &source_search_path(&selected.info), "GET", None, true).await;
+            if this.source_request.get_untracked() != request { return; }
+            if this.server.get_untracked() != server || this.username.get_untracked() != account
+                || this.token.get_untracked().is_empty() || this.selection.get_untracked() != selected {
+                this.cancel_source();
+                return;
+            }
+            this.source_busy.set(false);
+            if let Ok((200, body, next)) = result && let Some(items) = matching_sources(&body, &selected.info) {
+                if this.token.get_untracked() == token { this.accept_token(next); }
+                this.sources.set(items);
+                if let Err(error) = this.fallback(room, checkpoint) { this.source_notice.set(error); }
+            } else {
+                this.source_notice.set("查找备用片源失败，可手动换源".to_owned());
+            }
+        }, move || {
+            if timeout.source_request.get_untracked() == request {
+                timeout.source_busy.set(false);
+                timeout.source_notice.set("查找备用片源超时，可手动换源".to_owned());
+            }
         });
-        let Some(item) = next else {
-            self.tried.set(tried);
-            return Err("没有其他片源可换".to_owned());
-        };
-        let key = format!("{}+{}", item.source, item.id);
-        let label = c_source_label(&item);
-        tried.push(key.clone());
-        self.tried.set(tried);
-        self.prepare_source(item, room, checkpoint);
-        Ok((key, label))
+        Ok("正在查找备用片源".to_owned())
     }
 
     fn favorite_key(info: &Info) -> String {
@@ -983,6 +1085,7 @@ impl Controller {
         let url = if url.starts_with('/') { format!("{}{}", self.server.get().trim_end_matches('/'), url) } else { url };
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             self.error.set("该集不是可交给现有播放器的 HTTP(S) 地址，请换源".to_owned());
+            if direct { self.try_initial_fallback(); }
             return;
         }
         self.autoplay.set(false);
@@ -1009,6 +1112,22 @@ fn source_path(item: &search::SearchItem) -> String {
     let suffix = if item.special { "&special=1" } else { "" };
     format!("/api/detail?source={}&id={}{suffix}",
         urlencoding::encode(&item.source), urlencoding::encode(&item.id))
+}
+
+fn source_search_path(info: &Info) -> String {
+    let suffix = if info.special { "&special=1" } else { "" };
+    format!("/api/search?q={}{suffix}", urlencoding::encode(&info.title))
+}
+
+fn matching_sources(body: &str, info: &Info) -> Option<Vec<search::SearchItem>> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let mut items = value["results"].as_array()?.iter().filter_map(search::parse_item)
+        .filter(|item| item.title.trim() == info.title.trim()
+            && (info.year.is_empty() || item.year.is_empty() || item.year == info.year))
+        .collect::<Vec<_>>();
+    items.iter_mut().for_each(|item| item.special = info.special);
+    dedup_sources(&mut items);
+    Some(items)
 }
 
 fn fill_source_info(info: &mut Info, value: &serde_json::Value) {
