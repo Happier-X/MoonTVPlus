@@ -25,7 +25,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::time::Duration;
 
-use futures_util::future::{Either, join, join_all, select};
+use futures_util::future::{Either, join3, join_all, select};
 use nsh_base::theme;
 use nsh_core::element::{Owner, input};
 use nsh_core::platform::Appearance;
@@ -860,133 +860,173 @@ pub fn App() -> impl IntoElement {
             let timeout_stage = stage_inner.clone();
             bg_bounded(async move {
                 stage_inner.set("start".to_owned());
-                // Layout settings are optional: a 401 or a closed sync keeps defaults.
-                if let Ok(Ok((200, text, _))) = bounded(
-                    api(&server_value, &token_value, "/api/local-settings-sync", "GET", None, true),
-                    timer(Duration::from_secs(5)),
-                ).await
-                {
-                    if home_revision.get_untracked() != request { return; }
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                        let data = &json["payload"]["data"];
-                        let preference = |key: &str| match data[key].as_str() {
-                            Some("true") => Some(true),
-                            Some("false") => Some(false),
-                            _ => None,
-                        };
-                        home_continue.set(preference("homeContinueWatchingEnabled").unwrap_or(true));
-                        if !search_preferences_loaded.get_untracked() {
-                            search_preferences_loaded.set(true);
-                            if search_state.get_untracked().query.is_empty() {
-                                search_display.update(|display| {
-                                    if let Some(aggregate) = preference("defaultAggregateSearch") {
-                                        display.all = !aggregate;
-                                    }
-                                    if let Some(exact) = preference("exactSearch") {
-                                        display.exact = exact;
-                                    }
-                                });
-                            }
+                let publish_rows = || {
+                    let mut list = Vec::new();
+                    if home_continue.get_untracked() {
+                        if let Some(row) = library::history_row(&history.get()) {
+                            list.push(row);
                         }
-                        if let Some(items) = data["homeModules"].as_str() {
-                            if let Ok(list) = serde_json::from_str::<serde_json::Value>(items) {
-                                if let Some(array) = list.as_array() {
-                                    let mut ordered: Vec<(f64, String, bool)> = array
-                                        .iter()
-                                        .filter_map(|item| {
-                                            let id = item["id"].as_str()?.to_owned();
-                                            Some((
-                                                item["order"].as_f64().unwrap_or(0.0),
-                                                id,
-                                                item["enabled"].as_bool().unwrap_or(true),
-                                            ))
-                                        })
-                                        .collect();
-                                    ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-                                    modules.set(
-                                        ordered
-                                            .into_iter()
-                                            .map(|(_, id, enabled)| (id, enabled))
-                                            .collect(),
-                                    );
+                    }
+                    let modules = modules.get();
+                    let configured = module_order(&modules);
+                    let mut candidates = [
+                        ("hotMovies", "热门电影", movies.get(), "movie"),
+                        ("hotDuanju", "热播短剧", duanju.get(), "duanju"),
+                        ("bangumiCalendar", "新番放送", bangumi.get(), "anime"),
+                        ("hotTvShows", "热门剧集", tv_shows.get(), "tv"),
+                        ("hotVarietyShows", "热门综艺", variety.get(), "show"),
+                        ("upcomingContent", "即将上映", upcoming.get(), "upcoming"),
+                    ];
+                    candidates.sort_by_key(|(id, _, _, _)| {
+                        configured.iter().position(|key| key == *id).unwrap_or(99)
+                    });
+                    for (id, title, items, kind) in candidates {
+                        if !items.is_empty() && module_visible(id, &modules) {
+                            list.push(Row {
+                                id: id.to_owned(),
+                                title: title.to_owned(),
+                                kind: kind.to_owned(),
+                                items,
+                            });
+                        }
+                    }
+                    rows_inner.set(list);
+                };
+
+                let settings_future = async {
+                    // Layout settings are optional: a 401 or a closed sync keeps defaults.
+                    if let Ok(Ok((200, text, _))) = bounded(
+                        api(&server_value, &token_value, "/api/local-settings-sync", "GET", None, true),
+                        timer(Duration::from_secs(5)),
+                    ).await
+                    {
+                        if home_revision.get_untracked() != request { return; }
+                        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                            let data = &json["payload"]["data"];
+                            let preference = |key: &str| match data[key].as_str() {
+                                Some("true") => Some(true),
+                                Some("false") => Some(false),
+                                _ => None,
+                            };
+                            home_continue.set(preference("homeContinueWatchingEnabled").unwrap_or(true));
+                            if !search_preferences_loaded.get_untracked() {
+                                search_preferences_loaded.set(true);
+                                if search_state.get_untracked().query.is_empty() {
+                                    search_display.update(|display| {
+                                        if let Some(aggregate) = preference("defaultAggregateSearch") {
+                                            display.all = !aggregate;
+                                        }
+                                        if let Some(exact) = preference("exactSearch") {
+                                            display.exact = exact;
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(items) = data["homeModules"].as_str() {
+                                if let Ok(list) = serde_json::from_str::<serde_json::Value>(items) {
+                                    if let Some(array) = list.as_array() {
+                                        let mut ordered: Vec<(f64, String, bool)> = array
+                                            .iter()
+                                            .filter_map(|item| {
+                                                let id = item["id"].as_str()?.to_owned();
+                                                Some((
+                                                    item["order"].as_f64().unwrap_or(0.0),
+                                                    id,
+                                                    item["enabled"].as_bool().unwrap_or(true),
+                                                ))
+                                            })
+                                            .collect();
+                                        ordered.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                        modules.set(
+                                            ordered
+                                                .into_iter()
+                                                .map(|(_, id, enabled)| (id, enabled))
+                                                .collect(),
+                                        );
+                                    }
                                 }
                             }
                         }
+                        publish_rows();
                     }
-                }
+                };
 
-                let get = |path: &'static str| {
+                let get = |path: &'static str, target: &Signal<Vec<Movie>>, parse: fn(&str) -> Vec<Movie>| {
                     let server = server_value.clone();
                     let token = token_value.clone();
+                    let target = target.clone();
+                    let publish_rows = &publish_rows;
+                    let home_revision = &home_revision;
                     async move {
-                        match bounded(
+                        let text = match bounded(
                             api(&server, &token, path, "GET", None, true),
                             timer(Duration::from_secs(12)),
                         ).await {
                             Ok(Ok((200, text, _))) => text,
                             _ => String::new(),
+                        };
+                        if home_revision.get_untracked() == request {
+                            target.set(parse(&text));
+                            publish_rows();
                         }
+                        !text.is_empty()
                     }
                 };
 
-                // The rows do not depend on each other: the slowest answer
-                // sets the wait, not their sum. The records come along.
                 let rows_future = join_all([
-                    get("/api/douban/categories?kind=movie&category=%E7%83%AD%E9%97%A8&type=%E5%85%A8%E9%83%A8&limit=24"),
-                    get("/api/duanju/recommends"),
-                    get("/api/bangumi/calendar"),
-                    get("/api/douban/categories?kind=tv&category=tv&type=tv&limit=24"),
-                    get("/api/douban/categories?kind=tv&category=show&type=show&limit=24"),
-                    get("/api/tmdb/upcoming"),
+                    get("/api/douban/categories?kind=movie&category=%E7%83%AD%E9%97%A8&type=%E5%85%A8%E9%83%A8&limit=24", &movies, parse_movies),
+                    get("/api/duanju/recommends", &duanju, parse_duanju),
+                    get("/api/bangumi/calendar", &bangumi, parse_bangumi),
+                    get("/api/douban/categories?kind=tv&category=tv&type=tv&limit=24", &tv_shows, parse_movies),
+                    get("/api/douban/categories?kind=tv&category=show&type=show&limit=24", &variety, parse_movies),
+                    get("/api/tmdb/upcoming", &upcoming, parse_upcoming),
                 ]);
-                let records_future = bounded(
-                    api(&server_value, &token_value, "/api/playrecords", "GET", None, true),
-                    timer(Duration::from_secs(12)),
-                );
-                let (texts, records) = join(rows_future, records_future).await;
-                if home_revision.get_untracked() != request { return; }
-                movies.set(parse_movies(&texts[0]));
-                duanju.set(parse_duanju(&texts[1]));
-                bangumi.set(parse_bangumi(&texts[2]));
-                tv_shows.set(parse_movies(&texts[3]));
-                variety.set(parse_movies(&texts[4]));
-                upcoming.set(parse_upcoming(&texts[5]));
-                stage_inner.set("rows done".to_owned());
-                match records {
-                    Ok(Ok((status, text, next))) => {
-                        if status == 401 {
+                let records_future = async {
+                    let records = bounded(
+                        api(&server_value, &token_value, "/api/playrecords", "GET", None, true),
+                        timer(Duration::from_secs(12)),
+                    ).await;
+                    if home_revision.get_untracked() != request { return; }
+                    match records {
+                        Ok(Ok((status, text, next))) => {
+                            if status == 401 {
+                                error.set("登录已过期，请重新登录".to_owned());
+                            } else {
+                                history.set(parse_history(&text));
+                                publish_rows();
+                            }
+                            if let Some(next) = next {
+                                token.set(next.clone());
+                                let _ = Storage::set_item("token", &next);
+                            }
+                        }
+                        Ok(Err(ApiError::AuthExpired)) => {
+                            home_revision.set(request.wrapping_add(1));
+                            clear_session();
+                            token.set(String::new());
+                            proxy_port.set(0);
+                            modules.set(Vec::new());
+                            home_continue.set(true);
+                            search_preferences_loaded.set(false);
+                            search_display.update(|display| {
+                                display.all = false;
+                                display.exact = false;
+                                display.clear_filters();
+                            });
+                            page.set("login");
                             error.set("登录已过期，请重新登录".to_owned());
-                        } else {
-                            history.set(parse_history(&text));
+                            loading.set(false);
+                            return;
                         }
-                        if let Some(next) = next {
-                            token.set(next.clone());
-                            let _ = Storage::set_item("token", &next);
+                        Ok(Err(ApiError::Network(reason))) => {
+                            error.set(format!("网络错误：{reason}"));
                         }
+                        Err(()) => error.set("继续观看加载超时，可刷新重试".into()),
                     }
-                    Ok(Err(ApiError::AuthExpired)) => {
-                        clear_session();
-                        token.set(String::new());
-                        proxy_port.set(0);
-                        modules.set(Vec::new());
-                        home_continue.set(true);
-                        search_preferences_loaded.set(false);
-                        search_display.update(|display| {
-                            display.all = false;
-                            display.exact = false;
-                            display.clear_filters();
-                        });
-                        page.set("login");
-                        error.set("登录已过期，请重新登录".to_owned());
-                        loading.set(false);
-                        return;
-                    }
-                    Ok(Err(ApiError::Network(reason))) => {
-                        error.set(format!("网络错误：{reason}"));
-                    }
-                    Err(()) => error.set("继续观看加载超时，可刷新重试".into()),
-                }
-                if texts.iter().all(String::is_empty) && error.get_untracked().is_empty() {
+                };
+                let (_, loaded, _) = join3(settings_future, rows_future, records_future).await;
+                if home_revision.get_untracked() != request { return; }
+                if loaded.into_iter().all(|loaded| !loaded) && error.get_untracked().is_empty() {
                     error.set("暂时无法加载首页内容，可刷新重试".into());
                 }
 
@@ -998,36 +1038,6 @@ pub fn App() -> impl IntoElement {
                 if username.get().is_empty() {
                     let _ = message;
                 }
-                let mut list: Vec<Row> = Vec::new();
-                if home_continue.get_untracked() {
-                    if let Some(row) = library::history_row(&history.get()) {
-                        list.push(row);
-                    }
-                }
-                let configured = module_order(&modules.get());
-                let mut candidates = vec![
-                    ("hotMovies", "热门电影", movies.get(), "movie"),
-                    ("hotDuanju", "热播短剧", duanju.get(), "duanju"),
-                    ("bangumiCalendar", "新番放送", bangumi.get(), "anime"),
-                    ("hotTvShows", "热门剧集", tv_shows.get(), "tv"),
-                    ("hotVarietyShows", "热门综艺", variety.get(), "show"),
-                    ("upcomingContent", "即将上映", upcoming.get(), "upcoming"),
-                ];
-                candidates.sort_by_key(|(id, _, _, _)| {
-                    configured.iter().position(|key| key == *id).unwrap_or(99)
-                });
-                for (id, title, items, kind) in candidates {
-                    if items.is_empty() || !module_visible(id, &modules.get()) {
-                        continue;
-                    }
-                    list.push(Row {
-                        id: id.to_owned(),
-                        title: title.to_owned(),
-                        kind: kind.to_owned(),
-                        items,
-                    });
-                }
-                rows_inner.set(list);
                 stage_inner.set(format!(
                     "done m={} d={} b={} t={} v={} u={} h={}",
                     movies.get().len(), duanju.get().len(), bangumi.get().len(),

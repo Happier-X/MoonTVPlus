@@ -782,10 +782,40 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 // The picture is on screen: the system must not sleep it.
                 .child(super::keep_awake::element())
                 .child(super::orientation::element(landscape.clone()))
+                .child(when({ let landscape = landscape.clone(); move || !standalone_mode && !landscape.get() }, {
+                    let selection = selection.clone();
+                    let sources = sources.clone();
+                    let save = save_progress.clone();
+                    let back = back.clone();
+                    move || view().w_full().flex_row().items_center().gap_2().px_3().py_2().flex_shrink_0()
+                        .child(view().w(px(40.0)).h(px(40.0)).flex_shrink_0().items_center().justify_center()
+                            .on_press({
+                                let sources = sources.clone();
+                                let save = save.clone();
+                                let back = back.clone();
+                                move || {
+                                    if !sources.source_trial() { sources.cancel_source(); }
+                                    save(true);
+                                    back();
+                                }
+                            })
+                            .child(image(super::ICON_BACK).w(px(24.0)).h(px(24.0)).tint_color(rgba(0xFFFFFFFF))))
+                        .child(text({
+                            let selection = selection.clone();
+                            move || {
+                                let selected = selection.get();
+                                if selected.info.episodes.len() > 1 {
+                                    format!("{} · 第 {} 集", selected.info.title, selected.index + 1)
+                                } else {
+                                    selected.info.title
+                                }
+                            }
+                        }).flex_1().min_w(px(0.0)).number_of_lines(2).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
+                }))
                 // The stage: the picture and its controls. Full screen takes
                 // all of it; in portrait a 16:9 picture leaves the details
                 // room without a black band between them.
-                .child(view().relative().w_full().overflow_hidden()
+                .child(view().relative().w_full().overflow_hidden().flex_shrink_0()
                     .h({
                         let page = page_size.clone();
                         let landscape = landscape.clone();
@@ -1735,19 +1765,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         let switch = switch_below.clone();
                         let shown = cast_visible;
                         let info = selection.get().info;
-                        let meta = [info.source_name.clone(), info.year.clone(), info.remarks.clone()]
+                        let meta = [info.year.clone(), info.rating.clone(), info.remarks.clone()]
                             .into_iter()
                             .filter(|part| !part.is_empty())
                             .collect::<Vec<_>>()
                             .join(" · ");
-                        let title = if info.rating.is_empty() {
-                            info.title.clone()
-                        } else {
-                            format!("{}  {}", info.title, info.rating)
-                        };
                         scroll().w_full().flex_1().child(
-                            view().w_full().flex_col().gap(px(8.0)).px_4().pt_2().pb_safe_area_plus(px(16.0))
-                                .child(text({ let selection = selection.clone(); move || format!("{} · 第 {} 集", title, selection.get().index + 1) }).text_size(px(18.0)).text_color(rgba(0xFFFFFFFF)))
+                            view().w_full().flex_col().gap(px(12.0)).px_4().pt_2().pb_safe_area_plus(px(16.0))
                                 .child(when({ let meta = meta.clone(); move || !meta.is_empty() }, move || {
                                     text(meta.clone()).text_size(px(12.0)).text_color(rgba(0xFFFFFF99))
                                 }))
@@ -1770,22 +1794,31 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                             let saved = favorite.clone();
                                             move || if saved.get() { "已收藏" } else { "收藏" }.to_string()
                                         }).text_size(px(13.0)).text_color(rgba(0xFFFFFFFF))))
-                                    .child(when({ let room = room.clone(); let has_other = has_other_source.clone();
-                                        let playback_error = error.clone();
-                                        move || playback_error.get().is_empty() && !room.is_member() && has_other() }, {
-                                        let switch = switch_out.clone();
-                                        move || view().h(px(36.0)).px_3().justify_center().rounded(px(8.0))
-                                            .bg(rgba(0xFFFFFF1F)).on_press(switch.clone())
-                                            .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
-                                    }))
                                     .child(view().h(px(36.0)).px_3().justify_center().rounded(px(8.0)).bg(rgba(0xFFFFFF1F)).on_press(move || {
                                         if !source_busy.get_untracked() { shown.set(!shown.get_untracked()); }
                                     }).child(text("投屏").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))))
-                                // The episodes come straight after the title
-                                // block, not below the cast and download blocks.
-                                .child(episode_selector(picker.clone(), selection, room.clone(), move |index| {
-                                    switch(index);
-                                }))
+                                .child(view().w_full().flex_col().gap_2().p_3().rounded(px(12.0)).bg(rgba(0xFFFFFF12))
+                                    .child(view().flex_row().items_center().gap_2()
+                                        .child(text({
+                                            let selection = selection.clone();
+                                            move || {
+                                                let source = selection.get().info.source_name;
+                                                if source.is_empty() { "选集".to_owned() } else { format!("片源：{source}") }
+                                            }
+                                        }).flex_1().min_w(px(0.0)).truncate().text_size(px(14.0)).text_color(rgba(0xFFFFFFFF)))
+                                        .child(when({
+                                            let room = room.clone();
+                                            let has_other = has_other_source.clone();
+                                            move || !room.is_member() && has_other()
+                                        }, {
+                                            let switch = switch_out.clone();
+                                            move || view().h(px(36.0)).px_3().justify_center().rounded(px(8.0))
+                                                .bg(rgba(0xFFFFFF1F)).on_press(switch.clone())
+                                                .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
+                                        })))
+                                    .child(episode_selector(picker.clone(), selection, room.clone(), move |index| {
+                                        switch(index);
+                                    })))
                                 .child(when({
                                     let offline = offline.clone();
                                     let selection = selection.clone();
