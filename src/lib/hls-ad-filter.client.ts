@@ -72,7 +72,9 @@ function parsePlaylist(lines: string[]): PlaylistItem[] {
         block.push(uri);
         j++;
       }
-      const lowered = uri.toLowerCase();
+      const proxyQuery = uri.trim().match(/^(?:https?:\/\/[^/]+)?\/api\/proxy\/vod\/segment\?([^#]*)/i);
+      const originalUri = proxyQuery && new URLSearchParams(proxyQuery[1]).get('url');
+      const lowered = (originalUri || uri).toLowerCase();
       const isAd = AD_KEYWORDS.some((keyword) =>
         lowered.includes(keyword.toLowerCase())
       );

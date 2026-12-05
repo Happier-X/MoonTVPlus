@@ -545,7 +545,7 @@ function PlayPageClient() {
     setDuanjuVerticalDisabled(isDuanjuVerticalDisabled());
   }, []);
 
-  // 工具栏去广告开关：用于外部播放器及鸿蒙原生 HLS，默认 false
+  // 工具栏去广告开关：用于外部播放器，默认 false
   const [externalPlayerAdBlock, setExternalPlayerAdBlock] = useState<boolean>(() => {
     if (typeof window !== 'undefined') {
       const v = localStorage.getItem('external_player_adblock');
@@ -1813,7 +1813,7 @@ function PlayPageClient() {
   const nativeHlsAdBlockEnabled =
     isHarmonyOS &&
     harmonyHlsPlaybackMode === 'native' &&
-    externalPlayerAdBlock;
+    blockAdEnabled;
 
   // 视频清晰度列表
   const [videoQualities, setVideoQualities] = useState<Array<{ name: string, url: string }>>([]);
@@ -4222,17 +4222,6 @@ function PlayPageClient() {
       // 隐私模式等场景可能禁用 localStorage，但不应阻止本次切换。
     }
     setHarmonyHlsPlaybackMode(mode);
-  };
-
-  const toggleToolbarAdBlock = () => {
-    if (
-      isHarmonyOS &&
-      harmonyHlsPlaybackMode === 'native' &&
-      isHlsPlaybackUrl(videoUrl)
-    ) {
-      prepareHarmonyHlsReinit();
-    }
-    setExternalPlayerAdBlock(!externalPlayerAdBlock);
   };
 
   // Wake Lock 相关函数
@@ -8342,6 +8331,7 @@ function PlayPageClient() {
 
         artPlayerRef.current.on('destroy', () => {
           clearPlayerTimeouts();
+          playRecordJumpLayerRef.current = null;
         });
 
         artPlayerRef.current.on('flip', syncAnime4KCanvasFlip);
@@ -9475,6 +9465,14 @@ function PlayPageClient() {
                     },
                   });
 
+                  const jumpLayer = playRecordJumpLayerRef.current;
+                  schedulePlayerTimeout(() => {
+                    if (playRecordJumpLayerRef.current === jumpLayer) {
+                      artPlayerRef.current.layers.remove('play-record-jump');
+                      playRecordJumpLayerRef.current = null;
+                    }
+                  }, 5000);
+
                   // 绑定事件
                   const jumpBtn = document.getElementById('play-record-jump-btn');
                   const dismissBtn = document.getElementById('play-record-dismiss-btn');
@@ -9532,7 +9530,7 @@ function PlayPageClient() {
           };
 
           // 延迟检查，确保播放器已经稳定
-          setTimeout(checkPlayRecordJump, 500);
+          schedulePlayerTimeout(checkPlayRecordJump, 500);
         });
 
         // 监听视频时间更新事件，实现跳过片头片尾
@@ -11021,7 +11019,7 @@ function PlayPageClient() {
 
                       {/* 外部播放器去广告开关（不影响页面内置播放器） */}
                       <button
-                        onClick={toggleToolbarAdBlock}
+                        onClick={() => setExternalPlayerAdBlock(!externalPlayerAdBlock)}
                         className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-all duration-200 shadow-sm hover:shadow-md cursor-pointer border flex-shrink-0 ${externalPlayerAdBlock
                           ? 'bg-gradient-to-r from-blue-500 to-indigo-600 hover:from-blue-600 hover:to-indigo-700 text-white border-blue-400'
                           : 'bg-white hover:bg-gray-100 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-200 border-gray-300 dark:border-gray-600'
