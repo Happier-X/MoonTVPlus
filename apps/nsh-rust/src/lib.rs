@@ -193,6 +193,9 @@ struct Movie {
     elapsed: String,
     /// Exact authenticated record for the continue-watching handoff.
     resume: Option<History>,
+    /// Episodes the source gained since this record was written (0 hides the
+    /// badge), as the web's continue-watching card shows it.
+    new_episodes: i64,
     release_date: Option<String>,
 }
 
@@ -215,6 +218,12 @@ struct History {
     total_time: f64,
     save_time: f64,
     source_name: String,
+    /// Record fields the web writes too: the episode count the record was
+    /// written against, the count it already reported as new, and whether the
+    /// title is a short drama (kept out of the episode-count refresh).
+    total_episodes: i64,
+    new_episodes: i64,
+    is_duanju: bool,
 }
 
 enum ApiError {
@@ -614,6 +623,9 @@ fn parse_history(text: &str) -> Vec<History> {
             total_time: value["total_time"].as_f64().unwrap_or(0.0),
             save_time: value["save_time"].as_f64().unwrap_or(0.0),
             source_name: value["source_name"].as_str().unwrap_or_default().to_owned(),
+            total_episodes: value["total_episodes"].as_i64().unwrap_or(0),
+            new_episodes: value["new_episodes"].as_i64().unwrap_or(0),
+            is_duanju: value["is_duanju"].as_bool().unwrap_or(false),
         })
         .filter(|item| !item.title.is_empty())
         .collect();
@@ -694,6 +706,9 @@ pub fn App() -> impl IntoElement {
     let variety = signal(Vec::<Movie>::new());
     let upcoming = signal(Vec::<Movie>::new());
     let history = signal(Vec::<History>::new());
+    // Fresh episode counts of the newest play records, keyed by `source+id`, so
+    // continue-watching can mark the ones that gained episodes.
+    let episode_counts = signal(Vec::<(String, i64)>::new());
     let search_query = signal(Storage::get_item("last_search").unwrap_or_default());
     let search_state = signal(search::SearchSnapshot::default());
     let search_origin = signal("home");
@@ -852,6 +867,7 @@ pub fn App() -> impl IntoElement {
         let variety = variety.clone();
         let upcoming = upcoming.clone();
         let history = history.clone();
+        let episode_counts = episode_counts.clone();
         let modules = modules.clone();
         let loading = home_loading.clone();
         let error = error.clone();
@@ -879,6 +895,7 @@ pub fn App() -> impl IntoElement {
             let variety = variety.clone();
             let upcoming = upcoming.clone();
             let history = history.clone();
+            let episode_counts = episode_counts.clone();
             let modules = modules.clone();
             let loading = loading.clone();
             let error = error.clone();
@@ -896,7 +913,7 @@ pub fn App() -> impl IntoElement {
                 let publish_rows = || {
                     let mut list = Vec::new();
                     if home_continue.get_untracked() {
-                        if let Some(row) = library::history_row(&history.get()) {
+                        if let Some(row) = library::history_row(&history.get(), &episode_counts.get_untracked()) {
                             list.push(row);
                         }
                     }
@@ -1056,6 +1073,40 @@ pub fn App() -> impl IntoElement {
                         }
                         Err(()) => error.set("继续观看加载超时，可刷新重试".into()),
                     }
+                    if home_revision.get_untracked() != request { return; }
+                    // 网页 ContinueWatching 会把最近六条普通记录（排除短剧与直链）
+                    // 的集数重新读一遍，新集数超过记录里的总集数时显示角标。
+                    let keys = history.get_untracked().into_iter()
+                        .filter(|item| !item.is_duanju && item.total_episodes >= 1
+                            && !item.key.starts_with("directplay+"))
+                        .take(6)
+                        .map(|item| item.key)
+                        .collect::<Vec<_>>();
+                    if keys.is_empty() { return; }
+                    let mut counts = Vec::new();
+                    for key in keys {
+                        let Some((source, id)) = key.split_once('+')
+                            .filter(|(source, id)| !source.is_empty() && !id.is_empty()) else { continue; };
+                        let path = format!("/api/detail?source={}&id={}",
+                            urlencoding::encode(source), urlencoding::encode(id));
+                        let read = bounded(api(&server_value, &token_value, &path, "GET", None, true),
+                            timer(Duration::from_secs(6))).await;
+                        if home_revision.get_untracked() != request { return; }
+                        if let Ok(Ok((200, text, next))) = read {
+                            if let Some(next) = next {
+                                token.set(next.clone());
+                                let _ = Storage::set_item("token", &next);
+                            }
+                            if let Some(count) = serde_json::from_str::<serde_json::Value>(&text).ok()
+                                .and_then(|value| value["episodes"].as_array().map(Vec::len))
+                            {
+                                counts.push((key, count as i64));
+                            }
+                        }
+                    }
+                    if counts.is_empty() { return; }
+                    episode_counts.set(counts);
+                    publish_rows();
                 };
                 let (_, loaded, _) = join3(settings_future, rows_future, records_future).await;
                 if home_revision.get_untracked() != request { return; }
@@ -4044,6 +4095,8 @@ fn history_card(
 ) -> impl IntoElement {
     let poster = movie.poster.clone();
     let progress = movie.progress as f32;
+    // 新集数角标：网页 ContinueWatching 快照认为有新增集数时在封面右上角打点。
+    let new_episodes = movie.new_episodes;
     let width = px(180.0 * scale);
     view()
         .w(width)
@@ -4107,6 +4160,28 @@ fn history_card(
                                 ),
                         ),
                 )
+                .child(when(
+                    move || new_episodes > 0,
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(4.0 * scale))
+                            .right(px(4.0 * scale))
+                            .w(px(18.0 * scale))
+                            .h(px(18.0 * scale))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(9.0 * scale))
+                            .bg(rgba(0x0EA5E94D))
+                            .child(
+                                view()
+                                    .w(px(9.0 * scale))
+                                    .h(px(9.0 * scale))
+                                    .rounded(px(4.5 * scale))
+                                    .bg(rgba(0x0EA5E9FF)),
+                            )
+                    },
+                ))
                 .child(when(
                     move || progress > 0.0,
                     move || {

@@ -468,6 +468,7 @@ impl Controller {
                                         index: (target + 1) as f64,
                                         play_time: position, total_time: duration,
                                         save_time: 0.0, source_name: info.source_name.clone(),
+                                        ..Default::default()
                                     }));
                                     this.migrate_record(&from_source, &from_id, target, position, duration);
                                 }
@@ -1111,6 +1112,7 @@ fn source_checkpoint(info: &Info, index: usize, position: f64, duration: f64) ->
         source_name: info.source_name.clone(), save_time: 0.0,
         play_time: if position.is_finite() { position.max(0.0) } else { 0.0 },
         total_time: if duration.is_finite() { duration.max(0.0) } else { 0.0 },
+        ..Default::default()
     }
 }
 
