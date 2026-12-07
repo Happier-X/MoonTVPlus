@@ -349,12 +349,28 @@ async fn login(server: &str, user: &str, password: &str) -> Result<String, Strin
 /// visible and retryable instead of only reaching the log.
 const RECORD_FAILED: &str = "记录保存失败，可重试";
 
+/// `is_anime` as the web writes it: `/动画|動漫|动漫|anime|アニメ/i` over the CMS
+/// `type_name`.
+fn is_anime_type(type_name: &str) -> bool {
+    let text = type_name.to_lowercase();
+    !text.is_empty() && ["动画", "動漫", "动漫", "anime", "アニメ"]
+        .iter().any(|word| text.contains(word))
+}
+
+/// `is_duanju` as the web writes it (`isDuanjuTypeName`), so a record written by
+/// the phone routes to the vertical short-drama player on the web too.
+fn is_duanju_type(type_name: &str) -> bool {
+    let text = type_name.to_lowercase();
+    !text.is_empty() && ["短剧", "短视频", "微短剧"]
+        .iter().any(|word| text.contains(word))
+}
+
 fn save_play_record(server: &str, token: &str, selection: &detail::Selection, position: f64, duration: f64,
     failed: Signal<String>) {
     // Unknown native duration must never overwrite a valid site record with 1 second.
     if !position.is_finite() || !duration.is_finite()
         || position < 0.0 || duration <= 0.0 || position > duration { return; }
-    let record = json!({
+    let mut record = json!({
         "title": selection.info.title,
         "source_name": selection.info.source_name,
         "year": selection.info.year,
@@ -366,7 +382,16 @@ fn save_play_record(server: &str, token: &str, selection: &detail::Selection, po
         // Milliseconds, as the web client writes it, so both sort together.
         "save_time": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as f64).unwrap_or(0.0),
+        // The web needs this required field to rebuild a record card; the phone
+        // keeps the title it opened, which is what the card searches with.
+        "search_title": selection.info.title,
+        "is_anime": is_anime_type(&selection.info.type_name),
     });
+    // The web omits `is_duanju` when it cannot tell, so a record the vertical
+    // page marked stays marked; only a short-drama type name writes it here.
+    if is_duanju_type(&selection.info.type_name) {
+        record["is_duanju"] = json!(true);
+    }
     let body = json!({
         "key": format!("{}+{}", selection.info.source, selection.info.id),
         "record": record,
@@ -438,8 +463,16 @@ fn parse_bangumi(text: &str) -> Vec<Movie> {
     let Some(days) = json.as_array() else {
         return Vec::new();
     };
+    // 首页「新番放送」只展示当天放送的番剧，与网页 `src/app/page.tsx` 的
+    // `todayAnimes`（`weekday.en === 今天`）一致，而不是把一周平铺。
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    use chrono::Datelike;
+    let today = WEEKDAYS[chrono::Local::now().weekday().num_days_from_sunday() as usize];
     let mut movies = Vec::new();
     for day in days {
+        if day["weekday"]["en"].as_str() != Some(today) {
+            continue;
+        }
         let Some(items) = day["items"].as_array() else {
             continue;
         };
