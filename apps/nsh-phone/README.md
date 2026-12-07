@@ -1,6 +1,6 @@
 # MoonTVPlus · Native Shell 迁移（Phase 1）
 
-这条线用 Native Shell 重做手机端，现有 KMP 版保留在 apps/android-phone 并行，不改动它。
+这条线用 Native Shell 重做手机端；旧的 KMP 版手机端已移除（需要时见 Git 历史），手机端现在统一走 Native Shell，正式发布线是 apps/nsh-rust。
 本轮只做一条端到端竖切：登录 -> 首页 -> 详情/选集 -> ExoPlayer 播放 -> 重启恢复登录和续播。
 不使用 WebView。
 
