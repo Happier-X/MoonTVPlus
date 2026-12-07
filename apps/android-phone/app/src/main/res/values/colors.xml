@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <!-- Selene 浅色 scaffold 背景与纯白窗口背景分开，启动页用渐变，避免闪白。 -->
-    <color name="window_bg">#FFFFFF</color>
-</resources>
