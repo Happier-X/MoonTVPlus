@@ -2084,26 +2084,46 @@ fn episode_selector(
                 move || {
                     let selected = selection.get();
                     let Some((_, group)) = cells.groups.get(cells.visible_group(selected.index)) else { return Vec::new(); };
+                    // 网页选集把本地进度超过一秒的集标成“已观看过”。
+                    let watched = watched_episodes(&selected.info);
                     let mut episodes = group.iter().map(|&index| {
                         let title = selected.info.episode_titles.get(index).map(|value| value.trim())
                             .filter(|title| !title.is_empty()).map(str::to_owned)
                             .unwrap_or_else(|| format!("第 {} 集", index + 1));
-                        (index, title)
+                        (index, title, watched.contains(&index))
                     }).collect::<Vec<_>>();
                     if sort.get() { episodes.reverse(); }
                     episodes
                 },
-                |item: &(usize, String)| item.0,
-                move |item: ReadSignal<(usize, String)>, _| {
+                |item: &(usize, String, bool)| item.0,
+                move |item: ReadSignal<(usize, String, bool)>, _| {
                     let index = item.get_untracked().0;
                     let room = room.clone();
                     let play = play.clone();
-                    view().min_w(px(0.0)).h(px(36.0)).px_1().items_center().justify_center().rounded(px(8.0))
-                        .bg(move || if selection.get().index == index { BRAND } else { AdaptiveColor::from(rgba(0xFFFFFF26)) })
+                    let style = item.clone();
+                    let dot = item.clone();
+                    let ink = item.clone();
+                    view().relative().min_w(px(0.0)).h(px(36.0)).px_1().items_center().justify_center().rounded(px(8.0))
+                        .bg(move || {
+                            let (index, _, watched) = style.get();
+                            if selection.get().index == index { BRAND }
+                            else if watched { AdaptiveColor::from(rgba(0x10B98126)) }
+                            else { AdaptiveColor::from(rgba(0xFFFFFF26)) }
+                        })
                         .on_press(move || {
                             if !room.is_member() && selection.get_untracked().index != index { play(index); }
                         })
-                        .child(text(move || item.get().1).number_of_lines(2).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)))
+                        .child(text(move || ink.get().1).number_of_lines(2).text_size(px(12.0))
+                            .text_color(move || {
+                                let (index, _, watched) = item.get();
+                                if watched && selection.get().index != index { rgba(0x6EE7B7FF) }
+                                else { rgba(0xFFFFFFFF) }
+                            }))
+                        .child(when(
+                            move || { let (index, _, watched) = dot.get(); watched && selection.get().index != index },
+                            move || view().absolute().top(px(3.0)).right(px(3.0))
+                                .w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(rgba(0x10B981FF)),
+                        ))
                 },
             )))
     })
@@ -2154,6 +2174,21 @@ pub(crate) fn episode_progress(source: &str, id: &str, index: usize) -> Option<(
     if source.is_empty() || id.is_empty() { return None; }
     load_episode_progress(&detail::Info { source: source.to_owned(), id: id.to_owned(),
         ..Default::default() }, index)
+}
+
+/// Episodes already watched on this source+id: the local progress saved above
+/// one second, which is what the web's green "已观看过" dot marks in its
+/// episode grid (`EpisodeSelector`).
+fn watched_episodes(info: &detail::Info) -> Vec<usize> {
+    if info.source.is_empty() || info.id.is_empty() { return Vec::new(); }
+    let prefix = format!("{EPISODE_PROGRESS_PREFIX}{}+{}:", info.source, info.id);
+    let mut indices = Storage::get_all_keys().into_iter()
+        .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
+        .filter_map(|index| index.parse::<usize>().ok())
+        .filter(|index| load_episode_progress(info, *index).is_some())
+        .collect::<Vec<_>>();
+    indices.sort_unstable();
+    indices
 }
 
 fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64, f64)> {
