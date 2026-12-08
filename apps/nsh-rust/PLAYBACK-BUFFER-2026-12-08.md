@@ -227,12 +227,27 @@ nsh-core 的 payload 也没有（`events.rs:196-202` 只有两个字段）。
 - `git status` / `git log` / `git diff` / `git diff --check`（无空白错误）。
 - 纯文本 `grep`，限定在 `apps/nsh-rust` 与 `~/.cargo/registry` 的具体
   包目录内，排除 `target/`、`.git/`、`node_modules/`。
-- **没做**（按要求）：`nsh check`、`cargo check`、`cargo test`、`nsh test`、
-  `nsh package`、任何编译/打包/浏览器/模拟器/实机操作。因此：
-  - 本轮新增的四个单测**没有被执行**；
-  - 改动**没有经过编译器验证**（含借用/闭包 `Fn` 性、`when()` 用法），
-    这一条请负责人放进一次轻量编译检查（`nsh check` 一次即可）。
-- 没有启动任何常驻进程，没有创建临时目录，没有后台服务（§11）。
+- 代码写完后主动没跑任何编译；经负责人单独批准，随后**跑了一次**
+  `CARGO_BUILD_JOBS=1 nsh check`（复用 `target/`，同一时刻只这一个重任务）：
+
+  ```
+  $ CARGO_BUILD_JOBS=1 nsh check
+  ✓ checked nsh-app-moontvplus-rust (20.0s, 4 warnings: -v shows them)
+  ✓ built the Rust crate nsh-app-moontvplus-rust (47.6s, 2 warnings: -v shows them)
+  warn moontvplus-rust/native exports one item without a doc comment, which TSX sees in its declarations: App
+  ```
+
+  通过（exit 0）。警告条数与基线（`8bc072f`）一致：4 条（其中 2 条是既有的
+  `proxy.rs` dead-code：`STORE`、`reset_image_stats`——本轮用 grep 确认这两个
+  名字在 `playback.rs` 之外仍然只出现在 `proxy.rs` 的定义处；另外 2 条是 nsh
+  自身的既有提示）与 built 行 2 条，另加上面那条 TSX 声明提示，与
+  `PLAYBACK-ERROR-2026-12-08.md:137-142` 记录的基线逐行同形。**`nsh check`
+  不带 `-v` 不列出警告原文**，所以「就是这两条」是按基线与 grep 推断，不是
+  本轮逐条读到的。
+- **仍然没做**：`cargo test` / `nsh test` / `nsh package` / 浏览器 / 模拟器 /
+  实机。因此本轮新增的四个单测**仍然没有被执行**，缓冲提示的 1.0 秒阈值、
+  平台在 HLS 上是否真的发 `BUFFER` 事件，都还是未实测状态（§4.1/§9）。
+- 没有启动任何常驻进程，没有留下临时目录，没有后台服务（§11）。
 
 ## 8. 给负责人的人工测试清单
 
@@ -275,8 +290,11 @@ nsh-core 的 payload 也没有（`events.rs:196-202` 只有两个字段）。
    影响流畅度的因素。它不在「状态缺陷」范围内，需要负责人决定是否单独立项。
 4. **预缓冲必须由 NSH 侧提供**（§6.1）。在拿到 buffered 秒数之前，任何
    「进度条显示已缓冲」的实现都只能是假的，本轮按需求明确拒绝。
-5. 本轮改动**未经编译**（§7）：闭包是否满足 `Fn`、`when()` 的类型推断、
-   新增 `BufferStall` 是否有未使用告警，都要靠一次 `nsh check` 收口。
+5. 本轮改动**已过一次 `nsh check`**（§7，exit 0，警告数与基线一致），所以
+   借用/闭包 `Fn` 性、`when()` 的类型推断、新增 `BufferStall` 的告警面都已
+   收口；但**新增的四个单测没有执行**（`cargo test` 未获批准），它们只被
+   `cargo check` 编译过——逻辑是否如注释所述仍是推断，要靠执行一次测试或
+   实机确认。
 6. 安卓 `MediaPlayer` 在 HLS 上是否也会发 `MEDIA_INFO_BUFFERING_START`——
    代码里注册了监听，但是否真的会在 HLS 卡顿时触发，只有实机 logcat 能证明。
    如果它在 HLS 下根本不触发，本轮修的是一个「未来的坑」，用户那次的
@@ -288,4 +306,7 @@ nsh-core 的 payload 也没有（`events.rs:196-202` 只有两个字段）。
 - 本轮创建/遗留的临时目录、临时 profile、缓存目录：无。
 - 本轮遗留的后台服务：无（代理是应用内线程，属应用运行时，本轮从未启动
   应用）。
-- 未运行任何编译/测试/打包/设备命令，因此没有任何需要清理的构建进程。
+- 本轮只跑过一次 `nsh check`（前台、带超时、同一时刻唯一的重任务），它自己
+  在结束时退出，没有留下后台进程；构建产物只落在既有 `target/` 里（属复用，
+  未另建目录）。
+- 检查输出临时文件 `/tmp/nsh-check-1.log` 用完已删除。
