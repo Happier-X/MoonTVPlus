@@ -203,6 +203,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     }};
     let qualities = signal(Vec::<String>::new());
     let quality = signal(0_usize);
+    // 「自动」= 档位由代理按这条会话的实测吞吐选（从最低码率起步）；
+    // `false` = 用户手选了固定码率，自适应该让位。
+    let quality_auto = signal(true);
     let bar_width = signal(0.0_f32);
     let controls_height = signal(80.0_f32);
     let bar_start = signal(None::<f32>);
@@ -417,6 +420,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let switch_restart = restart_attempt.clone();
     let quality_revision = signal(0_u64);
     let quality_instance = current_instance.clone();
+    let quality_auto_state = quality_auto.clone();
     effect(move || {
         let revision = quality_revision.get_untracked() + 1;
         quality_revision.set(revision);
@@ -437,6 +441,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let switch_handle = switch_handle.clone();
         let switch_restart = switch_restart.clone();
         let valid = quality_instance.clone();
+        let auto_state = quality_auto_state.clone();
         let task = spawn(async move {
             if let Ok(response) = fetch(HttpRequest::get(url)).await {
                 if !valid() || quality_revision.get() != revision
@@ -449,6 +454,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             let default = json["default"].as_u64().unwrap_or(0) as usize;
                             if labels.len() > 1 {
                                 selected_quality.set(default.min(labels.len() - 1));
+                                // 换集/换源回到「自动」：新会话从最低码率起步。
+                                auto_state.set(true);
                                 state.set(labels);
                                 let position = switch_position.get();
                                 switch_target.set(Some(position));
@@ -463,6 +470,60 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         });
         std::mem::forget(task);
     });
+
+    // 「自动」画质的换档落地。代理是唯一看得见每条会话实测吞吐的地方（每次
+    // 分片下载都算在它身上），这里每几秒问它一次该用哪一档；真的换了档就用
+    // 现有的「按当前进度重载媒体」那条路（和手动换画质同一条），不另开一套
+    // 播放逻辑。降档在卡顿/超时时由代理判定，升档要连续达标且有安全余量。
+    {
+        let auto = quality_auto.clone();
+        let auto_port = port.clone();
+        let auto_selection = selection.clone();
+        let auto_played = quality.clone();
+        let auto_restart = restart_attempt.clone();
+        let auto_target = seek_target.clone();
+        let auto_position = position.clone();
+        let auto_paused = paused.clone();
+        let auto_loaded = loaded.clone();
+        let auto_buffering = buffering_attempt.clone();
+        let auto_error = error.clone();
+        let auto_valid = current_instance.clone();
+        let task = spawn(async move {
+            loop {
+                timer(Duration::from_secs(5)).await;
+                if !auto_valid() { break; }
+                if !auto.get_untracked() || !auto_loaded.get_untracked() || auto_paused.get_untracked() {
+                    continue;
+                }
+                // 失败的媒体会话交给播放器自己的错误处理（换源/重试），这里不插手
+                // 自动重载，免得和中断提示抢同一条会话。
+                if !auto_error.get_untracked().is_empty() { continue; }
+                let request_port = auto_port.get_untracked();
+                let current = auto_selection.get_untracked();
+                if request_port == 0 || current.url.is_empty() || is_direct_file(&current) { continue; }
+                // 卡顿信号（`BufferStall` 认为这一轮在等数据）交给代理当一次
+                // 吞吐不足的样本，它据此降一档。
+                let waiting = auto_buffering.get_untracked() == Some(auto_restart.get_untracked());
+                let url = format!(
+                    "http://127.0.0.1:{request_port}/auto?u={}&stall={}",
+                    urlencoding::encode(&current.url),
+                    if waiting { 1 } else { 0 }
+                );
+                let Ok(response) = fetch(HttpRequest::get(url)).await else { continue };
+                if !auto_valid() || !auto.get_untracked() || response.status() != 200 { continue; }
+                let Ok(json) = serde_json::from_str::<serde_json::Value>(&response.text()) else { continue };
+                let Some(index) = json["index"].as_u64().map(|value| value as usize) else { continue };
+                // 这段往返里换了集/换了源/退了自动：这条建议已经过期。
+                if !auto_valid() || !auto.get_untracked()
+                    || auto_selection.get_untracked().url != current.url { continue; }
+                if index == auto_played.get_untracked() { continue; }
+                auto_played.set(index);
+                auto_target.set(Some(auto_position.get_untracked()));
+                auto_restart.set(auto_restart.get_untracked() + 1);
+            }
+        });
+        std::mem::forget(task);
+    }
 
     let notice = signal(String::new());
     // Last play-record attempt, kept so a failed write can be retried instead of
@@ -710,6 +771,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let danmaku_overlay = danmaku.clone();
     let danmaku_toggle = danmaku.clone();
     let video_quality = quality.clone();
+    let video_quality_auto = quality_auto.clone();
     let video_next_episode = switch_episode.clone();
     let make_source_port = port.clone();
     let make_source_selection = selection.clone();
@@ -957,7 +1019,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             if is_direct_file(&selected) {
                 return selected.url;
             }
-            format!("{}&r={attempt}", proxy::playback_source(make_source_port.get(), &selected.url, video_quality.get()))
+            // 「自动」不带码率下标：代理按这条会话的实测吞吐选档。
+            let quality = if video_quality_auto.get() { None } else { Some(video_quality.get()) };
+            format!("{}&r={attempt}", proxy::playback_source(make_source_port.get(), &selected.url, quality))
         }).flex_1().controls(false).paused({
             let paused = paused.clone();
             move || paused.get() || restore_pending.get() || (seek_target.get().is_some() && !seek_issued.get())
@@ -1459,6 +1523,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             };
             let qualities_e = qualities.clone();
             let quality_e = quality.clone();
+            let quality_auto_e = quality_auto.clone();
             let keep_e = keep_position.clone();
             let target_e = seek_target.clone();
             let restart_e = video_restart.clone();
@@ -1771,8 +1836,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 panel.set(if open { "" } else { "quality" });
                                 poke();
                             }})
-                            .child(text({ let qualities = qualities_e.clone(); let current = quality_e.clone(); move || {
-                                if qualities.get().get(current.get()).is_some() { "画质" } else { "自动" }
+                            .child(text({ let qualities = qualities_e.clone(); let current = quality_e.clone(); let auto = quality_auto_e.clone(); move || {
+                                if auto.get() { "自动" } else if qualities.get().get(current.get()).is_some() { "画质" } else { "自动" }
                             }}).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF))))
                         .child(when({ let landscape = landscape.clone(); move || landscape.get() }, {
                             let panel = panel_d.clone();
@@ -1846,22 +1911,41 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 .child(when({ let panel = panel_d.clone(); move || panel.get() == "quality" }, move || {
                     let labels = qualities_e.clone(); let current = quality_e.clone(); let position = keep_e.clone();
                     let target = target_e.clone(); let restart = restart_e.clone(); let panel = panel_d.clone();
+                    let auto = quality_auto_e.clone();
                     scroll().absolute().top(px(48.0)).right(px(12.0)).bottom(move || px(controls_height.get()))
                         .child(view()
                         .flex_col().gap(px(2.0)).p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
+                        // 「自动」永远在列表最上面：从最低码率起步，之后按实测带宽升降。
+                        .child({
+                            let panel = panel.clone(); let target = target.clone(); let restart = restart.clone();
+                            let position = position.clone(); let auto = auto.clone(); let highlight = auto.clone();
+                            view().px_4().py_2().rounded(px(8.0))
+                                .bg(move || if highlight.get() { BRAND } else { AdaptiveColor::from(rgba(0x00000000)) })
+                                .on_press(move || {
+                                    panel.set("");
+                                    if auto.get() { return; }
+                                    let now = position.get();
+                                    auto.set(true);
+                                    target.set(Some(now));
+                                    restart.set(restart.get() + 1);
+                                })
+                                .child(text("自动").text_color(rgba(0xFFFFFFFF)))
+                        })
                         .child(each(
                             move || labels.get().into_iter().enumerate().collect::<Vec<_>>(),
                             |item: &(usize, String)| item.0,
                             move |item: ReadSignal<(usize, String)>, _| {
                                 let current = current.clone(); let target = target.clone(); let restart = restart.clone();
-                                let position = position.clone(); let panel = panel.clone();
+                                let position = position.clone(); let panel = panel.clone(); let auto = auto.clone();
                                 let index = item.get().0;
                                 view().px_4().py_2().rounded(px(8.0))
                                     .bg(move || if current.get() == index { BRAND } else { AdaptiveColor::from(rgba(0x00000000)) })
                                     .on_press(move || {
                                         panel.set("");
-                                        if current.get() == index { return; }
+                                        if !auto.get() && current.get() == index { return; }
                                         let now = position.get();
+                                        // 手选了固定码率：自适应该让位。
+                                        auto.set(false);
                                         current.set(index);
                                         target.set(Some(now));
                                         restart.set(restart.get() + 1);

@@ -523,7 +523,7 @@ pub fn panel(
             let local_port = port.get_untracked();
             let site_url = site.get_untracked();
             let selected_quality = quality.get_untracked();
-            let root = proxy::playback_source(local_port, &selected.url, selected_quality);
+            let root = proxy::playback_source(local_port, &selected.url, Some(selected_quality));
             let requested_selection = selected.clone();
             let requested_site = site_url.clone();
             let mime = if direct { transport_mime(original.as_ref().unwrap()) } else { "application/vnd.apple.mpegurl" };
