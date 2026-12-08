@@ -404,7 +404,12 @@ pub fn panel(
     save_phone: impl Fn() + Clone + 'static,
     pause_phone: impl Fn() + Clone + 'static,
     port: Signal<u16>,
-    quality: Signal<usize>,
+    // 投屏自己的固定档位偏好（`None` = 按基线默认取最高可用档），与手机播放
+    // 页的手选/自动互不影响；手机自动模式下的瞬时低档不会传过来。
+    cast_quality: Signal<Option<playback::QualityPick>>,
+    // 当前片源的档位标签与分辨率高度（与手机画质面板同一张表）。
+    labels: Signal<Vec<String>>,
+    heights: Signal<Vec<u32>>,
     site: Signal<String>,
     starting: std::rc::Rc<std::cell::Cell<bool>>,
 ) -> impl IntoElement {
@@ -442,7 +447,7 @@ pub fn panel(
     effect({
         let end_session = end_session.clone();
         move || {
-            let _ = (selection.get(), port.get(), quality.get(), site.get());
+            let _ = (selection.get(), port.get(), cast_quality.get(), labels.get(), heights.get(), site.get());
             generation.set(generation.get_untracked().wrapping_add(1));
             end_session();
             can_cancel.set(false);
@@ -522,7 +527,9 @@ pub fn panel(
             let relay = relay.clone();
             let local_port = port.get_untracked();
             let site_url = site.get_untracked();
-            let selected_quality = quality.get_untracked();
+            let selected_pick = cast_quality.get_untracked();
+            let selected_quality = playback::cast_rung_index(
+                selected_pick.as_ref(), &labels.get_untracked(), &heights.get_untracked());
             let root = proxy::playback_source(local_port, &selected.url, Some(selected_quality));
             let requested_selection = selected.clone();
             let requested_site = site_url.clone();
@@ -554,10 +561,13 @@ pub fn panel(
                     Ok((feedback, stream))
                 },
                 move |result| {
+                    let current_pick = cast_quality.get_untracked();
+                    let current_rung = playback::cast_rung_index(
+                        current_pick.as_ref(), &labels.get_untracked(), &heights.get_untracked());
                     let stale = !active.get() || generation.get_untracked() != ticket
                         || selection.get_untracked() != requested_selection
                         || port.get_untracked() != local_port
-                        || quality.get_untracked() != selected_quality
+                        || current_rung != selected_quality
                         || site.get_untracked() != requested_site;
                     if stale || !can_cancel.get_untracked() {
                         // Keep new starts blocked until the old session's Stop completes.
@@ -675,6 +685,50 @@ pub fn panel(
             .child(text("选择投屏设备").flex_1().text_color(rgba(0xFFFFFFFF)))
             .child(view().px_3().py_2().rounded(px(8.0)).bg(rgba(0xFFFFFF26)).on_press(scan)
                 .child(text("查找设备").text_color(rgba(0xFFFFFFFF)))))
+        // 投屏自己的画质：默认基线最高可用档，也可以固定一档；它与手机播放
+        // 页的档位分开记，手机自动模式当前用什么档不影响这里。
+        .child(when(move || !labels.get().is_empty(), move || {
+            let chips = labels;
+            let rungs = heights;
+            let pick = cast_quality;
+            view().flex_col().gap(px(2.0))
+                .child(text("投屏画质（默认最高可用档）")
+                    .text_size(px(12.0)).text_color(rgba(0xFFFFFFA6)))
+                .child(view().flex_row().flex_wrap().gap_2()
+                    .child({
+                        let pick = pick.clone();
+                        view().px_3().py_2().rounded(px(8.0))
+                            .bg(move || if playback::cast_default_highlighted(pick.get().as_ref()) {
+                                BRAND
+                            } else { AdaptiveColor::from(rgba(0x00000000)) })
+                            .on_press(move || pick.set(None))
+                            .child(text("最高").text_color(rgba(0xFFFFFFFF)))
+                    })
+                    .child(each(
+                        move || chips.get().into_iter().enumerate().collect::<Vec<_>>(),
+                        |item: &(usize, String)| item.0,
+                        move |item: ReadSignal<(usize, String)>, _| {
+                            let chips = chips.clone();
+                            let rungs = rungs.clone();
+                            let pick = pick.clone();
+                            let index = item.get().0;
+                            view().px_3().py_2().rounded(px(8.0))
+                                .bg(move || {
+                                    let preference = pick.get();
+                                    let selected = playback::cast_rung_index(
+                                        preference.as_ref(), &chips.get(), &rungs.get());
+                                    if playback::cast_rung_highlighted(preference.as_ref(), selected, index) {
+                                        BRAND
+                                    } else { AdaptiveColor::from(rgba(0x00000000)) }
+                                })
+                                .on_press(move || {
+                                    pick.set(Some(playback::quality_pick_at(
+                                        &chips.get(), &rungs.get(), index)));
+                                })
+                                .child(text(move || item.get().1).text_color(rgba(0xFFFFFFFF)))
+                        }
+                    )))
+        }))
         .child(when(move || !status.get().is_empty(), move ||
             text(move || status.get()).text_size(px(13.0)).text_color(rgba(0xFFFFFFCC))))
         .child(when(move || can_cancel.get(), move || plain_button("取消投屏", 1.0, cancel_start.clone())))
