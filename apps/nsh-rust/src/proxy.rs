@@ -363,6 +363,9 @@ pub(super) struct Ladder {
     /// 当前档位在主清单里的下标。
     pub index: usize,
     /// 连续多少次实测达标：一次快的分片不足以升档。
+    ///
+    /// 只有达标样本（`qualifies_for_upgrade`）才 +1，任何不达标样本归零，
+    /// 所以它真的是「连续」的次数。
     pub streak: u32,
     /// 还要再等多少个样本才允许换档（滞回，防抖）。
     pub cooldown: u32,
@@ -377,15 +380,59 @@ impl Ladder {
 /// 升一档要连续这么多次达标。
 pub(super) const UP_STREAK: u32 = 3;
 /// 升一档要求实测吞吐至少是当前档位码率的这个百分比（安全余量）。
+///
+/// 取 150%：一个档位要跑得稳，不能只是「刚好够」，还要留出分片突发、连接
+/// 建立、播放器预读的余量；1.5 倍是流媒体的常用经验值。它不是单独的门槛——
+/// 还要同时喂得动下一档（见 [`up_bounds`]），两者取更严的那个。
 pub(super) const UP_HEADROOM_PERCENT: u64 = 150;
 /// 换档之后的冷却样本数：连着换档是抖动，不是自适应。
 pub(super) const SHIFT_COOLDOWN: u32 = 4;
 
+/// 升一档的两条下界，都以「实测吞吐 × 100」的形式表达（调用方同样先乘 100
+/// 再比较），这样阈值比较是整数精确的，不会先除后比引入取整误差：
+///
+/// * 当前档位码率 × `UP_HEADROOM_PERCENT`：相对当前档的余量；
+/// * 下一档码率 × 100：必须真的喂得动下一档。
+///
+/// 返回 `None` 表示已经最高档，没有下一档可升。两条下界取更严者（调用方
+/// 两条都要满足）：只够当前档的余量不代表喂得动下一档，升上去就饿死；只够
+/// 下一档而没有余量，升上去又会立刻在边界振荡。这里不需要新的魔法数。
+fn up_bounds(list: &[Rung], index: usize) -> Option<(u64, u64)> {
+    let need = bits_of(*list.get(index)?);
+    let higher = next_higher(list, index);
+    if higher == index {
+        return None;
+    }
+    Some((
+        need.saturating_mul(UP_HEADROOM_PERCENT),
+        bits_of(list[higher]).saturating_mul(100),
+    ))
+}
+
+/// 纯函数：这个实测吞吐算不算一次「升档达标」样本。
+///
+/// 达标 = 同时满足 [`up_bounds`] 的两条下界（相对当前档的余量 + 喂得动下一
+/// 档）；阈值恰好相等也算达标（`>=`，与注释一致）。冷却期由调用方判断，最高
+/// 档永远不达标（没有下一档，也就没有可升的余量）。
+fn qualifies_for_upgrade(list: &[Rung], index: usize, bits_per_second: u64) -> bool {
+    let Some((headroom, next_need)) = up_bounds(list, index) else { return false };
+    let scaled = bits_per_second.saturating_mul(100);
+    scaled >= headroom && scaled >= next_need
+}
+
 /// 纯函数：一个实测样本过后这条会话的档位。
 ///
-/// 升：实测吞吐有 `UP_HEADROOM_PERCENT` 的余量、连续 `UP_STREAK` 次达标、
-/// 且不在冷却期，才升一档。降：下载失败/超时立刻降一档；实测吞吐连当前
-/// 档位的码率都不到，也在冷却期外降一档。最低档不再降，最高档不再升。
+/// 升：一个样本要「达标」才让 `streak` +1；达标 = 不在冷却期、相对当前档有
+/// `UP_HEADROOM_PERCENT` 的余量、并且喂得动下一档。连续 `UP_STREAK` 条达标
+/// 才升一档，升档后清 `streak` 并进冷却期。
+///
+/// 任何不达标样本（包括「只够当前档」这种）都把 `streak` 归零——否则
+/// 「连续 N 条达标」就只是个累加计数，前几条只够当前档、最后一条才达标也会
+/// 升档，等于把余量判据降级成「一条达标即可」。
+///
+/// 降：下载失败/超时立刻降一档并进冷却期；实测吞吐连当前档位的码率都不到，
+/// 也在冷却期外降一档。最低档不再降；最高档没有下一档，不升档、`streak` 也
+/// 不会无意义增长。
 pub(super) fn adaptive_step(list: &[Rung], state: Ladder, sample: Option<SegmentSample>) -> Ladder {
     if list.is_empty() {
         return Ladder::default();
@@ -411,16 +458,15 @@ pub(super) fn adaptive_step(list: &[Rung], state: Ladder, sample: Option<Segment
         // 冷却期只观察，不攒升档证据。
         return Ladder { index, streak: 0, cooldown };
     }
-    let streak = state.streak.saturating_add(1);
-    if streak >= UP_STREAK
-        && sample.bits_per_second.saturating_mul(100) >= need.saturating_mul(UP_HEADROOM_PERCENT)
-    {
-        let up = next_higher(list, index);
-        if up != index {
-            return Ladder { index: up, streak: 0, cooldown: SHIFT_COOLDOWN };
-        }
+    if !qualifies_for_upgrade(list, index, sample.bits_per_second) {
+        // 只够当前档（或已经最高档）：不达标就归零，重新数「连续」。
+        return Ladder { index, streak: 0, cooldown };
     }
-    Ladder { index, streak, cooldown }
+    let streak = state.streak.saturating_add(1);
+    if streak < UP_STREAK {
+        return Ladder { index, streak, cooldown };
+    }
+    Ladder { index: next_higher(list, index), streak: 0, cooldown: SHIFT_COOLDOWN }
 }
 
 /// 「自动」画质的一条会话。身份就是这次播放选中的主清单地址：切集、换源都会
@@ -1174,8 +1220,8 @@ fn referer_for_image(target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        adaptive_step, lowest_rung, referer_for_image, rewrite_playlist, rungs, variants, Ladder, Rung,
-        SegmentSample, Session, SHIFT_COOLDOWN, UP_STREAK,
+        adaptive_step, lowest_rung, qualifies_for_upgrade, referer_for_image, rewrite_playlist, rungs,
+        variants, Ladder, Rung, SegmentSample, Session, SHIFT_COOLDOWN, UP_STREAK,
     };
 
     #[test]
@@ -1303,6 +1349,112 @@ mod tests {
         assert_eq!(state.index, 1);
     }
 
+    /// 升档判据本身的边界：两条下界取更严者，阈值恰好相等算达标。
+    #[test]
+    fn the_qualifying_sample_needs_both_headroom_and_the_next_rung() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        // 下一档 2.5Mbps 比当前档的 150%（1.2Mbps）更严：门槛就是 2.5Mbps。
+        assert!(qualifies_for_upgrade(&list, 0, 2_500_000), "恰好等于下一档码率算达标（>=）");
+        assert!(!qualifies_for_upgrade(&list, 0, 2_499_999), "差 1 bit/s 就不算达标");
+        assert!(!qualifies_for_upgrade(&list, 0, 1_500_000), "过了 150% 当前档，但喂不动下一档");
+        assert!(qualifies_for_upgrade(&list, 1, 5_000_000), "中间档：下一档 5Mbps");
+        assert!(!qualifies_for_upgrade(&list, 2, 900_000_000), "最高档没有下一档，永远不达标");
+        // 「当前档 × 余量」更严时同样生效：下一档只高一点点。
+        let tight = ladder(&[800_000, 1_000_000]);
+        assert!(!qualifies_for_upgrade(&tight, 0, 1_000_000), "够下一档但不足当前档的 150%");
+        assert!(qualifies_for_upgrade(&tight, 0, 1_200_000), "恰好 150% 当前档算达标");
+    }
+
+    /// 两条只够当前档 + 一条达到当前档 150%：不升档，streak 不得被前两条累加。
+    #[test]
+    fn two_samples_that_only_fit_the_current_rung_do_not_accumulate() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        state = adaptive_step(&list, state, Some(sample(900_000)));
+        assert_eq!(state, Ladder { index: 0, streak: 0, cooldown: 0 }, "只够当前档不算达标");
+        state = adaptive_step(&list, state, Some(sample(900_000)));
+        assert_eq!(state.streak, 0, "不达标样本不累加 streak");
+        // 第三条达到当前档的 150%（1.2Mbps），但依旧喂不动下一档 2.5Mbps。
+        state = adaptive_step(&list, state, Some(sample(1_400_000)));
+        assert_eq!(state.index, 0, "前两条不算数，第三条单独也不够连续达标");
+        assert_eq!(state.streak, 0);
+        assert_eq!(state.cooldown, 0, "没换过档就不进冷却期");
+    }
+
+    /// 连续 3 条都达标（按新判据：能喂动下一档并有余量）。
+    #[test]
+    fn three_qualifying_samples_in_a_row_upgrade_one_rung() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        for counted in 1..UP_STREAK {
+            state = adaptive_step(&list, state, Some(sample(3_000_000)));
+            assert_eq!(state.index, 0);
+            assert_eq!(state.streak, counted);
+        }
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        assert_eq!(
+            state,
+            Ladder { index: 1, streak: 0, cooldown: SHIFT_COOLDOWN },
+            "连续达标只升一档，并清 streak、进冷却"
+        );
+    }
+
+    /// 达标 2 条 + 夹 1 条不达标 + 再达标 1 条：不升档，streak 归零后重新计数。
+    #[test]
+    fn a_sample_below_the_bar_resets_the_streak_to_zero() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        assert_eq!(state.streak, 2);
+        state = adaptive_step(&list, state, Some(sample(1_000_000)));
+        assert_eq!(state, Ladder { index: 0, streak: 0, cooldown: 0 }, "只够当前档：不达标就归零");
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        assert_eq!(state.index, 0, "归零后只有一条达标，不升档");
+        assert_eq!(state.streak, 1, "从零重新数");
+    }
+
+    /// 缺陷 2 的回归：当前档有余量（≥150% 当前档）但低于下一档码率 → 不升档。
+    #[test]
+    fn headroom_over_the_current_rung_alone_does_not_upgrade() {
+        // 800kbps 的档跑出 2.0Mbps：是当前档的 250%，但下一档要 2.5Mbps。
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        for _ in 0..(UP_STREAK * 3) {
+            state = adaptive_step(&list, state, Some(sample(2_000_000)));
+        }
+        assert_eq!(state.index, 0, "喂不动下一档就不升，否则升上去就饿死");
+        assert_eq!(state.streak, 0, "不达标样本不累计");
+    }
+
+    /// 最高档 + 达标样本：停在最高档、无 panic、streak 不无意义增长。
+    #[test]
+    fn the_top_rung_does_not_upgrade_and_does_not_count() {
+        let list = ladder(&[800_000, 2_500_000]);
+        let mut state = Ladder { index: 1, streak: 0, cooldown: 0 };
+        for _ in 0..10 {
+            state = adaptive_step(&list, state, Some(sample(90_000_000)));
+            assert_eq!(state.index, 1, "最高档不升档");
+            assert_eq!(state.streak, 0, "没有下一档就不累计 streak");
+        }
+        assert_eq!(state.cooldown, 0);
+    }
+
+    /// 冷却期内的达标样本：不累计、不升档。
+    #[test]
+    fn qualifying_samples_during_cooldown_do_not_accumulate() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder { index: 0, streak: 0, cooldown: SHIFT_COOLDOWN };
+        for remaining in (0..SHIFT_COOLDOWN).rev() {
+            state = adaptive_step(&list, state, Some(sample(9_000_000)));
+            assert_eq!(state.index, 0, "冷却期内不升档");
+            assert_eq!(state.streak, 0, "冷却期内不攒升档证据");
+            assert_eq!(state.cooldown, remaining);
+        }
+        state = adaptive_step(&list, state, Some(sample(9_000_000)));
+        assert_eq!(state.streak, 1, "冷却期过后重新开始计数");
+    }
+
     #[test]
     fn a_rung_that_barely_fits_is_not_abandoned_for_a_higher_one() {
         // 2.5 Mbps 的档跑出 2.6 Mbps：够播，但没有 1.5 倍余量，不该升。
@@ -1320,8 +1472,7 @@ mod tests {
         let state = Ladder { index: 2, streak: 3, cooldown: 0 };
         let failed = SegmentSample { bits_per_second: 0, failed: true };
         let state = adaptive_step(&list, state, Some(failed));
-        assert_eq!(state.index, 1, "超时立刻降一档");
-        assert_eq!(state.cooldown, SHIFT_COOLDOWN);
+        assert_eq!(state, Ladder { index: 1, streak: 0, cooldown: SHIFT_COOLDOWN }, "超时立刻降一档、清 streak、进冷却");
     }
 
     #[test]
