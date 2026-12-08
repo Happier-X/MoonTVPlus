@@ -168,9 +168,26 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         }
     }
     let error = signal(String::new());
-    // Set only by a native media error. Progress events from a failed player
-    // are ignored until a new media generation reports LOAD.
+    // Set by a native media error or by a load that never arrived. Progress
+    // events from a failed player are ignored (they may report 0) until a new
+    // media generation reports LOAD; the banner itself is only retired by real
+    // playback evidence (`PlaybackRecovery`).
     let media_failed = signal(false);
+    // 「画面真的在播」的判据，以及屏幕上这条中断提示属于哪一次媒体失败。
+    // 提示跟着当前这条会话走，而不是跟着历史某一刻走：见 `PlaybackRecovery`。
+    let recovery = std::sync::Arc::new(std::sync::Mutex::new(PlaybackRecovery::default()));
+    let session_failed = { let recovery = recovery.clone(); move |generation: u64, text: String| -> bool {
+        recovery.lock().unwrap_or_else(|error| error.into_inner()).failed(generation, text)
+    }};
+    // 屏幕上那条媒体失败的文案：在播的证据成立时，用它把同一段文案撤掉。
+    let media_failure_text = { let recovery = recovery.clone(); move || -> Option<String> {
+        recovery.lock().unwrap_or_else(|error| error.into_inner()).failure_text()
+    }};
+    // 记一次进度采样；返回 `Some(文案)` = 这条会话已被证明真的在播。
+    let playback_recovered = { let recovery = recovery.clone(); move |generation: u64, position: f64, paused: bool| -> Option<String> {
+        recovery.lock().unwrap_or_else(|error| error.into_inner())
+            .observe(generation, position, now_seconds(), paused)
+    }};
     let qualities = signal(Vec::<String>::new());
     let quality = signal(0_usize);
     let bar_width = signal(0.0_f32);
@@ -206,6 +223,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let restart = restart_attempt.clone();
         let last_valid = last_valid_position.clone();
         let manual = manual_seek.clone();
+        let media_failed = media_failed.clone();
         let start = seek_to_start.clone();
         let failed = restore_failed.clone();
         let previous = std::cell::RefCell::new(format!("{}+{}", initial.info.source, initial.info.id));
@@ -229,6 +247,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             start.set(false);
             failed.set(false);
             error.set(String::new());
+            // 新会话不继承上一条会话的失败：进度从这一条重新算（代次也变了）。
+            media_failed.set(false);
             restart.set(restart.get_untracked() + 1);
         });
     }
@@ -868,7 +888,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let sources = sources.clone();
             let room = room.clone();
             let cast_in_flight = cast_starting.clone();
-            let on_load_poke = poke.clone();
             move |attempt: ReadSignal<u64>, _| {
             let generation = attempt.get();
             let trial = sources.clone();
@@ -886,6 +905,8 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let loaded = loaded.clone();
                 let error = error.clone();
                 let room = room.clone();
+                let media_failed = media_failed.clone();
+                let session_failed = session_failed.clone();
                 bg(async move {
                     timer(Duration::from_secs(20)).await;
                     if valid() && !loaded.get_untracked() && error.get_untracked().is_empty() {
@@ -895,6 +916,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 Ok(status) => format!("播放线路响应超时，{status}"),
                                 Err(reason) => format!("播放线路响应超时（{reason}）"),
                             } };
+                        // 这条提示是这条媒体会话的失败，等它自己用播放证据清。
+                        media_failed.set(true);
+                        session_failed(generation, "播放线路响应超时".to_owned());
                         error.set(message);
                     }
                 });
@@ -922,19 +946,14 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             })
             .on_load({ let valid = valid.clone(); let seek_issued = seek_issued.clone(); let duration = duration.clone(); let loaded = loaded.clone(); let target = seek_target.clone(); let handle = ref_handle.clone();
                 let media_failed = media_failed.clone(); let last_valid = last_valid_position.clone();
-                let poke = on_load_poke.clone();
                 move |info: &nsh_core::element::VideoInfo| {
                     if !valid() || (load_room.is_member() && confirmed.reject_source("房员不能切换片源", None)) { return; }
                     let total = info.duration as f64;
                     if total.is_finite() && total > 0.0 { duration.set(total); }
-                    if media_failed.get_untracked() {
-                        error.set(String::new());
-                        poke();
-                    }
+                    // 准备就绪（`MediaPlayer.setOnPreparedListener`，Android `LOAD`）
+                    // 只说明「能播」，不是「在播」：这里只放开「进度可信」的闸门，
+                    // 中断提示要等真实播放进度（`PlaybackRecovery`）才撤。
                     media_failed.set(false);
-                    if error.get_untracked().starts_with("播放线路响应超时") {
-                        error.set(String::new());
-                    }
                     loaded.set(true);
                     if let Some(mut seconds) = target.get() {
                         // 网页 `video:canplay`：从片尾继续时回退到剩余五秒，
@@ -965,22 +984,48 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let media_failed = media_failed.clone();
                 let last_valid = last_valid_position.clone();
                 let seek_to_start = seek_to_start.clone();
+                let restore_pending = restore_pending.clone();
+                let playback_recovered = playback_recovered.clone();
+                let media_failure_text = media_failure_text.clone();
                 move |info: &nsh_core::element::VideoProgress| {
                     if !valid() || (room.is_member() && confirmed.reject_source("房员不能切换片源", None)) { return; }
-                    // The failed generation must not replace the last good
-                    // position with the 0 a dead MediaPlayer often reports.
-                    if media_failed.get_untracked() { return; }
                     let total = info.duration as f64;
                     let current = info.current_time as f64;
                     // Native preparation/seek events may report an unknown total (0).
                     if total.is_finite() && total > 0.0 { duration.set(total); }
+                    // 「真的在播」的证据先于失败闸门：一条真的又播起来的会话，
+                    // 唯一的证据就是它自己的进度。续播/定位还没落定时钟不作数
+                    // （此时 `target` 挂着、播放器被暂停），暂停也不算。
+                    let clock_settled = target.get().is_none() && !restore_pending.get();
+                    if let Some(text) = playback_recovered(generation, current, paused.get() || !clock_settled) {
+                        // 这条会话已被证明在播：它留下的中断提示到此为止。
+                        // 真正还在失败的会话拿不到这个证据，提示照旧保留。
+                        media_failed.set(false);
+                        if !text.is_empty() && error.get_untracked().starts_with(&text) {
+                            error.set(String::new());
+                        }
+                        if !text.is_empty() && notice.get_untracked().starts_with(&text) {
+                            notice.set(String::new());
+                        }
+                        // 换源失败的报告讲的是被换掉的那条会话；原会话真的在播
+                        // 就是过去时了（仍在失败/仍在换源时不会走到这里）。
+                        confirmed.retire_source_notice();
+                    }
+                    // The failed generation must not replace the last good
+                    // position with the 0 a dead MediaPlayer often reports.
+                    if media_failed.get_untracked() { return; }
                     if let Some(expected) = target.get() {
                         if !issued.get() || !current.is_finite() || (current - expected).abs() > 2.0 { return; }
                         cast_checkpoint.set(None);
                         target.set(None);
                         issued.set(false);
                         restore_failed.set(false);
-                        error.set(String::new());
+                        // 定位得到确认只说明「跳到了哪儿」，不是「在播」：媒体
+                        // 失败的中断牌留给播放证据，其它提示（定位超时、读记录）
+                        // 照旧在这里撤掉。
+                        let media_failure_shown = media_failure_text()
+                            .is_some_and(|text| !text.is_empty() && error.get_untracked().starts_with(&text));
+                        if !media_failure_shown { error.set(String::new()); }
                     }
                     if let Some((attempt, checkpoint)) = cast_checkpoint.get_untracked() {
                         if attempt == generation && current.is_finite() && current < checkpoint - 2.0 {
@@ -1102,6 +1147,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let panel = panel.clone();
                 let save = save_progress.clone();
                 let media_failed = media_failed.clone();
+                let session_failed = session_failed.clone();
                 move |message: &str| {
                     if !valid() { return; }
                     let text = if message.is_empty() { "播放失败".to_owned() } else { format!("播放中断：{message}") };
@@ -1110,6 +1156,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     // failed player reports 0; the save path falls back to the
                     // last valid position.
                     save(true);
+                    // 这条提示属于这条会话（代次）；迟到的旧回调已在 `valid()`
+                    // 被挡掉，这里是第二道：旧代次的失败不能让新会话重新置错。
+                    if !session_failed(generation, text.clone()) { return; }
                     media_failed.set(true);
                     controls.set(true);
                     if failure.reject_source(&text, Some(room.clone())) { return; }
@@ -2318,6 +2367,114 @@ fn resume_target_for(position: f64, duration: f64) -> f64 {
     position
 }
 
+/// 一次播放进度采样至少要推进这么多秒才算「动了」（抖动不算）。
+const RECOVERY_MIN_STEP: f64 = 0.15;
+/// 两个采样点之间的墙钟间隔（秒）：太近的数不出来，太远的不算「连续」。
+/// 平台默认 250ms 上报一次（`progress_interval_ms`）。
+const RECOVERY_MIN_GAP: f64 = 0.005;
+const RECOVERY_MAX_GAP: f64 = 5.0;
+/// 播放时间不会比墙钟跳得更快：2 倍速手势之外都当成跳转（seek）。
+const RECOVERY_MAX_RATE: f64 = 4.0;
+/// 同一会话里连续推进几个采样点才算证据。
+const RECOVERY_STEPS: u32 = 2;
+
+/// 「画面真的在播」的判据，绑定到一条媒体会话（`restart_attempt` 的代次）。
+///
+/// 框架语义（Android 后端）：`VideoBox.progress()` 每 `progressInterval`
+/// （默认 250ms）把 `MediaPlayer.getCurrentPosition()` 作为 `currentTime` 上报，
+/// 且只在这个播放器已 prepared 且未暂停时上报
+/// （`nsh-platform-android-0.7.2/java/com/longbridge/nsh/VideoBox.java:185`；
+/// 间隔默认值见 `nsh-core-0.7.2/src/mount.rs:185`）。那是播放器的播放时钟，
+/// 不是「准备就绪」：`LOAD` 来自 `setOnPreparedListener`（同文件 :102）、
+/// `BUFFER` 来自 `MEDIA_INFO_BUFFERING_START/END`（同文件 :128），两者都只能
+/// 说明「能播 / 在等数据」。所以只认同一会话里多点上的单调推进：暂停不推进
+/// （同文件 :187 直接 return），单次 seek 是一条跳变（间隔不合理），
+/// 都不能当成恢复。
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PlaybackRecovery {
+    /// 当前最新的媒体会话代次。
+    current: Option<u64>,
+    /// 上一次采样：(会话代次, 播放位置, 墙钟秒)。
+    anchor: Option<(u64, f64, f64)>,
+    /// 同一会话里连续推进的采样次数。
+    advances: u32,
+    /// 已用证据确认在播的会话。
+    playing: Option<u64>,
+    /// 屏幕上这条中断提示属于哪次媒体失败：(代次, 写进提示里的文案)。
+    /// 新会话开始时页面会先把旧提示清掉，但这条记录保留到它自己被证据
+    /// 撤掉，所以换源后迟到的旧回调也有代次可比。
+    failure: Option<(u64, String)>,
+}
+
+impl PlaybackRecovery {
+    /// 一条媒体会话报错：置提示、作废它的播放证据（它要再播起来得重新攒）。
+    ///
+    /// 返回是否被采纳：旧代次迟到的回调在这里丢掉，不让旧会话把已经正常
+    /// 播放的新会话重新拖进错误态。
+    fn failed(&mut self, generation: u64, text: String) -> bool {
+        if self.current.is_some_and(|current| generation < current) { return false; }
+        self.current = Some(generation);
+        self.anchor = None;
+        self.advances = 0;
+        self.playing = None;
+        self.failure = Some((generation, text));
+        true
+    }
+
+    /// 屏幕上那条媒体失败的文案（`None`：没有媒体失败提示）。
+    fn failure_text(&self) -> Option<String> {
+        self.failure.as_ref().map(|(_, text)| text.clone())
+    }
+
+    /// 这条会话是否已用播放证据确认在播。
+    #[cfg(test)]
+    fn playing(&self, generation: u64) -> bool { self.playing == Some(generation) }
+
+    /// 记一次播放进度采样。
+    ///
+    /// 返回 `Some(文案)`：这条会话刚刚被证明真的在播，屏幕上那条媒体失败的
+    /// 提示是过去时了（同一条提示只撤一次）。真正还在失败的会话拿不到这个
+    /// 证据，提示就继续挂着。
+    fn observe(&mut self, generation: u64, position: f64, wall: f64, paused: bool) -> Option<String> {
+        // 旧会话迟到的进度也不能给新会话凑证据。
+        if self.current.is_some_and(|current| generation < current) { return None; }
+        self.current = Some(self.current.map_or(generation, |current| current.max(generation)));
+        // 暂停不是恢复证据：暂停时播放器不推进，采样也不能把暂停前后连成
+        // 「在播」；无效采样同样不能。
+        if paused || !position.is_finite() || !wall.is_finite() {
+            self.anchor = None;
+            self.advances = 0;
+            return None;
+        }
+        let Some((anchor_generation, anchor_position, anchor_wall)) = self.anchor else {
+            self.anchor = Some((generation, position, wall));
+            self.advances = 0;
+            return None;
+        };
+        self.anchor = Some((generation, position, wall));
+        if anchor_generation != generation {
+            // 换了会话：从这一条重新数，两条会话的进度不能接起来。
+            self.advances = 0;
+            return None;
+        }
+        let gap = wall - anchor_wall;
+        let step = position - anchor_position;
+        let advanced = step >= RECOVERY_MIN_STEP
+            && gap >= RECOVERY_MIN_GAP && gap <= RECOVERY_MAX_GAP
+            && step <= RECOVERY_MAX_RATE * gap + 1.0;
+        if !advanced {
+            // 没动（缓冲/卡死）、倒退或跳得太远（seek、换了位置）：重新起算。
+            // 跳转成功只说明「到了新的位置」，不说明画面在动。
+            self.advances = 0;
+            return None;
+        }
+        self.advances += 1;
+        if self.advances < RECOVERY_STEPS || self.playing == Some(generation) { return None; }
+        self.playing = Some(generation);
+        self.failure.take().map(|(_, text)| text)
+    }
+}
+
 pub(super) fn is_direct_file(selected: &Selection) -> bool {
     proxy::direct_file(&selected.info.source, &selected.url)
 }
@@ -2371,5 +2528,143 @@ mod tests {
         assert_eq!(progress_key(&first, 4), "ep_progress:a+1:4");
         assert_eq!(progress_key(&second, 4), "ep_progress:b+1:4");
         assert_ne!(progress_key(&first, 4), progress_key(&second, 4));
+    }
+
+    // ---- 播放中断提示只在「当前会话真的在播」时撤 --------------------------
+    // 用户看到的：横屏第 19 集播到 28:05，画面正常、按钮是「暂停」，正中却
+    // 还挂着「播放中断：media error 1 (-1004)，没有其他包含本集的可用片源」。
+    // 下面这些时序把「谁写提示/谁能撤」的判据固定下来，不依赖真机。
+
+    const MEDIA_ERROR: &str = "播放中断：media error 1 (-1004)";
+
+    /// 一条已播起来的会话：连续三个采样点，每个推进 0.25 秒（平台 250ms 上报）。
+    fn playing(recovery: &mut PlaybackRecovery, generation: u64, from: f64, wall: f64) -> Option<String> {
+        assert_eq!(recovery.observe(generation, from, wall, false), None, "第一个采样点只立锚点");
+        assert_eq!(recovery.observe(generation, from + 0.25, wall + 0.25, false), None, "一次推进还不够");
+        recovery.observe(generation, from + 0.5, wall + 0.5, false)
+    }
+
+    #[test]
+    fn a_same_source_retry_that_really_plays_retires_the_media_error() {
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(recovery.failure_text(), Some(MEDIA_ERROR.to_owned()));
+        // 「重试播放」= 同一路 URL 上新的一代播放器（`restart_attempt` 加一），
+        // 从暂停的那一秒接着播。
+        let retired = playing(&mut recovery, 1, 1685.0, 100.0);
+        assert_eq!(retired, Some(MEDIA_ERROR.to_owned()));
+        assert_eq!(recovery.failure_text(), None, "同一段提示只撤一次");
+        // 新的一次失败要重新上报，不会被上一条的「已恢复」吃掉。
+        assert!(recovery.failed(1, "播放中断：media error 1 (-1004)".to_owned()));
+        assert_eq!(recovery.failure_text(), Some(MEDIA_ERROR.to_owned()));
+    }
+
+    #[test]
+    fn a_source_switch_clears_the_banner_only_once_its_own_session_plays() {
+        // 手动换源：selection 一变就断旧会话，提示先挂在屏幕上。
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(0, MEDIA_ERROR.to_owned()));
+        // 新源刚挂上去：第一条进度采样不是证据（准备就绪/首帧不算）。
+        assert_eq!(recovery.observe(1, 0.0, 200.0, false), None);
+        assert_eq!(recovery.failure_text(), Some(MEDIA_ERROR.to_owned()));
+        // 真播起来才撤。
+        let retired = playing(&mut recovery, 1, 0.0, 201.0);
+        assert_eq!(retired, Some(MEDIA_ERROR.to_owned()));
+
+        // 自动换源同样只认新会话自己的进度。
+        let mut automatic = PlaybackRecovery::default();
+        assert!(automatic.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(automatic.observe(1, 1685.0, 300.0, false), None);
+        assert_eq!(automatic.failure_text(), Some(MEDIA_ERROR.to_owned()));
+        assert_eq!(playing(&mut automatic, 1, 1685.0, 301.0), Some(MEDIA_ERROR.to_owned()));
+    }
+
+    #[test]
+    fn a_late_error_from_an_old_session_never_reinstates_the_banner() {
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(0, MEDIA_ERROR.to_owned()));
+        // 新会话已经在播，提示被撤。
+        assert_eq!(playing(&mut recovery, 1, 10.0, 300.0), Some(MEDIA_ERROR.to_owned()));
+        // 旧会话迟到的 media error（回调里带的是旧代次）：不置错。
+        assert!(!recovery.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(recovery.failure_text(), None);
+
+        // 新会话刚开始（还没攒够证据）时到达也一样。
+        let mut early = PlaybackRecovery::default();
+        assert!(early.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(early.observe(1, 30.0, 400.0, false), None);
+        assert!(!early.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(early.failure_text(), Some(MEDIA_ERROR.to_owned()),
+            "旧代次的回调不推翻屏幕上那条（它属于代次 0）");
+    }
+
+    #[test]
+    fn a_session_that_stays_broken_keeps_the_terminal_banner() {
+        // 没有其他包含本集的可用片源：终态文案必须留着，不能为了消音而藏。
+        let terminal = "播放中断：media error 1 (-1004)（没有其他包含本集的可用片源）";
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(3, terminal.to_owned()));
+        // 死掉的播放器反复报 0 / 停在原地 / 倒退：都不是在播。
+        assert_eq!(recovery.observe(3, 0.0, 400.0, false), None);
+        assert_eq!(recovery.observe(3, 0.0, 400.25, false), None);
+        assert_eq!(recovery.observe(3, 0.0, 400.5, false), None);
+        assert_eq!(recovery.observe(3, 1.0, 401.0, false), None);
+        assert_eq!(recovery.observe(3, 0.5, 401.25, false), None);
+        assert_eq!(recovery.failure_text(), Some(terminal.to_owned()));
+    }
+
+    #[test]
+    fn a_paused_session_never_counts_as_recovery() {
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(0, MEDIA_ERROR.to_owned()));
+        // 暂停：进度不推进，暂停/参数切换都不算恢复证据。
+        for (position, wall) in [(28.0, 500.0), (28.0, 500.25), (28.0, 501.0)] {
+            assert_eq!(recovery.observe(1, position, wall, true), None);
+        }
+        // 暂停中拖了进度条（位置跳了）：仍然不是证据。
+        assert_eq!(recovery.observe(1, 100.0, 502.0, true), None);
+        assert_eq!(recovery.failure_text(), Some(MEDIA_ERROR.to_owned()));
+        // 继续播放并且真的推进，才撤。
+        assert_eq!(playing(&mut recovery, 1, 100.0, 503.0), Some(MEDIA_ERROR.to_owned()));
+    }
+
+    #[test]
+    fn a_seek_that_does_not_play_on_is_not_recovery() {
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(recovery.observe(1, 28.0, 600.0, false), None);
+        // 单次 seek 返回成功：一条 90 秒的跳变，间隔不合理，不算在播。
+        assert_eq!(recovery.observe(1, 118.0, 600.25, false), None);
+        // 跳过去以后卡住（同一位置重复上报）。
+        assert_eq!(recovery.observe(1, 118.0, 600.5, false), None);
+        assert_eq!(recovery.observe(1, 118.0, 601.0, false), None);
+        assert_eq!(recovery.failure_text(), Some(MEDIA_ERROR.to_owned()));
+    }
+
+    #[test]
+    fn playable_and_buffer_events_alone_never_clear_the_banner() {
+        // `on_load`（准备就绪）与 `on_buffer`（缓冲切换）根本不会给这块状态
+        // 喂事件：这里用「新会话的第一个进度采样」代表那种「已经就绪」的时刻。
+        let mut recovery = PlaybackRecovery::default();
+        assert!(recovery.failed(0, MEDIA_ERROR.to_owned()));
+        assert_eq!(recovery.observe(1, 900.0, 700.0, false), None);
+        assert_eq!(recovery.failure_text(), Some(MEDIA_ERROR.to_owned()));
+    }
+
+    #[test]
+    fn advances_are_counted_within_one_session_only() {
+        let mut recovery = PlaybackRecovery::default();
+        assert_eq!(recovery.observe(0, 10.0, 100.0, false), None);
+        assert_eq!(recovery.observe(0, 10.25, 100.25, false), None); // 代次 0 的第一次推进
+        // 换会话：从这一条重新数，不把两条会话的进度接成「在播」。
+        assert_eq!(recovery.observe(1, 10.5, 100.5, false), None);
+        assert!(!recovery.playing(1));
+        assert_eq!(recovery.observe(1, 10.75, 100.75, false), None);
+        assert!(!recovery.playing(1), "换会话后要重新攒够连续推进");
+        // 旧代次迟到的进度采样也不参与计数（不推进也不打断）。
+        assert_eq!(recovery.observe(0, 99.0, 101.0, false), None);
+        assert!(!recovery.playing(1));
+        assert_eq!(recovery.observe(1, 11.0, 101.25, false), None);
+        assert!(recovery.playing(1));
     }
 }

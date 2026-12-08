@@ -934,6 +934,14 @@ impl Controller {
         true
     }
 
+    /// 一次失败的换源（trial）会在 `source_notice` 上留下报告；把观众带回
+    /// 原片源的正是那条失败的会话，等原会话自己用播放进度证明在播之后，
+    /// 这条报告就是过去时了，由播放页撤掉。仍在进行中的换源有自己的
+    /// `source_busy` 提示，不靠这条。
+    pub fn retire_source_notice(&self) {
+        self.source_notice.set(String::new());
+    }
+
     pub fn confirm_source(&self, position: f64, duration: f64) {
         let Some(previous) = take_signal(self.source_backup) else { return; };
         self.automatic_source.set(false);
