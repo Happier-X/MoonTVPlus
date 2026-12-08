@@ -454,7 +454,7 @@ impl Controller {
                         this.switch_from.set(None);
                         let total = this.info.get().episodes.len();
                         if total > 0 {
-                            let target = if from_index < total { from_index } else { 0 };
+                            let target = mapped_index(from_index, total);
                             let carried = if target == from_index {
                                 playback::episode_progress(&from_source, &from_id, target)
                             } else { None };
@@ -1116,8 +1116,13 @@ fn source_checkpoint(info: &Info, index: usize, position: f64, duration: f64) ->
     }
 }
 
-fn source_path(item: &search::SearchItem) -> String {
-    let suffix = if item.special { "&special=1" } else { "" };
+/// 换源时把正在看的集映射到新源：新源没有那么多集就回第一集
+/// （网页 `targetIndex >= newDetail.episodes.length` 时 `targetIndex = 0`）。
+fn mapped_index(from_index: usize, total: usize) -> usize {
+    if total > 0 && from_index < total { from_index } else { 0 }
+}
+
+fn source_path(item: &search::SearchItem) -> String {    let suffix = if item.special { "&special=1" } else { "" };
     format!("/api/detail?source={}&id={}{suffix}",
         urlencoding::encode(&item.source), urlencoding::encode(&item.id))
 }
@@ -1946,4 +1951,34 @@ fn c_source_label(item: &search::SearchItem) -> String {
         !matches!(*c as u32, 0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0xFE0F | 0x200D)
     }).collect();
     if name.trim().is_empty() { item.source.clone() } else { name.trim().to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(source: &str, id: &str) -> Info {
+        Info { source: source.to_owned(), id: id.to_owned(), title: "片名".to_owned(), ..Info::default() }
+    }
+
+    #[test]
+    fn a_source_switch_keeps_the_episode_and_falls_back_when_it_is_gone() {
+        // 新源集数够：集数原样带过去；新源不够：回第一集，不把记录写成不存在的集。
+        assert_eq!(mapped_index(2, 10), 2);
+        assert_eq!(mapped_index(0, 1), 0);
+        assert_eq!(mapped_index(12, 10), 0);
+        assert_eq!(mapped_index(0, 0), 0);
+    }
+
+    #[test]
+    fn the_carried_checkpoint_uses_the_new_source_key_and_episode() {
+        let checkpoint = source_checkpoint(&info("new", "42"), 2, 100.0, 1200.0);
+        // 换源后记录的 key 换成新源，集数与续播位置保持观众当前所在。
+        assert_eq!(checkpoint.key, "new+42");
+        assert_eq!(checkpoint.index, 3.0, "1-based episode as the web writes it");
+        assert_eq!(checkpoint.play_time, 100.0);
+        assert_eq!(checkpoint.total_time, 1200.0);
+        // 同一部片另一个源不会被当成同一个 key（已看标记与续播互不污染）。
+        assert_ne!(checkpoint.key, source_checkpoint(&info("old", "7"), 2, 100.0, 1200.0).key);
+    }
 }

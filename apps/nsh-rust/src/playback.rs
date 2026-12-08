@@ -91,6 +91,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         (None, None) => (0.0, 0.0),
     };
     let position = signal(initial_position);
+    // 网页 `EpisodeSelector` 也把播放记录里的那一集算作已看；记录由网页或另一台
+    // 设备写下时，手机的绿点也不会缺。
+    let watched_record = signal(carried.map(|record| (record.index as usize, record.play_time)));
     // The last position native playback actually reported. A media error can
     // leave the player reporting 0; retries and record writes must fall back
     // to this instead of overwriting a real record with the start of the episode.
@@ -173,7 +176,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let bar_width = signal(0.0_f32);
     let controls_height = signal(80.0_f32);
     let bar_start = signal(None::<f32>);
-    let seek_target = signal(if initial_position > 0.0 { Some(initial_position) } else { None::<f64> });
+    let seek_target = signal(if initial_position > 0.0 {
+        Some(resume_target_for(initial_position, initial_total))
+    } else { None::<f64> });
     // Target remains pending until native progress confirms the seek.
     let seek_issued = signal(false);
     let manual_seek = signal(false);
@@ -276,6 +281,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let resume_target = seek_target.clone();
     let resume_loaded = loaded.clone();
     let resume_instance = current_instance.clone();
+    let resume_watched = watched_record.clone();
     effect(move || {
         let _retry = record_retry.get();
         let selected = resume_selection.get();
@@ -326,17 +332,23 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         let total = record["total_time"].as_f64().unwrap_or(0.0);
                         let saved_index = record["index"].as_u64().unwrap_or(0) as usize;
                         let saved_at = record["save_time"].as_f64().unwrap_or(0.0);
+                        resume_watched.set(if saved_index >= 1 && watched.is_finite() && watched > 1.0 {
+                            Some((saved_index, watched))
+                        } else { None });
                         let local_saved_at = load_episode_progress(&selected.info, selected.index)
                             .map_or(0.0, |(_, _, saved_at)| saved_at);
-                        if !manual_seek.get() && saved_index == resume_index && watched.is_finite() && watched > 0.0
+                        if !manual_seek.get() && saved_index == resume_index && watched.is_finite() && watched > 1.0
                             && (local_saved_at == 0.0 || saved_at > local_saved_at)
-                            && total.is_finite() && total > watched + 15.0 {
+                            && total.is_finite() && total > 0.0
+                            && resume_target_for(watched, total) > 1.0 {
                             // Retain the last known total while the native player prepares.
+                            // 网页从片尾继续时回退到剩余五秒，不把最后一段当续播起点。
+                            let target = resume_target_for(watched, total);
                             resume_duration.set(total);
-                            resume_position.set(watched);
-                            resume_last_valid.set(watched);
-                            resume_target.set(Some(watched));
-                            if resume_loaded.get() { active_handle.get().seek(watched); seek_issued.set(true); }
+                            resume_position.set(target);
+                            resume_last_valid.set(target);
+                            resume_target.set(Some(target));
+                            if resume_loaded.get() { active_handle.get().seek(target); seek_issued.set(true); }
                         }
                     }
                 }
@@ -629,11 +641,11 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             switch_notice.set(String::new());
         }
         let local = load_episode_progress(&info, target_index);
-        let local_position = local.map(|(position, _, _)| position).unwrap_or(0.0);
-        switch_position.set(local_position);
+        let local_target = local.map(|(position, duration, _)| resume_target_for(position, duration));
+        switch_position.set(local_target.unwrap_or(0.0));
         switch_duration.set(local.map(|(_, duration, _)| duration).unwrap_or(0.0));
-        switch_last_valid.set(local_position);
-        switch_target.set(local.map(|(position, _, _)| position));
+        switch_last_valid.set(local_target.unwrap_or(0.0));
+        switch_target.set(local_target);
         switch_issued.set(false);
         switch_loaded.set(false);
         switch_pending.set(true);
@@ -925,8 +937,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     }
                     loaded.set(true);
                     if let Some(mut seconds) = target.get() {
-                        if total.is_finite() && total > 0.0 && seconds >= total {
-                            seconds = (total - 1.0).max(0.0);
+                        // 网页 `video:canplay`：从片尾继续时回退到剩余五秒，
+                        // 最后几秒不会被当成续播起点。
+                        if total.is_finite() && total > 0.0 {
+                            seconds = resume_target_for(seconds, total);
                             target.set(Some(seconds));
                             last_valid.set(seconds);
                         }
@@ -1323,6 +1337,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let server_c = server.clone();
             let token_c = token.clone();
             let selection_d = selection.clone();
+            let watched_d = watched_record.clone();
             let switch_episode_d = switch_episode.clone();
             let panel_d = panel.clone();
             let hint_d = hint.clone();
@@ -1755,7 +1770,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     scroll().absolute().left(px(12.0)).right(px(12.0)).top(px(48.0)).bottom(move || px(controls_height.get()))
                         .child(view().w_full().flex_col()
                         .p_2().rounded(px(12.0)).bg(rgba(0x000000E6))
-                        .child(episode_selector(picker.clone(), selection_d, room.clone(), move |index| {
+                        .child(episode_selector(picker.clone(), selection_d, room.clone(), watched_d.clone(), move |index| {
                             if switch(index) { panel.set(""); }
                         }))
                         // 跳过片头片尾, marked where the picture is now.
@@ -1880,7 +1895,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                                 .bg(rgba(0xFFFFFF1F)).on_press(switch.clone())
                                                 .child(text("换源").text_size(px(13.0)).text_color(rgba(0xFFFFFFFF)))
                                         })))
-                                    .child(episode_selector(picker.clone(), selection, room.clone(), move |index| {
+                                    .child(episode_selector(picker.clone(), selection, room.clone(), watched_record.clone(), move |index| {
                                         switch(index);
                                     })))
                                 .child(when({
@@ -2014,6 +2029,7 @@ impl EpisodePicker {
 
 fn episode_selector(
     picker: EpisodePicker, selection: Signal<Selection>, room: watch_room::Controller,
+    watched_record: Signal<Option<(usize, f64)>>,
     play: impl Fn(usize) + Clone + 'static,
 ) -> impl IntoElement {
     let allowed = room.clone();
@@ -2034,6 +2050,7 @@ fn episode_selector(
         let cells = picker.clone();
         let play = play.clone();
         let room = room.clone();
+        let watched_record = watched_record.clone();
         let tabs = nsh_core::element::element_ref();
         let tabs_width = signal(0.0_f32);
         let locate = signal(0_u64);
@@ -2084,8 +2101,9 @@ fn episode_selector(
                 move || {
                     let selected = selection.get();
                     let Some((_, group)) = cells.groups.get(cells.visible_group(selected.index)) else { return Vec::new(); };
-                    // 网页选集把本地进度超过一秒的集标成“已观看过”。
-                    let watched = watched_episodes(&selected.info);
+                    // 网页选集把本地进度超过一秒的集，以及播放记录指向的那一集
+                    // 标成「已观看过」（`EpisodeSelector` 的 watchedEpisodes）。
+                    let watched = watched_episodes(&selected.info, watched_record.get());
                     let mut episodes = group.iter().map(|&index| {
                         let title = selected.info.episode_titles.get(index).map(|value| value.trim())
                             .filter(|title| !title.is_empty()).map(str::to_owned)
@@ -2157,8 +2175,10 @@ fn prune_episode_progress() {
 
 fn store_episode_progress(info: &detail::Info, index: usize, position: f64, duration: f64) -> bool {
     if info.source.is_empty() || info.id.is_empty() { return true; }
-    if !position.is_finite() || !duration.is_finite()
-        || position <= 1.0 || duration <= 0.0 || position >= duration { return true; }
+    if !usable_progress(position, duration) { return true; }
+    // 网页 `saveLocalEpisodeProgress` 只看 `playTime > 0`：播到片尾也记下来，
+    // 已看标记才有「刚看完这一集」；续播跳转由 `resume_target_for` 回退，
+    // 所以存到片尾并不意味着下次从片尾开始播。
     let saved_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64).unwrap_or(0);
     if Storage::set_item(&progress_key(info, index), format!("{position}|{duration}|{saved_at}")).is_err() {
@@ -2176,19 +2196,38 @@ pub(crate) fn episode_progress(source: &str, id: &str, index: usize) -> Option<(
         ..Default::default() }, index)
 }
 
-/// Episodes already watched on this source+id: the local progress saved above
-/// one second, which is what the web's green "已观看过" dot marks in its
-/// episode grid (`EpisodeSelector`).
-fn watched_episodes(info: &detail::Info) -> Vec<usize> {
+/// 本机分集进度写成什么样才算数：网页 `saveLocalEpisodeProgress` 只要求
+/// `playTime > 0`（这里一集以内超过一秒），并拉得过总时长的不算进度。
+fn usable_progress(position: f64, duration: f64) -> bool {
+    position.is_finite() && duration.is_finite()
+        && position > 1.0 && duration > 0.0 && position <= duration + 0.5
+}
+
+/// 已看集的最终口径：本机分集进度（0 起的集索引）加上播放记录指向的那一集
+/// （网页 `EpisodeSelector` 的 watchedEpisodes）。
+fn watched_markers(mut indices: Vec<usize>, record: Option<(usize, f64)>) -> Vec<usize> {
+    if let Some((index, play_time)) = record
+        && index >= 1 && play_time > 1.0 {
+        indices.push(index - 1);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    indices
+}
+
+/// Episodes already watched on this source+id, the way the web's
+/// `EpisodeSelector` green dot decides it: local episode progress past one
+/// second, plus the episode the site's play record points at (so a record
+/// written by the web still shows its green dot here).
+fn watched_episodes(info: &detail::Info, record: Option<(usize, f64)>) -> Vec<usize> {
     if info.source.is_empty() || info.id.is_empty() { return Vec::new(); }
     let prefix = format!("{EPISODE_PROGRESS_PREFIX}{}+{}:", info.source, info.id);
-    let mut indices = Storage::get_all_keys().into_iter()
+    let saved = Storage::get_all_keys().into_iter()
         .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
         .filter_map(|index| index.parse::<usize>().ok())
         .filter(|index| load_episode_progress(info, *index).is_some())
         .collect::<Vec<_>>();
-    indices.sort_unstable();
-    indices
+    watched_markers(saved, record)
 }
 
 fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64, f64)> {
@@ -2198,8 +2237,9 @@ fn load_episode_progress(info: &detail::Info, index: usize) -> Option<(f64, f64,
     let position = parts.next()?.parse::<f64>().ok()?;
     let duration = parts.next()?.parse::<f64>().ok()?;
     let saved_at = parts.next().and_then(|value| value.parse::<f64>().ok()).unwrap_or(0.0);
-    if !position.is_finite() || !duration.is_finite()
-        || position <= 1.0 || duration <= 0.0 || position >= duration { return None; }
+    // 网页 `loadLocalEpisodeProgress` 只要求 playTime > 1；片尾位置也算进度，
+    // 跳转时由 `resume_target_for` 回退到剩余五秒。
+    if !usable_progress(position, duration) { return None; }
     Some((position, duration, saved_at))
 }
 
@@ -2264,10 +2304,72 @@ fn ratio(position: f64, duration: f64) -> f32 {
     if duration <= 0.0 { 0.0 } else { (position / duration).clamp(0.0, 1.0) as f32 }
 }
 
+/// 网页 `video:canplay` 的续播跳转：走到片尾前两秒以内时，从片尾前五秒继续
+/// （`src/app/play/page.tsx` 的 `if (duration && target >= duration - 2)
+/// target = Math.max(0, duration - 5)`）。
+///
+/// 已看标记（本机分集进度、播放记录）可以把一集记到片尾，但播回时不会停在
+/// 最后一瞬，也不会因为这一点把「下一集」提前触发。
+fn resume_target_for(position: f64, duration: f64) -> f64 {
+    if !position.is_finite() || position <= 0.0 { return 0.0; }
+    if duration.is_finite() && duration > 0.0 && position >= duration - 2.0 {
+        return (duration - 5.0).max(0.0);
+    }
+    position
+}
+
 pub(super) fn is_direct_file(selected: &Selection) -> bool {
     proxy::direct_file(&selected.info.source, &selected.url)
 }
 
 fn standalone(selected: &Selection) -> bool {
     proxy::standalone_source(&selected.info.source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_episode_is_kept_as_watched_but_does_not_resume_at_the_very_end() {
+        // 播到片尾：已看标记照写（网页 `saveLocalEpisodeProgress` 也允许），
+        // 但打开时从片尾前五秒开始，不是最后一瞬，也不会立刻触发下一集。
+        assert!(usable_progress(1200.0, 1200.0));
+        assert_eq!(resume_target_for(1200.0, 1200.0), 1195.0);
+        assert_eq!(resume_target_for(1198.0, 1200.0), 1195.0);
+        // 还在看：原样续播。
+        assert!(usable_progress(300.0, 1200.0));
+        assert_eq!(resume_target_for(300.0, 1200.0), 300.0);
+        // 未知总时长：不猜片尾，等播放器报出总长再按同一规则回退。
+        assert_eq!(resume_target_for(300.0, 0.0), 300.0);
+        // 片尾回退不会越过开头。
+        assert_eq!(resume_target_for(4.0, 4.0), 0.0);
+        // 无效进度不写、不读：没有总时长、太短、超过总时长都不算。
+        assert!(!usable_progress(5.0, 0.0));
+        assert!(!usable_progress(1.0, 1200.0));
+        assert!(!usable_progress(1300.0, 1200.0));
+        assert!(!usable_progress(f64::NAN, 1200.0));
+    }
+
+    #[test]
+    fn watched_markers_cover_local_progress_and_the_site_record() {
+        // 本机进度（刚看完第 1 集，第 3 集看到一半）加上记录指向的第 4 集。
+        assert_eq!(watched_markers(vec![0, 2], Some((4, 90.0))), vec![0, 2, 3]);
+        // 记录里的播放时间太短：不算已看。
+        assert_eq!(watched_markers(Vec::new(), Some((1, 0.5))), Vec::<usize>::new());
+        // 没有记录：只看本机进度，且不重复。
+        assert_eq!(watched_markers(vec![1, 1], None), vec![1]);
+    }
+
+    #[test]
+    fn episode_progress_is_scoped_to_one_source_and_title() {
+        // 已看标记按 source+id 存：同一部片换源后各算各的，不会把 A 源的第 5 集
+        // 标成 B 源的第 5 集。
+        let first = detail::Info { source: "a".to_owned(), id: "1".to_owned(),
+            title: "片名".to_owned(), ..detail::Info::default() };
+        let second = detail::Info { source: "b".to_owned(), ..first.clone() };
+        assert_eq!(progress_key(&first, 4), "ep_progress:a+1:4");
+        assert_eq!(progress_key(&second, 4), "ep_progress:b+1:4");
+        assert_ne!(progress_key(&first, 4), progress_key(&second, 4));
+    }
 }
