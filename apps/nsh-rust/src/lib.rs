@@ -712,10 +712,11 @@ pub fn App() -> impl IntoElement {
     // site, exactly as the web's ContinueWatching does; every result is stored
     // under 站点+用户+源+片 id+特殊源 so no account, site or route can see another's.
     let episode_entries = signal(Vec::<episodes::Entry>::new());
-    // This account's special-source keys on this site, the Rust side of the web
-    // layout's RUNTIME_CONFIG.SPECIAL_SOURCE_APIS (asked once per session).
-    let episode_special_sources = signal(Vec::<String>::new());
-    let episode_special_asked = signal(false);
+    // 本账号本站的特殊源集合（等价网页 layout 注入的 RUNTIME_CONFIG.SPECIAL_SOURCE_APIS，
+    // `src/lib/special-source.client.ts`）。三态：未取到 / 就绪 / 取失败可重试；
+    // 未就绪时继续观看的角标与「从记录点开详情」都不发请求（不猜普通源）。
+    let special_sources = signal(episodes::SpecialSources::Unknown);
+    let special_loading = signal(false);
     // The refresh pass in flight; a newer pass or a closed module stops it.
     let episode_pass = signal(0_u64);
     let search_query = signal(Storage::get_item("last_search").unwrap_or_default());
@@ -755,7 +756,59 @@ pub fn App() -> impl IntoElement {
     let web_live = live::Controller::new(server.clone(), token.clone(), true);
     let recommendations = recommendations::Controller::new(server.clone(), token.clone());
     let config_asked = signal(false);
-    let mut details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(), proxy_port.clone());
+    // 取「本账号本站特殊源集合」：网页靠 layout 服务端注入，手机没有 SSR 注入，
+    // 只能按会话取一次（`/api/source-search/sources?special=1`，与特殊源页同一接口）。
+    // 失败写 `Failed`，下次进入详情或首页加载会再试，不会永久降级成普通源。
+    let load_special_sources = {
+        let server = server.clone();
+        let token = token.clone();
+        let username = username.clone();
+        let special = special_sources.clone();
+        let loading = special_loading.clone();
+        let loader: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+            if !episodes::should_load_special(&special.get_untracked(), loading.get_untracked()) { return; }
+            let target = server.get_untracked();
+            let session = token.get_untracked();
+            let account = username.get_untracked();
+            if target.is_empty() || session.is_empty() { return; }
+            loading.set(true);
+            let special = special.clone();
+            let loading = loading.clone();
+            let token_signal = token.clone();
+            let site = server.clone();
+            let user = username.clone();
+            bg(async move {
+                let read = bounded(
+                    api(&target, &session, "/api/source-search/sources?special=1", "GET", None, true),
+                    timer(episodes::SPECIAL_SOURCE_TIMEOUT)).await;
+                // 换站/换号/退出登录后迟到的响应不写回。
+                if site.get_untracked() != target || user.get_untracked() != account
+                    || token_signal.get_untracked().is_empty() {
+                    loading.set(false);
+                    return;
+                }
+                let state = match read {
+                    Ok(Ok((status, text, next))) if (200..=299).contains(&status) => {
+                        if let Some(next) = next.filter(|_| token_signal.get_untracked() == session) {
+                            token_signal.set(next.clone());
+                            let _ = Storage::set_item("token", &next);
+                        }
+                        episodes::parse_sources(&text).map(episodes::SpecialSources::Ready)
+                    }
+                    // 站点没有这个路由（老站点）：它也没有特殊源页，等价于「本站没有
+                    // 特殊源」，不是取失败——否则会把所有普通源的记录点开也卡住。
+                    Ok(Ok((404, _, _))) => Some(episodes::SpecialSources::Ready(Vec::new())),
+                    // 网络/超时/5xx/格式错误：`Failed`，下次还能再来一次。
+                    _ => None,
+                };
+                special.set(state.unwrap_or(episodes::SpecialSources::Failed));
+                loading.set(false);
+            });
+        });
+        loader
+    };
+    let mut details = detail::Controller::new(server.clone(), token.clone(), username.clone(), page.clone(),
+        proxy_port.clone(), special_sources.clone(), load_special_sources.clone());
     details.comments_enabled = comments_on.clone();
     let detail_origin = signal("home");
     let browse = browse::Controller::new(server.clone(), token.clone(), page.clone());
@@ -901,13 +954,13 @@ pub fn App() -> impl IntoElement {
         let username = username.clone();
         let history = history.clone();
         let entries = episode_entries.clone();
-        let special_sources = episode_special_sources.clone();
-        let special_asked = episode_special_asked.clone();
+        let special_sources = special_sources.clone();
+        let load_special = load_special_sources.clone();
         let pass = episode_pass.clone();
         let home_continue = home_continue.clone();
         let home_revision = home_revision.clone();
         let publish = publish_history_row.clone();
-        std::rc::Rc::new(move || {
+        let refresh: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
             // 模块关闭/不显示，或没有记录：一条 detail 请求都不发。
             if !home_continue.get_untracked() || history.get_untracked().is_empty() { return; }
             let server_value = server.get_untracked();
@@ -974,42 +1027,38 @@ pub fn App() -> impl IntoElement {
             let keep = go_on.clone();
             let history_signal = history.clone();
             let entries_signal = entries.clone();
-            let special_signal = special_sources.clone();
-            let asked = special_asked.clone();
+            let kick_special = load_special.clone();
             bg(async move {
-                // 网页的特殊源 key 来自 layout 注入的 RUNTIME_CONFIG；这里同一个
-                // 接口取一次。取不到就按普通源处理（请求失败时角标不变）。
-                let mut special = special_signal.get_untracked();
-                if !asked.get_untracked() {
-                    asked.set(true);
-                    let read = bounded(
-                        api(&server_value, &token_value,
-                            "/api/source-search/sources?special=1", "GET", None, true),
-                        timer(Duration::from_secs(5))).await;
-                    if let Ok(Ok((status, text, _))) = read
-                        && (200..=299).contains(&status)
-                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
-                        && let Some(list) = value["sources"].as_array()
-                    {
-                        special = list.iter()
-                            .filter_map(|item| item["key"].as_str().map(str::to_owned))
-                            .collect::<Vec<_>>();
-                        special_signal.set(special.clone());
-                    }
+                // 特殊源集合没就绪就先取（会话内一次，失败可再试）；就绪后由
+                // 下面的 effect 重排这一轮。未就绪时绝不按普通源发 detail。
+                if !special_sources.get_untracked().ready() {
+                    (*kick_special)();
+                    return;
                 }
                 if !go_on() { return; }
                 let planned = episodes::plan(
                     home_continue.get_untracked(),
                     &history_signal.get_untracked(),
-                    &special,
+                    &special_sources.get_untracked(),
                     &entries_signal.get_untracked(),
                     &session,
                     episodes::now_ms());
                 if planned.is_empty() { return; }
                 episodes::refresh_all(planned, read, store, keep).await;
             });
-        })
+        });
+        refresh
     };
+
+    // 特殊源集合就绪后补一轮角标：首屏那次可能因为集合还没到而整轮跳过。
+    {
+        let special = special_sources.clone();
+        let refresh = refresh_episode_counts.clone();
+        effect(move || {
+            if !special.get().ready() { return; }
+            (*refresh)();
+        });
+    }
 
     let load_home = {
         let server = server.clone();
@@ -1052,6 +1101,7 @@ pub fn App() -> impl IntoElement {
             let history = history.clone();
             let episode_entries = episode_entries.clone();
             let refresh_episodes = refresh_episode_counts.clone();
+            let load_special = load_special_sources.clone();
             let home_server = server.clone();
             let home_user = username.clone();
             let modules = modules.clone();
@@ -1221,8 +1271,8 @@ pub fn App() -> impl IntoElement {
                             // 另一账号不能看到上一账号的继续观看与角标。
                             history.set(Vec::new());
                             episode_entries.set(Vec::new());
-                            episode_special_sources.set(Vec::new());
-                            episode_special_asked.set(false);
+                            special_sources.set(episodes::SpecialSources::Unknown);
+                            special_loading.set(false);
                             episode_pass.set(episode_pass.get_untracked().wrapping_add(1));
                             home_continue.set(true);
                             search_preferences_loaded.set(false);
@@ -1264,7 +1314,10 @@ pub fn App() -> impl IntoElement {
                 loading.set(false);
                 // 首屏已经渲染完（用的就是缓存/记录）：角标按网页 ContinueWatching
                 // 的第二次请求在独立任务里补，慢源不参与首屏的成败与超时。
-                refresh_episodes();
+                // 特殊源集合（等价网页 layout 注入的那份）会话内取一次，
+                // 之后从播放记录点开详情时要用它决定 special=1。
+                (*load_special)();
+                (*refresh_episodes)();
             }, move || {
                 if home_revision.get_untracked() != request { return; }
                 timeout_loading.set(false);
@@ -1620,8 +1673,8 @@ pub fn App() -> impl IntoElement {
         let error = error.clone();
         let load = load_home.clone();
         let episode_entries = episode_entries.clone();
-        let episode_special_sources = episode_special_sources.clone();
-        let episode_special_asked = episode_special_asked.clone();
+        let special_sources = special_sources.clone();
+        let special_loading = special_loading.clone();
         let episode_pass = episode_pass.clone();
         move || {
             if busy.get() {
@@ -1643,8 +1696,8 @@ pub fn App() -> impl IntoElement {
             let timeout_message = message.clone();
             let timeout_error = error.clone();
             let episode_entries = episode_entries.clone();
-            let episode_special_sources = episode_special_sources.clone();
-            let episode_special_asked = episode_special_asked.clone();
+            let special_sources = special_sources.clone();
+            let special_loading = special_loading.clone();
             let episode_pass = episode_pass.clone();
             bg_bounded(async move {
                 match login(&server_value, &user_value, &password_value).await {
@@ -1655,8 +1708,8 @@ pub fn App() -> impl IntoElement {
                         message.set("登录成功".to_owned());
                         // 另一个账号（或另一台站）的继续观看与角标从头开始。
                         episode_entries.set(Vec::new());
-                        episode_special_sources.set(Vec::new());
-                        episode_special_asked.set(false);
+                        special_sources.set(episodes::SpecialSources::Unknown);
+                        special_loading.set(false);
                         episode_pass.set(episode_pass.get_untracked().wrapping_add(1));
                         // Load the home modules again after a logout/login.
                         load();
@@ -1715,8 +1768,8 @@ pub fn App() -> impl IntoElement {
         let media_details = details.clone();
         let history = history.clone();
         let episode_entries = episode_entries.clone();
-        let episode_special_sources = episode_special_sources.clone();
-        let episode_special_asked = episode_special_asked.clone();
+        let special_sources = special_sources.clone();
+        let special_loading = special_loading.clone();
         let episode_pass = episode_pass.clone();
         move || {
             // clear_session stops the proxy and drops token/username.
@@ -1728,8 +1781,8 @@ pub fn App() -> impl IntoElement {
             // 继续观看与新集角标都属于上一个账号/站点，不能漏给下一个人。
             history.set(Vec::new());
             episode_entries.set(Vec::new());
-            episode_special_sources.set(Vec::new());
-            episode_special_asked.set(false);
+            special_sources.set(episodes::SpecialSources::Unknown);
+            special_loading.set(false);
             episode_pass.set(episode_pass.get_untracked().wrapping_add(1));
             search_preferences_loaded.set(false);
             search_revision.set(search_revision.get_untracked() + 1);

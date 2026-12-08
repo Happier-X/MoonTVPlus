@@ -164,12 +164,22 @@ pub struct Controller {
     username: Signal<String>,
     page: Signal<&'static str>,
     port: Signal<u16>,
+    /// 本账号本站的特殊源集合（网页 layout 注入的 RUNTIME_CONFIG.SPECIAL_SOURCE_APIS）。
+    /// 从播放记录点开详情时按记录的 source 判定该不该带 `special=1`。
+    special: Signal<episodes::SpecialSources>,
+    /// 取上面那份集合（会话内一次，失败可重试）。
+    load_special: std::rc::Rc<dyn Fn()>,
+    /// 集合还没就绪时被搁下的「从播放记录打开」：就绪后自动继续，
+    /// 取失败则等用户点「重试当前源」（`retry`）。
+    pending_open: Signal<Option<(Movie, bool)>>,
 }
 
 impl Controller {
     pub fn new(server: Signal<String>, token: Signal<String>, username: Signal<String>,
-        page: Signal<&'static str>, port: Signal<u16>) -> Self {
-        Self { info: signal(Info::default()), sources: signal(Vec::new()),
+        page: Signal<&'static str>, port: Signal<u16>,
+        special: Signal<episodes::SpecialSources>,
+        load_special: std::rc::Rc<dyn Fn()>) -> Self {
+        let controller = Self { info: signal(Info::default()), sources: signal(Vec::new()),
             loading: signal(false), discovering: signal(false), error: signal(String::new()),
             source_error: signal(String::new()), tab: signal("episodes"),
             selection: signal(Selection::default()), favorite: signal(false),
@@ -189,7 +199,23 @@ impl Controller {
             comments_loading: signal(false), comments_error: signal(String::new()),
             recos: signal(Vec::new()),
             comments_enabled: signal(true),
-            server, token, username, page, port }
+            server, token, username, page, port, special, load_special,
+            pending_open: signal(None) };
+        {
+            // 特殊源集合一到，就继续完成被搁下的「从播放记录打开」；用户已经
+            // 离开那次打开（返回别的页）时不再自动弹出。
+            let this = controller.clone();
+            let special = controller.special.clone();
+            let pending = controller.pending_open.clone();
+            effect(move || {
+                if !special.get().ready() { return; }
+                let Some((movie, autoplay)) = pending.get_untracked() else { return; };
+                pending.set(None);
+                if !matches!(this.page.get_untracked(), "detail" | "play-loading") { return; }
+                this.open_title(movie, None, Vec::new(), autoplay);
+            });
+        }
+        controller
     }
 
     pub fn set_tmdb_image_base(&self, base: &str) {
@@ -252,6 +278,9 @@ impl Controller {
         extra: Vec<search::SearchItem>,
         autoplay: bool,
     ) {
+        // 记录点开时可能要用到这次打开的参数重来（集合未就绪），先留一份。
+        let record_open = movie.clone();
+        self.pending_open.set(None);
         self.autoplay.set(autoplay);
         self.direct_return.set(false);
         self.generation.set(self.generation.get() + 1);
@@ -283,16 +312,22 @@ impl Controller {
         self.searched_sources.set(false);
         self.pending_resume.set(movie.resume.clone());
         if let Some(record) = movie.resume {
-            let Some((source, id)) = record.key.split_once('+').filter(|(source, id)| !source.is_empty() && !id.is_empty()) else {
-                self.error.set("播放记录缺少有效片源标识，无法继续播放".to_owned());
-                return;
-            };
-            let item = search::SearchItem {
-                source: source.to_owned(), id: id.to_owned(), title: record.title,
-                source_name: record.source_name, ..Default::default()
-            };
-            self.sources.set(vec![item.clone()]);
-            self.load(item);
+            match record_source_item(&self.special.get_untracked(), &record) {
+                Ok(item) => {
+                    self.sources.set(vec![item.clone()]);
+                    self.load(item);
+                }
+                Err(message) => {
+                    // 集合还没就绪（或上次取失败）：这次打开先搁下，不按普通源
+                    // 打 `/api/detail`（那会回「无效的API来源」）。就绪后自动继续；
+                    // 失败时页面上的「重试当前源」会再取一次。
+                    if !self.special.get_untracked().ready() {
+                        self.pending_open.set(Some((record_open, autoplay)));
+                        (*self.load_special)();
+                    }
+                    self.error.set(message.to_owned());
+                }
+            }
             return;
         }
         let mut candidates = search::cache_get(&self.server.get_untracked(), &self.token.get_untracked(), &movie.title).map(|snapshot| {
@@ -772,6 +807,13 @@ impl Controller {
     }
 
     pub fn retry(&self) {
+        // 集合没就绪时被搁下的「从播放记录打开」：重试会再取一次集合
+        // （失败不是永久降级），就绪后照常带 special 去读详情。
+        if let Some((movie, autoplay)) = self.pending_open.get_untracked() {
+            self.pending_open.set(None);
+            self.open_title(movie, None, Vec::new(), autoplay);
+            return;
+        }
         let info = self.info.get();
         if let Some(item) = self.sources.get().into_iter()
             .find(|item| item.source == info.source && item.id == info.id) { self.load(item); }
@@ -1114,6 +1156,23 @@ fn source_checkpoint(info: &Info, index: usize, position: f64, duration: f64) ->
         total_time: if duration.is_finite() { duration.max(0.0) } else { 0.0 },
         ..Default::default()
     }
+}
+
+/// 播放记录 → 详情请求的片源项。`special` 由「本账号本站特殊源集合」按记录的
+/// `source` 判定（网页 `isSpecialSourceKey` 也是按来源 key，不看片 id）；集合
+/// 尚未就绪时返回提示文本，调用方必须先等集合就绪，绝不能按普通源请求。
+fn record_source_item(
+    special: &episodes::SpecialSources,
+    record: &History,
+) -> Result<search::SearchItem, &'static str> {
+    let (source, id) = record.key.split_once('+')
+        .filter(|(source, id)| !source.is_empty() && !id.is_empty())
+        .ok_or("播放记录缺少有效片源标识，无法继续播放")?;
+    let routed = special.route(source).ok_or_else(|| special.unresolved_message())?;
+    Ok(search::SearchItem {
+        source: source.to_owned(), id: id.to_owned(), title: record.title.clone(),
+        source_name: record.source_name.clone(), special: routed, ..Default::default()
+    })
 }
 
 /// 换源时把正在看的集映射到新源：新源没有那么多集就回第一集
@@ -1968,6 +2027,42 @@ mod tests {
         assert_eq!(mapped_index(0, 1), 0);
         assert_eq!(mapped_index(12, 10), 0);
         assert_eq!(mapped_index(0, 0), 0);
+    }
+
+    #[test]
+    fn a_record_opened_from_home_routes_by_source_and_never_guesses() {
+        use crate::episodes::{SpecialSources, SPECIAL_UNAVAILABLE, SPECIAL_UNRESOLVED};
+
+        let record = |key: &str| History {
+            key: key.to_owned(), title: "片名".to_owned(),
+            source_name: "来源名".to_owned(), ..History::default()
+        };
+        // 集合就绪：特殊源记录带 special=1，普通源记录不带，互不影响。
+        let ready = SpecialSources::Ready(vec!["under".to_owned()]);
+        let special_item = record_source_item(&ready, &record("under+9")).expect("special record");
+        assert!(special_item.special);
+        assert_eq!(source_path(&special_item),
+            "/api/detail?source=under&id=9&special=1");
+        let plain_item = record_source_item(&ready, &record("ordinary+7")).expect("plain record");
+        assert!(!plain_item.special);
+        assert_eq!(source_path(&plain_item), "/api/detail?source=ordinary&id=7");
+        assert_eq!(plain_item.title, "片名");
+        assert_eq!(plain_item.source_name, "来源名");
+        // 按来源 key 判定，不看片 id：同一个 id 在两个源上各走各的路由。
+        let same_id = record_source_item(&ready, &record("ordinary+9")).expect("plain record");
+        assert_eq!(source_path(&same_id), "/api/detail?source=ordinary&id=9");
+        // 集合未就绪/取失败：不产出请求，提示可重试（绝不按普通源打出去）。
+        assert_eq!(record_source_item(&SpecialSources::Unknown, &record("under+9")).unwrap_err(),
+            SPECIAL_UNRESOLVED);
+        assert_eq!(record_source_item(&SpecialSources::Failed, &record("under+9")).unwrap_err(),
+            SPECIAL_UNAVAILABLE);
+        // 本站没有特殊源（空集合）也算就绪：按普通源请求。
+        assert_eq!(source_path(&record_source_item(&SpecialSources::Ready(Vec::new()),
+            &record("under+9")).expect("plain record")),
+            "/api/detail?source=under&id=9");
+        // 记录 key 坏了：保留原来的提示，不猜。
+        assert_eq!(record_source_item(&ready, &record("noplus")).unwrap_err(),
+            "播放记录缺少有效片源标识，无法继续播放");
     }
 
     #[test]

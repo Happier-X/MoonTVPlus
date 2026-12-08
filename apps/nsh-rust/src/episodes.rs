@@ -26,6 +26,71 @@ pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 pub const FRESH_MS: f64 = 60_000.0;
 /// 网页 `EpisodeCache` 的失败重试间隔（`RETRY_MS`）。
 pub const RETRY_MS: f64 = 30_000.0;
+/// 取「本账号本站特殊源集合」的超时（一次会话一次，失败可重试）。
+pub const SPECIAL_SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 集合尚未就绪时的提示（详情页据此显示「重试当前源」，就绪后自动继续）。
+pub const SPECIAL_UNRESOLVED: &str = "正在确认特殊片源，稍后自动重试";
+/// 集合取失败时的提示（点「重试当前源」会再取一次，不是永久降级）。
+pub const SPECIAL_UNAVAILABLE: &str = "特殊片源列表读取失败，点「重试当前源」再试";
+
+/// 本账号本站在特殊源列表上的 key 集合。网页由 layout 在服务端注入
+/// `RUNTIME_CONFIG.SPECIAL_SOURCE_APIS`（`src/app/layout.tsx`、
+/// `src/lib/special-source.client.ts` 的 `isSpecialSourceKey`），手机没有 SSR 注入，
+/// 只能按会话取一次，所以用三态把「还没取到」与「本站没有特殊源」区分开。
+///
+/// 未就绪/取失败时**不能**当普通源发请求：那正是把特殊源记录打到普通
+/// `/api/detail`、服务端回「无效的API来源」的坏路径。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum SpecialSources {
+    #[default]
+    Unknown,
+    /// 已取到；空列表表示本站没有特殊源（按普通源请求是对的）。
+    Ready(Vec<String>),
+    /// 取失败，可以（也应该）在下次进入时重试。
+    Failed,
+}
+
+impl SpecialSources {
+    pub fn ready(&self) -> bool { matches!(self, Self::Ready(_)) }
+
+    pub fn keys(&self) -> &[String] {
+        match self { Self::Ready(keys) => keys, _ => &[] }
+    }
+
+    /// 网页 `isSpecialSourceKey`：按来源 key 判定，不看片 id。
+    pub fn contains(&self, source: &str) -> bool {
+        self.keys().iter().any(|key| key == source)
+    }
+
+    /// 详情该不该带 `special=1`：集合就绪才回答，未就绪返回 `None`
+    /// （调用方要等集合或提示重试，而不是猜普通源）。
+    pub fn route(&self, source: &str) -> Option<bool> {
+        self.ready().then(|| self.contains(source))
+    }
+
+    /// 集合未就绪时给用户的提示。
+    pub fn unresolved_message(&self) -> &'static str {
+        if matches!(self, Self::Failed) { SPECIAL_UNAVAILABLE } else { SPECIAL_UNRESOLVED }
+    }
+}
+
+/// `/api/source-search/sources?special=1` 的响应：`{"sources":[{"key","name","api"}]}`。
+/// 没有 `sources` 数组算失败（`None`），空数组是「本站没有特殊源」。
+pub fn parse_sources(body: &str) -> Option<Vec<String>> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let list = value["sources"].as_array()?;
+    Some(list.iter()
+        .filter_map(|item| item["key"].as_str())
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// 能否发起一次集合请求：未知或上次失败才取，已有请求在飞时不重复；
+/// 就绪后同一会话不再取。失败后仍返回 `true`，所以不是永久降级。
+pub fn should_load_special(state: &SpecialSources, loading: bool) -> bool {
+    !loading && !state.ready()
+}
 
 /// 一条待核对的播放记录：网页按 `source+id` 拆开去读详情。
 #[derive(Clone, Debug, PartialEq)]
@@ -153,12 +218,12 @@ pub fn refresh_due(entry: Option<&Entry>, now: f64) -> bool {
 }
 
 /// 这一轮要发的 detail 请求。模块关闭（`module_on == false`，含继续观看不显示）
-/// 时是空的：一条请求都不发。
-pub fn plan(module_on: bool, records: &[History], special_keys: &[String],
+/// 或特殊源集合未就绪时是空的：一条请求都不发（不能拿未就绪的集合当普通源）。
+pub fn plan(module_on: bool, records: &[History], special: &SpecialSources,
     entries: &[Entry], session: &str, now: f64,
 ) -> Vec<Candidate> {
-    if !module_on { return Vec::new(); }
-    candidates(records, special_keys).into_iter()
+    if !module_on || !special.ready() { return Vec::new(); }
+    candidates(records, special.keys()).into_iter()
         .filter(|candidate| refresh_due(lookup(entries, &scope_key(session, candidate)), now))
         .collect()
 }
@@ -248,9 +313,9 @@ mod tests {
             History { key: "plain+4".to_owned(), total_episodes: 0,
                 save_time: 7.0, ..History::default() },
         ];
-        let special_keys = vec!["special".to_owned()];
+        let special = SpecialSources::Ready(vec!["special".to_owned()]);
         let session = session_scope("https://site", "alice");
-        let planned = plan(true, &records, &special_keys, &[], &session, 1_000.0);
+        let planned = plan(true, &records, &special, &[], &session, 1_000.0);
         // 直链、短剧、没有总集数的记录不参与；顺序按 save_time 倒序。
         assert_eq!(planned.iter().map(|item| item.key.as_str()).collect::<Vec<_>>(),
             vec!["plain+1", "special+2"]);
@@ -282,15 +347,16 @@ mod tests {
         let records = vec![record("plain+1", 10, 0, 3.0)];
         let session = session_scope("https://site", "alice");
         // 继续观看关闭/不显示：一条 detail 请求都不发。
-        assert!(plan(false, &records, &[], &[], &session, 1.0).is_empty());
-        assert!(plan(true, &[], &[], &[], &session, 1.0).is_empty());
+        let ready = SpecialSources::Ready(Vec::new());
+        assert!(plan(false, &records, &ready, &[], &session, 1.0).is_empty());
+        assert!(plan(true, &[], &ready, &[], &session, 1.0).is_empty());
 
-        let candidate = plan(true, &records, &[], &[], &session, 1.0).remove(0);
+        let candidate = plan(true, &records, &ready, &[], &session, 1.0).remove(0);
         let mut entries = vec![Entry { scope: scope_key(&session, &candidate),
             key: candidate.key.clone(), count: Some(12), checked_at: 1_000.0, failed: false }];
         // 60 秒新鲜窗口内不重发。
-        assert!(plan(true, &records, &[], &entries, &session, 60_999.0).is_empty());
-        assert_eq!(plan(true, &records, &[], &entries, &session, 61_000.0).len(), 1);
+        assert!(plan(true, &records, &ready, &entries, &session, 60_999.0).is_empty());
+        assert_eq!(plan(true, &records, &ready, &entries, &session, 61_000.0).len(), 1);
 
         // 失败后 30 秒才重试，并且保留上次读到的集数（网页也是保留旧值）。
         upsert(&mut entries, Entry { scope: scope_key(&session, &candidate),
@@ -298,8 +364,8 @@ mod tests {
         let saved = lookup(&entries, &scope_key(&session, &candidate)).expect("entry");
         assert_eq!(saved.count, Some(12));
         assert!(saved.failed);
-        assert!(plan(true, &records, &[], &entries, &session, 70_000.0).is_empty());
-        assert_eq!(plan(true, &records, &[], &entries, &session, 91_000.0).len(), 1);
+        assert!(plan(true, &records, &ready, &entries, &session, 70_000.0).is_empty());
+        assert_eq!(plan(true, &records, &ready, &entries, &session, 91_000.0).len(), 1);
     }
 
     #[test]
@@ -307,7 +373,7 @@ mod tests {
         let records = (0..5)
             .map(|index| record(&format!("plain+{index}"), 10, 0, index as f64))
             .collect::<Vec<_>>();
-        let planned = plan(true, &records, &[], &[], "session", 0.0);
+        let planned = plan(true, &records, &SpecialSources::Ready(Vec::new()), &[], "session", 0.0);
         assert_eq!(planned.len(), 5);
         let in_flight = Rc::new(Cell::new(0usize));
         let peak = Rc::new(Cell::new(0usize));
@@ -359,7 +425,7 @@ mod tests {
         let records = (0..4)
             .map(|index| record(&format!("plain+{index}"), 10, 0, index as f64))
             .collect::<Vec<_>>();
-        let planned = plan(true, &records, &[], &[], "session", 0.0);
+        let planned = plan(true, &records, &SpecialSources::Ready(Vec::new()), &[], "session", 0.0);
         let open = Rc::new(Cell::new(true));
         let calls = Rc::new(Cell::new(0usize));
         let reader = {
@@ -412,5 +478,52 @@ mod tests {
         assert_eq!(episode_count(r#"{"episodes":[]}"#), None);
         assert_eq!(episode_count(r#"{"error":"无效的API来源"}"#), None);
         assert_eq!(episode_count("not json"), None);
+    }
+
+    #[test]
+    fn special_sources_are_three_state_and_retryable() {
+        // 还没取到：不能回答「是不是特殊源」，也就不能按普通源请求。
+        let unknown = SpecialSources::Unknown;
+        assert!(!unknown.ready());
+        assert_eq!(unknown.route("under"), None);
+        assert!(unknown.keys().is_empty());
+        assert_eq!(unknown.unresolved_message(), SPECIAL_UNRESOLVED);
+        // 取失败：允许下一次再试（不是永久降级成普通源）。
+        let failed = SpecialSources::Failed;
+        assert!(!failed.ready());
+        assert_eq!(failed.route("under"), None);
+        assert_eq!(failed.unresolved_message(), SPECIAL_UNAVAILABLE);
+        assert!(should_load_special(&failed, false), "失败后必须能重试");
+        // 就绪：按来源 key 回答，空集合表示本站没有特殊源。
+        let ready = SpecialSources::Ready(vec!["under".to_owned()]);
+        assert_eq!(ready.route("under"), Some(true));
+        assert_eq!(ready.route("ordinary"), Some(false));
+        assert_eq!(SpecialSources::Ready(Vec::new()).route("ordinary"), Some(false));
+        assert!(!should_load_special(&ready, false), "就绪后同一会话不再取");
+        // 有请求在飞时不重复。
+        assert!(!should_load_special(&unknown, true));
+        assert!(should_load_special(&unknown, false));
+
+        // 响应解析：缺 sources 算失败，空数组算「没有特殊源」。
+        assert_eq!(parse_sources(r#"{"sources":[{"key":"under"},{"key":"under2"}]}"#),
+            Some(vec!["under".to_owned(), "under2".to_owned()]));
+        assert_eq!(parse_sources(r#"{"sources":[]}"#), Some(Vec::new()));
+        assert_eq!(parse_sources(r#"{"error":"Unauthorized"}"#), None);
+        assert_eq!(parse_sources("not json"), None);
+    }
+
+    #[test]
+    fn the_badge_plan_waits_for_the_special_source_set() {
+        // 集合未就绪时不排任何 detail 请求：宁可没有角标，也不能把特殊源记录
+        // 当普通源打出去（服务端会回「无效的API来源」）。
+        let records = vec![record("under+1", 10, 0, 3.0)];
+        let session = session_scope("https://site", "alice");
+        for state in [SpecialSources::Unknown, SpecialSources::Failed] {
+            assert!(plan(true, &records, &state, &[], &session, 1.0).is_empty());
+        }
+        let ready = SpecialSources::Ready(vec!["under".to_owned()]);
+        let planned = plan(true, &records, &ready, &[], &session, 1.0);
+        assert_eq!(fresh_detail_path(&planned[0]),
+            "/api/source-detail?source=under&id=1&fresh=1&special=1");
     }
 }
