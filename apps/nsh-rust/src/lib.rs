@@ -8,6 +8,7 @@ mod cast_relay;
 mod danmaku;
 mod detail;
 mod duanju;
+mod episodes;
 mod install;
 mod keep_awake;
 mod library;
@@ -194,7 +195,8 @@ struct Movie {
     /// Exact authenticated record for the continue-watching handoff.
     resume: Option<History>,
     /// Episodes the source gained since this record was written (0 hides the
-    /// badge), as the web's continue-watching card shows it.
+    /// badge), as the web's continue-watching card shows it
+    /// (`src/components/ContinueWatching.tsx`).
     new_episodes: i64,
     release_date: Option<String>,
 }
@@ -706,9 +708,16 @@ pub fn App() -> impl IntoElement {
     let variety = signal(Vec::<Movie>::new());
     let upcoming = signal(Vec::<Movie>::new());
     let history = signal(Vec::<History>::new());
-    // Fresh episode counts of the newest play records, keyed by `source+id`, so
-    // continue-watching can mark the ones that gained episodes.
-    let episode_counts = signal(Vec::<(String, i64)>::new());
+    // Continue-watching badges read the newest records' episode counts from the
+    // site, exactly as the web's ContinueWatching does; every result is stored
+    // under 站点+用户+源+片 id+特殊源 so no account, site or route can see another's.
+    let episode_entries = signal(Vec::<episodes::Entry>::new());
+    // This account's special-source keys on this site, the Rust side of the web
+    // layout's RUNTIME_CONFIG.SPECIAL_SOURCE_APIS (asked once per session).
+    let episode_special_sources = signal(Vec::<String>::new());
+    let episode_special_asked = signal(false);
+    // The refresh pass in flight; a newer pass or a closed module stops it.
+    let episode_pass = signal(0_u64);
     let search_query = signal(Storage::get_item("last_search").unwrap_or_default());
     let search_state = signal(search::SearchSnapshot::default());
     let search_origin = signal("home");
@@ -857,6 +866,151 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    // 继续观看卡片的重建（只重建那一行）：网页拿到新集数后就地 setState，
+    // 首页其它行不动；首屏与错误提示也不因它改变。
+    let publish_history_row = {
+        let history = history.clone();
+        let entries = episode_entries.clone();
+        let rows = rows.clone();
+        let home_continue = home_continue.clone();
+        let server = server.clone();
+        let username = username.clone();
+        std::rc::Rc::new(move || {
+            if !home_continue.get_untracked() { return; }
+            let session = episodes::session_scope(
+                &server.get_untracked(), &username.get_untracked());
+            let counts = episodes::counts(&entries.get_untracked(), &session);
+            let row = library::history_row(&history.get_untracked(), &counts);
+            rows.update(|list| {
+                match list.iter().position(|item| item.kind == "history") {
+                    Some(index) => match row.clone() {
+                        Some(row) => list[index] = row,
+                        None => { list.remove(index); }
+                    },
+                    None => if let Some(row) = row.clone() { list.insert(0, row) },
+                }
+            });
+        })
+    };
+
+    // 首页首屏完成之后才排的角标刷新：网页 ContinueWatching 的第二次请求同样
+    // 不参与首屏渲染，两个协程并发、单请求 9 秒超时、失败只保留记录里的集数。
+    let refresh_episode_counts = {
+        let server = server.clone();
+        let token = token.clone();
+        let username = username.clone();
+        let history = history.clone();
+        let entries = episode_entries.clone();
+        let special_sources = episode_special_sources.clone();
+        let special_asked = episode_special_asked.clone();
+        let pass = episode_pass.clone();
+        let home_continue = home_continue.clone();
+        let home_revision = home_revision.clone();
+        let publish = publish_history_row.clone();
+        std::rc::Rc::new(move || {
+            // 模块关闭/不显示，或没有记录：一条 detail 请求都不发。
+            if !home_continue.get_untracked() || history.get_untracked().is_empty() { return; }
+            let server_value = server.get_untracked();
+            let user_value = username.get_untracked();
+            let token_value = token.get_untracked();
+            if server_value.is_empty() || user_value.is_empty() || token_value.is_empty() { return; }
+            let session = episodes::session_scope(&server_value, &user_value);
+            let revision = home_revision.get_untracked();
+            let generation = pass.get_untracked().wrapping_add(1);
+            pass.set(generation);
+            let go_on = {
+                let pass = pass.clone();
+                let home_continue = home_continue.clone();
+                let home_revision = home_revision.clone();
+                move || pass.get_untracked() == generation
+                    && home_continue.get_untracked()
+                    && home_revision.get_untracked() == revision
+            };
+            let read = {
+                let server = server.clone();
+                let token = token.clone();
+                move |candidate: episodes::Candidate|
+                    -> futures_util::future::LocalBoxFuture<'static, Option<i64>> {
+                    let server = server.clone();
+                    let token = token.clone();
+                    Box::pin(async move {
+                        let path = episodes::fresh_detail_path(&candidate);
+                        let sent = token.get_untracked();
+                        let server_value = server.get_untracked();
+                        let response = bounded(
+                            api(&server_value, &sent, &path, "GET", None, true),
+                            timer(episodes::REQUEST_TIMEOUT)).await;
+                        match response {
+                            Ok(Ok((status, text, next))) if (200..=299).contains(&status) => {
+                                // 只在没有别的请求换过 token 时写回，别把新 token 退回旧的。
+                                if let Some(next) = next.filter(|_| token.get_untracked() == sent) {
+                                    token.set(next.clone());
+                                    let _ = Storage::set_item("token", &next);
+                                }
+                                episodes::episode_count(&text)
+                            }
+                            // 失败静默：网页 catch 里也保留播放记录里的旧集数。
+                            _ => None,
+                        }
+                    })
+                }
+            };
+            let store = {
+                let entries = entries.clone();
+                let publish = publish.clone();
+                let session = session.clone();
+                move |candidate: &episodes::Candidate, count: Option<i64>| {
+                    let entry = episodes::Entry {
+                        scope: episodes::scope_key(&session, candidate),
+                        key: candidate.key.clone(),
+                        count,
+                        checked_at: episodes::now_ms(),
+                        failed: count.is_none(),
+                    };
+                    entries.update(|list| episodes::upsert(list, entry.clone()));
+                    publish();
+                }
+            };
+            let keep = go_on.clone();
+            let history_signal = history.clone();
+            let entries_signal = entries.clone();
+            let special_signal = special_sources.clone();
+            let asked = special_asked.clone();
+            bg(async move {
+                // 网页的特殊源 key 来自 layout 注入的 RUNTIME_CONFIG；这里同一个
+                // 接口取一次。取不到就按普通源处理（请求失败时角标不变）。
+                let mut special = special_signal.get_untracked();
+                if !asked.get_untracked() {
+                    asked.set(true);
+                    let read = bounded(
+                        api(&server_value, &token_value,
+                            "/api/source-search/sources?special=1", "GET", None, true),
+                        timer(Duration::from_secs(5))).await;
+                    if let Ok(Ok((status, text, _))) = read
+                        && (200..=299).contains(&status)
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                        && let Some(list) = value["sources"].as_array()
+                    {
+                        special = list.iter()
+                            .filter_map(|item| item["key"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>();
+                        special_signal.set(special.clone());
+                    }
+                }
+                if !go_on() { return; }
+                let planned = episodes::plan(
+                    home_continue.get_untracked(),
+                    &history_signal.get_untracked(),
+                    &special,
+                    &entries_signal.get_untracked(),
+                    &session,
+                    episodes::now_ms());
+                if planned.is_empty() { return; }
+                episodes::refresh_all(planned, read, store, keep).await;
+            });
+        })
+    };
+
     let load_home = {
         let server = server.clone();
         let token = token.clone();
@@ -867,7 +1021,8 @@ pub fn App() -> impl IntoElement {
         let variety = variety.clone();
         let upcoming = upcoming.clone();
         let history = history.clone();
-        let episode_counts = episode_counts.clone();
+        let episode_entries = episode_entries.clone();
+        let refresh_episode_counts = refresh_episode_counts.clone();
         let modules = modules.clone();
         let loading = home_loading.clone();
         let error = error.clone();
@@ -895,7 +1050,10 @@ pub fn App() -> impl IntoElement {
             let variety = variety.clone();
             let upcoming = upcoming.clone();
             let history = history.clone();
-            let episode_counts = episode_counts.clone();
+            let episode_entries = episode_entries.clone();
+            let refresh_episodes = refresh_episode_counts.clone();
+            let home_server = server.clone();
+            let home_user = username.clone();
             let modules = modules.clone();
             let loading = loading.clone();
             let error = error.clone();
@@ -913,7 +1071,10 @@ pub fn App() -> impl IntoElement {
                 let publish_rows = || {
                     let mut list = Vec::new();
                     if home_continue.get_untracked() {
-                        if let Some(row) = library::history_row(&history.get(), &episode_counts.get_untracked()) {
+                        let session = episodes::session_scope(
+                            &home_server.get_untracked(), &home_user.get_untracked());
+                        let counts = episodes::counts(&episode_entries.get_untracked(), &session);
+                        if let Some(row) = library::history_row(&history.get(), &counts) {
                             list.push(row);
                         }
                     }
@@ -1041,6 +1202,7 @@ pub fn App() -> impl IntoElement {
                         Ok(Ok((status, text, next))) => {
                             if status == 401 {
                                 error.set("登录已过期，请重新登录".to_owned());
+                                history.set(Vec::new());
                             } else {
                                 history.set(parse_history(&text));
                                 publish_rows();
@@ -1056,6 +1218,12 @@ pub fn App() -> impl IntoElement {
                             token.set(String::new());
                             proxy_port.set(0);
                             modules.set(Vec::new());
+                            // 另一账号不能看到上一账号的继续观看与角标。
+                            history.set(Vec::new());
+                            episode_entries.set(Vec::new());
+                            episode_special_sources.set(Vec::new());
+                            episode_special_asked.set(false);
+                            episode_pass.set(episode_pass.get_untracked().wrapping_add(1));
                             home_continue.set(true);
                             search_preferences_loaded.set(false);
                             search_display.update(|display| {
@@ -1073,40 +1241,6 @@ pub fn App() -> impl IntoElement {
                         }
                         Err(()) => error.set("继续观看加载超时，可刷新重试".into()),
                     }
-                    if home_revision.get_untracked() != request { return; }
-                    // 网页 ContinueWatching 会把最近六条普通记录（排除短剧与直链）
-                    // 的集数重新读一遍，新集数超过记录里的总集数时显示角标。
-                    let keys = history.get_untracked().into_iter()
-                        .filter(|item| !item.is_duanju && item.total_episodes >= 1
-                            && !item.key.starts_with("directplay+"))
-                        .take(6)
-                        .map(|item| item.key)
-                        .collect::<Vec<_>>();
-                    if keys.is_empty() { return; }
-                    let mut counts = Vec::new();
-                    for key in keys {
-                        let Some((source, id)) = key.split_once('+')
-                            .filter(|(source, id)| !source.is_empty() && !id.is_empty()) else { continue; };
-                        let path = format!("/api/detail?source={}&id={}",
-                            urlencoding::encode(source), urlencoding::encode(id));
-                        let read = bounded(api(&server_value, &token_value, &path, "GET", None, true),
-                            timer(Duration::from_secs(6))).await;
-                        if home_revision.get_untracked() != request { return; }
-                        if let Ok(Ok((200, text, next))) = read {
-                            if let Some(next) = next {
-                                token.set(next.clone());
-                                let _ = Storage::set_item("token", &next);
-                            }
-                            if let Some(count) = serde_json::from_str::<serde_json::Value>(&text).ok()
-                                .and_then(|value| value["episodes"].as_array().map(Vec::len))
-                            {
-                                counts.push((key, count as i64));
-                            }
-                        }
-                    }
-                    if counts.is_empty() { return; }
-                    episode_counts.set(counts);
-                    publish_rows();
                 };
                 let (_, loaded, _) = join3(settings_future, rows_future, records_future).await;
                 if home_revision.get_untracked() != request { return; }
@@ -1128,6 +1262,9 @@ pub fn App() -> impl IntoElement {
                     tv_shows.get().len(), variety.get().len(), upcoming.get().len(), history.get().len()
                 ));
                 loading.set(false);
+                // 首屏已经渲染完（用的就是缓存/记录）：角标按网页 ContinueWatching
+                // 的第二次请求在独立任务里补，慢源不参与首屏的成败与超时。
+                refresh_episodes();
             }, move || {
                 if home_revision.get_untracked() != request { return; }
                 timeout_loading.set(false);
@@ -1482,6 +1619,10 @@ pub fn App() -> impl IntoElement {
         let message = message.clone();
         let error = error.clone();
         let load = load_home.clone();
+        let episode_entries = episode_entries.clone();
+        let episode_special_sources = episode_special_sources.clone();
+        let episode_special_asked = episode_special_asked.clone();
+        let episode_pass = episode_pass.clone();
         move || {
             if busy.get() {
                 return;
@@ -1501,6 +1642,10 @@ pub fn App() -> impl IntoElement {
             let timeout_busy = busy.clone();
             let timeout_message = message.clone();
             let timeout_error = error.clone();
+            let episode_entries = episode_entries.clone();
+            let episode_special_sources = episode_special_sources.clone();
+            let episode_special_asked = episode_special_asked.clone();
+            let episode_pass = episode_pass.clone();
             bg_bounded(async move {
                 match login(&server_value, &user_value, &password_value).await {
                     Ok(value) => {
@@ -1508,6 +1653,11 @@ pub fn App() -> impl IntoElement {
                         token.set(value);
                         page.set("home");
                         message.set("登录成功".to_owned());
+                        // 另一个账号（或另一台站）的继续观看与角标从头开始。
+                        episode_entries.set(Vec::new());
+                        episode_special_sources.set(Vec::new());
+                        episode_special_asked.set(false);
+                        episode_pass.set(episode_pass.get_untracked().wrapping_add(1));
                         // Load the home modules again after a logout/login.
                         load();
                     }
@@ -1563,6 +1713,11 @@ pub fn App() -> impl IntoElement {
         let rows = rows.clone();
         let library = library.clone();
         let media_details = details.clone();
+        let history = history.clone();
+        let episode_entries = episode_entries.clone();
+        let episode_special_sources = episode_special_sources.clone();
+        let episode_special_asked = episode_special_asked.clone();
+        let episode_pass = episode_pass.clone();
         move || {
             // clear_session stops the proxy and drops token/username.
             clear_session();
@@ -1570,6 +1725,12 @@ pub fn App() -> impl IntoElement {
             home_revision.set(home_revision.get_untracked().wrapping_add(1));
             home_loading.set(false);
             home_continue.set(true);
+            // 继续观看与新集角标都属于上一个账号/站点，不能漏给下一个人。
+            history.set(Vec::new());
+            episode_entries.set(Vec::new());
+            episode_special_sources.set(Vec::new());
+            episode_special_asked.set(false);
+            episode_pass.set(episode_pass.get_untracked().wrapping_add(1));
             search_preferences_loaded.set(false);
             search_revision.set(search_revision.get_untracked() + 1);
             search_state.set(search::SearchSnapshot::default());

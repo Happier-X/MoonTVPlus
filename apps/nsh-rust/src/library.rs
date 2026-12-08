@@ -29,7 +29,8 @@ impl FavoriteItem {
 
 /// A continue-watching row built from play records; shared with the history
 /// page so clearing there removes the home row too. `counts` holds the fresh
-/// episode count read for a record's source after the records loaded.
+/// episode count read for a record's source after the first screen rendered
+/// (`src/components/ContinueWatching.tsx`).
 pub fn history_row(records: &[History], counts: &[(String, i64)]) -> Option<Row> {
     let mut seen: Vec<String> = Vec::new();
     let items: Vec<Movie> = records
@@ -43,11 +44,9 @@ pub fn history_row(records: &[History], counts: &[(String, i64)]) -> Option<Row>
             }
         })
         .map(|item| {
-            // Same numbers as the web card: the newer of the stored total and
-            // the count the source reports now, and the episodes gained since.
-            let fresh = counts.iter().find(|(key, _)| key == &item.key)
-                .map(|(_, count)| *count).unwrap_or(0);
-            let episodes = fresh.max(item.total_episodes);
+            // Same numbers as the web card: `max(recorded new_episodes,
+            // max(fresh count, recorded total) - recorded total)`.
+            let fresh = counts.iter().find(|(key, _)| key == &item.key).map(|(_, count)| *count);
             Movie {
                 id: item.key.clone(),
                 title: item.title.clone(),
@@ -61,7 +60,7 @@ pub fn history_row(records: &[History], counts: &[(String, i64)]) -> Option<Row>
                 },
                 source_name: item.source_name.clone(),
                 elapsed: human_time(item.play_time),
-                new_episodes: item.new_episodes.max(episodes - item.total_episodes),
+                new_episodes: episodes::badge(item.total_episodes, item.new_episodes, fresh),
                 resume: Some(item.clone()),
                 release_date: None,
             }
