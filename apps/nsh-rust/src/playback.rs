@@ -214,9 +214,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     // 新片源没有同一档时用 `match_rung` 找最近可用档兜底，绝不因为找不到同档
     // 就静默把手动改成自动。
     let manual_quality = signal(None::<QualityPick>);
-    // 投屏自己的固定档位偏好（`None` = 按基线默认取最高可用档）。手机播放页的
-    // 瞬时档位（尤其是自动模式下的低档）不传给投屏。
-    let cast_quality = signal(None::<QualityPick>);
     let bar_width = signal(0.0_f32);
     let controls_height = signal(80.0_f32);
     let bar_start = signal(None::<f32>);
@@ -470,22 +467,39 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                 .map(|item| item["height"].as_u64().unwrap_or(0).min(u64::from(u32::MAX)) as u32)
                                 .collect::<Vec<_>>();
                             let default = json["default"].as_u64().unwrap_or(0) as usize;
-                            if labels.len() > 1 {
+                            let count = labels.len();
+                            if count > 0 {
                                 // 没手选过固定档：换集/换源回到「自动」，新会话从
                                 // 最低码率起步（`default` 就是代理的最低档）。
                                 // 手选过的：在新列表里找回同一档，没有同档取最近
                                 // 可用档兜底，仍然保持手动（`auto` 不为 true）。
+                                // 单档源收敛到唯一档 0，但仍是固定档（URL 带 `q`）。
                                 let (index, auto) = rung_after_listing(
                                     pick_state.get_untracked().as_ref(), &labels, &heights, default);
+                                let changed = index != selected_quality.get_untracked()
+                                    || auto != auto_state.get_untracked();
                                 selected_quality.set(index);
                                 auto_state.set(auto);
-                                state.set(labels);
-                                heights_state.set(heights);
-                                let position = switch_position.get();
-                                switch_target.set(Some(position));
-                                switch_loaded.set(false);
-                                switch_restart.set(switch_restart.get() + 1);
-                                let _ = switch_handle;
+                                if count > 1 {
+                                    state.set(labels);
+                                    heights_state.set(heights);
+                                } else {
+                                    // 单档源没有多档控件可显示（既有行为）：清掉上一集
+                                    // 的多档表，投屏的「最高可用档」也就落到唯一的 0 档，
+                                    // 不会拿旧表的下标去索引这张新表。
+                                    state.set(Vec::new());
+                                    heights_state.set(Vec::new());
+                                }
+                                // 多档源沿用既有行为：按新档位重载一次。单档源只有在
+                                // 下标真要收敛（旧的多档下标 → 0）时才重载，不为收敛
+                                // 凭空多一次。
+                                if count > 1 || changed {
+                                    let position = switch_position.get();
+                                    switch_target.set(Some(position));
+                                    switch_loaded.set(false);
+                                    switch_restart.set(switch_restart.get() + 1);
+                                    let _ = switch_handle;
+                                }
                             }
                         }
                     }
@@ -731,6 +745,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let switch_outro_done = outro_skipped.clone();
     let switch_sources = sources.clone();
     let switch_room = room.clone();
+    let switch_qualities = qualities.clone();
+    let switch_heights = quality_heights.clone();
+    let switch_quality = quality.clone();
     let switch_episode = move |target_index: usize| -> bool {
         if switch_room.is_member() || switch_sources.source_trial() { return false; }
         let selected = switch_selection.get();
@@ -783,6 +800,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         switch_paused.set(false);
         switch_intro_done.set(false);
         switch_outro_done.set(false);
+        // 新一集的档位表还没到：上一集（可能是多档）的表对新一集无效，先清掉并把
+        // 固定档下标收到 0。否则切集瞬间会拿旧多档表的下标去索引新表（单档源上
+        // 就越界，代理侧 `q` 越界又被当成「自动」）。新表落地后再按 `match_rung`
+        // 找回手选的那一档；这里不动 `quality_auto`，手选仍是手选。
+        switch_qualities.set(Vec::new());
+        switch_heights.set(Vec::new());
+        switch_quality.set(0);
         switch_selection.set(Selection { info, index: target_index, url, resume: None });
         // A new media generation invalidates the previous episode's callbacks.
         switch_restart.set(switch_restart.get() + 1);
@@ -795,6 +819,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let danmaku_overlay = danmaku.clone();
     let danmaku_toggle = danmaku.clone();
     let video_quality = quality.clone();
+    let video_qualities = qualities.clone();
     let video_quality_auto = quality_auto.clone();
     let video_next_episode = switch_episode.clone();
     let make_source_port = port.clone();
@@ -1043,8 +1068,12 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             if is_direct_file(&selected) {
                 return selected.url;
             }
-            // 「自动」不带码率下标：代理按这条会话的实测吞吐选档。
-            let quality = if video_quality_auto.get() { None } else { Some(video_quality.get()) };
+            // 「自动」不带码率下标：代理按这条会话的实测吞吐选档。固定档必须落在
+            // 当前这张档位表里：切集瞬间表已被清空或换成新表，旧下标绝不越界，
+            // 越界在代理侧会被当成「自动」（那对单档源就等于新建自动码率会话）。
+            let quality = if video_quality_auto.get() { None } else {
+                Some(fixed_rung_index(video_quality.get(), video_qualities.get().len()))
+            };
             format!("{}&r={attempt}", proxy::playback_source(make_source_port.get(), &selected.url, quality))
         }).flex_1().controls(false).paused({
             let paused = paused.clone();
@@ -1550,7 +1579,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             let quality_auto_e = quality_auto.clone();
             let quality_heights_e = quality_heights.clone();
             let manual_e = manual_quality.clone();
-            let cast_quality_e = cast_quality.clone();
             let keep_e = keep_position.clone();
             let target_e = seek_target.clone();
             let restart_e = video_restart.clone();
@@ -2158,8 +2186,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     let position = position.clone();
                                     let cast_starting = cast_starting.clone();
                                     let save = save.clone();
-                                    let cast_quality = cast_quality_e.clone();
-                                    let cast_labels = qualities_e.clone();
                                     let cast_heights = quality_heights_e.clone();
                                     when(move || shown.get(), move || {
                                         cast::panel(
@@ -2190,8 +2216,6 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                                 }
                                             },
                                             port.clone(),
-                                            cast_quality.clone(),
-                                            cast_labels.clone(),
                                             cast_heights.clone(),
                                             server.clone(),
                                             cast_starting.clone(),
@@ -2803,14 +2827,15 @@ fn highest_rung_index(heights: &[u32]) -> usize {
 ///
 /// 1. 同标签（两边都知道高度就得高度也相同）：同一档换了列表位置；
 /// 2. 同高度：换了标签但档位大小一样；
-/// 3. 最近的档位：距离相同取更高的那一档（画质更好、也不至于掉出可用
-///    范围），再相同取靠前的一档；
-/// 4. 高度不可比（本地没记到高度，或新主清单没写 `RESOLUTION`）时按标签
-///    找，还找不到就用调用方给的兜底：代理的默认档。
+/// 3. 最近的一个**已知**高度：距离相同取更高的那一档（画质更好、也不至于掉出
+///    可用范围），再相同取靠前的一档；高度未知（0）的档**不参与**这一步——
+///    它的「距离」恒等于 `pick` 的高度，会把兜底变成「永远取下标 0」；
+/// 4. 以上都对不上时用调用方给的兜底档（代理的默认档）。
 ///
 /// 它一定会返回一个合法下标（列表非空时），从不返回「没有」——调用方据此
 /// 保持手动模式，不会因为新源没同档就静默改成自动。
 pub(super) fn match_rung(pick: &QualityPick, labels: &[String], heights: &[u32], fallback: usize) -> usize {
+    // 档位表还没到：没有合法下标可选（调用方也不会拿它去索引）。
     if labels.is_empty() { return 0; }
     let height_at = |index: usize| heights.get(index).copied().unwrap_or(0);
     let same_label = labels.iter().enumerate().find(|(index, label)| {
@@ -2821,13 +2846,28 @@ pub(super) fn match_rung(pick: &QualityPick, labels: &[String], heights: &[u32],
         if let Some(index) = (0..labels.len()).find(|index| height_at(*index) == pick.height) {
             return index;
         }
-        if let Some(index) = (0..labels.len()).min_by_key(|index| {
-            (height_at(*index).abs_diff(pick.height), std::cmp::Reverse(height_at(*index)), *index)
-        }) {
-            return index;
-        }
+        let nearest_known = (0..labels.len())
+            .filter(|index| height_at(*index) > 0)
+            .min_by_key(|index| {
+                (height_at(*index).abs_diff(pick.height), std::cmp::Reverse(height_at(*index)), *index)
+            });
+        if let Some(index) = nearest_known { return index; }
     }
+    // 标签不同、高度也不可比（本地没记到高度，或新主清单全都没写 `RESOLUTION`）：
+    // 用调用方给的合法兜底档（代理的默认档），而不是下标 0。
     fallback.min(labels.len() - 1)
+}
+
+/// 固定档下标在当前档位表里的安全落点。
+///
+/// 切集瞬间表已被清空或换成新表：旧的下标绝不能越界到新表上（代理侧 `q` 越界
+/// 会被当成「自动」，单档源上就是新建了自动码率会话）。表为空时（单档源或新表
+/// 还没到）落到唯一的 0 档，仍是固定档。
+fn fixed_rung_index(index: usize, count: usize) -> usize {
+    match count {
+        0 => 0,
+        count => index.min(count - 1),
+    }
 }
 
 /// 新主清单落地后该用哪一档、是否仍在自动模式。
@@ -2848,22 +2888,11 @@ fn rung_after_listing(
     }
 }
 
-/// 投屏该用哪一档：手选偏好优先（同样跨源找回），没手选过就是基线默认的
-/// 最高可用档。手机播放页的瞬时档位（自动模式下的低档）不参与。
-pub(super) fn cast_rung_index(preference: Option<&QualityPick>, labels: &[String], heights: &[u32]) -> usize {
-    match preference {
-        Some(pick) => match_rung(pick, labels, heights, highest_rung_index(heights)),
-        None => highest_rung_index(heights),
-    }
-}
-
-/// 投屏画质里「最高（默认）」那一行该不该高亮：只在没手选固定档时。
-pub(super) fn cast_default_highlighted(preference: Option<&QualityPick>) -> bool { preference.is_none() }
-
-/// 投屏画质的固定档行该不该高亮：只在手选过、且就是它时。
-pub(super) fn cast_rung_highlighted(preference: Option<&QualityPick>, selected: usize, index: usize) -> bool {
-    preference.is_some() && selected == index
-}
+/// 投屏该用哪一档：基线默认的最高可用档（`baseline` 的 `default_variant`
+/// = `max_by_key(height)`）。手机播放页当前的档位（尤其是自动模式下的低档）
+/// 不参与；投屏总是固定这一档（`proxy::playback_source(…, Some(档))`），
+/// 不会在单档源上新建自动码率会话。
+pub(super) fn cast_rung_index(heights: &[u32]) -> usize { highest_rung_index(heights) }
 
 fn standalone(selected: &Selection) -> bool {
     proxy::standalone_source(&selected.info.source)
@@ -3212,34 +3241,67 @@ mod tests {
     }
 
     #[test]
-    fn the_cast_default_is_the_highest_rung_like_the_baseline() {
-        // 基线（481bae5）`default_variant = max_by_key(height)`：最高可用档，
-        // 同高度取主清单里靠后的一档。
-        let (labels, heights) = rungs_of(&[("360p", 360), ("1080p", 1080), ("720p", 720)]);
-        assert_eq!(cast_rung_index(None, &labels, &heights), 1);
-        let (labels, heights) = rungs_of(&[("1080p 高码率", 1080), ("1080p", 1080)]);
-        assert_eq!(highest_rung_index(&heights), 1, "同高度取靠后的一档，与基线一致");
-        assert_eq!(cast_rung_index(None, &labels, &heights), 1);
-        // 档位表没到（或一档都没有）时不 panic，用 0 档。
-        assert_eq!(cast_rung_index(None, &[], &[]), 0);
+    fn unknown_heights_never_become_the_nearest_rung() {
+        // 手选有高度（720），而新源所有高度都未知（主清单没写 RESOLUTION）、标签
+        // 也都不一样：未知高度的「距离」恒等于 720，不能把它当成最近档——那样一
+        // 来手选的就变成了下标 0。必须落到调用方给的合法兜底档（代理默认档）。
+        let pick = QualityPick { label: "720p".to_owned(), height: 720 };
+        let (labels, heights) = rungs_of(&[("高清", 0), ("超清", 0), ("蓝光", 0)]);
+        assert_eq!(match_rung(&pick, &labels, &heights, 2), 2, "全未知高度时用调用方兜底档，不是下标 0");
+        assert_eq!(match_rung(&pick, &labels, &heights, 1), 1);
+        assert_eq!(match_rung(&pick, &labels, &heights, 0), 0);
+        // 兜底档越界（不应发生）时也收在列表里。
+        assert_eq!(match_rung(&pick, &labels, &heights, 9), 2);
+        // 已知/未知混在一起：未知档不参与「最近」。720 到未知的「距离」是 720
+        // （假的），到 2160 是 1440（真的）——只该选 2160 那一档。
+        let (labels, heights) = rungs_of(&[("未知", 0), ("2160p", 2160), ("未知二", 0)]);
+        assert_eq!(match_rung(&pick, &labels, &heights, 0), 1);
+        // 等距时取更高的那个已知档（360 与 1080 都差 360）。
+        let (labels, heights) = rungs_of(&[("360p", 360), ("1080p", 1080), ("未知", 0)]);
+        assert_eq!(match_rung(&pick, &labels, &heights, 2), 1);
     }
 
     #[test]
-    fn the_cast_has_its_own_fixed_rung_and_does_not_follow_the_phone() {
-        let (labels, heights) = rungs_of(&[("360p", 360), ("720p", 720), ("1080p", 1080)]);
-        // 手机在自动模式、当前是第 0 档（低档）——投屏默认仍是最高档。
-        assert_eq!(cast_rung_index(None, &labels, &heights), 2);
-        // 投屏里手选了 720p：就固定它（不跟手机自动模式的当前档）。
-        let pick = quality_pick_at(&labels, &heights, 1);
-        assert_eq!(cast_rung_index(Some(&pick), &labels, &heights), 1);
-        // 换集后新源没有 720p：取最近可用档，仍保持手选（不退成「最高」）。
-        let (other, other_heights) = rungs_of(&[("360p", 360), ("1080p", 1080)]);
-        assert_eq!(cast_rung_index(Some(&pick), &other, &other_heights), 1);
-        // 高亮互斥：没手选时只亮「最高」，手选后只亮对应固定档。
-        assert!(cast_default_highlighted(None));
-        assert!(!cast_default_highlighted(Some(&pick)));
-        assert!(!cast_rung_highlighted(None, 2, 2), "默认档不只亮固定档行");
-        assert!(cast_rung_highlighted(Some(&pick), 1, 1));
-        assert!(!cast_rung_highlighted(Some(&pick), 1, 2));
+    fn a_single_rung_source_converges_to_the_only_rung_and_stays_fixed() {
+        // 旧（多档）表：用户手选了下标 3。
+        let (old_labels, old_heights) = rungs_of(
+            &[("360p", 360), ("720p", 720), ("1080p", 1080), ("2160p", 2160)]);
+        let pick = quality_pick_at(&old_labels, &old_heights, 3);
+        // 新源只有一档：收到唯一下标 0，而且仍是手动（不是回自动）。
+        let (labels, heights) = rungs_of(&[("1080p", 1080)]);
+        assert_eq!(rung_after_listing(Some(&pick), &labels, &heights, 0), (0, false));
+        // 单档源落地后档位表按既有行为不显示多档控件（清空），固定下标落在 0。
+        assert_eq!(fixed_rung_index(3, 0), 0);
+        assert_eq!(fixed_rung_index(3, 1), 0);
+        // 没越界时原样。
+        assert_eq!(fixed_rung_index(2, 4), 2);
+        assert_eq!(fixed_rung_index(0, 0), 0);
+        // 手选在单档源上仍是固定：URL 必须带固定的 q，不能落到自动（None）。
+        let url = crate::proxy::playback_source(
+            9, "https://cdn.example.com/m.m3u8", Some(fixed_rung_index(3, 0)));
+        assert!(url.contains("&q=0"), "单档源也要带固定 q：{url}");
+        assert!(!crate::proxy::playback_source(9, "https://cdn.example.com/m.m3u8", None).contains("q="));
+    }
+
+    #[test]
+    fn the_cast_default_is_the_highest_rung_like_the_baseline() {
+        // 基线（481bae5）`default_variant = max_by_key(height)`：最高可用档，
+        // 同高度取主清单里靠后的一档。手机当前档位（自动模式的低档）不参与：
+        // 投屏只读档位高度表，不读手机的下标。
+        let (_, heights) = rungs_of(&[("360p", 360), ("1080p", 1080), ("720p", 720)]);
+        assert_eq!(cast_rung_index(&heights), 1);
+        let (_, heights) = rungs_of(&[("1080p 高码率", 1080), ("1080p", 1080)]);
+        assert_eq!(highest_rung_index(&heights), 1, "同高度取靠后的一档，与基线一致");
+        assert_eq!(cast_rung_index(&heights), 1);
+        // 档位表没到（或单档源收敛后清空）时不 panic，用 0 档。
+        assert_eq!(cast_rung_index(&[]), 0);
+        // 投屏一律固定这一档（URL 带 q），单档源上也不会新建自动码率会话。
+        let url = crate::proxy::playback_source(
+            9, "https://cdn.example.com/m.m3u8", Some(cast_rung_index(&[])));
+        assert!(url.contains("&q=0"), "投屏必须是固定档：{url}");
+        let (_, heights) = rungs_of(&[("360p", 360), ("1080p", 1080)]);
+        let url = crate::proxy::playback_source(
+            9, "https://cdn.example.com/m.m3u8", Some(cast_rung_index(&heights)));
+        assert!(url.contains("&q=1"), "投屏取最高可用档：{url}");
     }
 }
