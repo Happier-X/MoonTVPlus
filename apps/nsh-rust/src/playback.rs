@@ -102,8 +102,21 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
     let cast_checkpoint = signal(None::<(u64, f64)>);
     let duration = signal(initial_total);
     let loaded = signal(false);
+    // 居中「正在缓冲…」挂在哪个代次的媒体会话上（`Some(代次)` = 这条会话还在等
+    // 数据）。它的过期由 `BufferStall` 判，见那里为什么需要。
     let buffering_attempt = signal(None::<u64>);
     let playing_attempt = signal(None::<u64>);
+    // 底部进度条的「已缓冲到第几秒」。`None` = 未知：手机上现在一直是 `None`，
+    // 因为 `VideoBox` 不上报缓冲位置——`getBufferPercentage()` 直接写死 0
+    // （`nsh-platform-android-0.7.2/java/com/longbridge/nsh/VideoBox.java:386-389`），
+    // 进度事件也只有 `currentTime`/`duration`（同文件 :185-193）。所以这条不拿
+    // 代理转发过的字节数、也不拿播放进度去凑，界面保持「未知」（见 `buffered_ratio`）。
+    //
+    // 平台哪天报了缓冲位置，唯一的接线点就是这里 + 进度回调：把它的秒数写进
+    // 这条信号（会话/定位处已经替它清过帐），进度条就会自己长出缓冲层。
+    let buffered_end = signal(None::<f64>);
+    // 缓冲事件与播放时钟的合账：`BUFFER` 只有开始/结束两条，结束不保证到。
+    let buffer_stall = std::sync::Arc::new(std::sync::Mutex::new(BufferStall::default()));
     if !standalone_mode {
         effect({
             let room = room.clone();
@@ -258,8 +271,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
         let current_instance = current_instance.clone();
         let sources = sources.clone();
         let room = room.clone();
+        let stall = buffer_stall.clone();
         move || {
             let pending = target.get();
+            // 一次定位：旧位置上的卡住点与旧的已缓冲范围都不作数，等播放器按新
+            // 位置重新报（不把上一段的缓冲比例沿用到这一段）。
+            if pending.is_some() {
+                stall.lock().unwrap_or_else(|error| error.into_inner()).seek();
+                buffering_attempt.set(None);
+                buffered_end.set(None);
+            }
             let _attempt = restart_attempt.get();
             let is_paused = paused.get();
             let generation = seek_generation.get_untracked() + 1;
@@ -900,6 +921,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             active_handle.set(ref_handle);
             loaded.set(false);
             seek_issued.set(false);
+            // 新会话（切集/换源/换画质/重试）不继承上一段的缓冲提示与缓冲范围。
+            {
+                let stall = buffer_stall.clone();
+                stall.lock().unwrap_or_else(|error| error.into_inner()).start(generation);
+                buffering_attempt.set(None);
+                buffered_end.set(None);
+            }
             {
                 let valid = valid.clone();
                 let loaded = loaded.clone();
@@ -938,9 +966,16 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             .element_ref(&ref_handle)
             .on_buffer({
                 let valid = valid.clone();
+                let stall = buffer_stall.clone();
+                let position = position.clone();
                 move |buffering: &bool| {
                     if valid() {
-                        buffering_attempt.set(buffering.then_some(generation));
+                        // 平台只给「开始/结束等数据」这一个布尔值（Android
+                        // `VideoBox.java:128-136`），没有具体位置：卡住点用当前
+                        // 播放位置记，靠真实播放进度撤（见 `BufferStall`）。
+                        let waiting = stall.lock().unwrap_or_else(|error| error.into_inner())
+                            .mark(generation, *buffering, position.get_untracked());
+                        buffering_attempt.set(waiting.then_some(generation));
                     }
                 }
             })
@@ -987,6 +1022,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                 let restore_pending = restore_pending.clone();
                 let playback_recovered = playback_recovered.clone();
                 let media_failure_text = media_failure_text.clone();
+                let stall = buffer_stall.clone();
                 move |info: &nsh_core::element::VideoProgress| {
                     if !valid() || (room.is_member() && confirmed.reject_source("房员不能切换片源", None)) { return; }
                     let total = info.duration as f64;
@@ -1046,6 +1082,13 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                             playing_attempt.set(Some(generation));
                         }
                         position.set(current);
+                        // 时钟真的越过了卡住点：这一轮等数据已经结束，那条
+                        // 「正在缓冲…」是过期的，不能再盖在正在播的面上。
+                        let resumed = stall.lock().unwrap_or_else(|error| error.into_inner())
+                            .observe(generation, current);
+                        if resumed {
+                            buffering_attempt.set(None);
+                        }
                         if current > 1.0 {
                             last_valid.set(current);
                             seek_to_start.set(false);
@@ -1120,6 +1163,7 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
             .on_end({ let valid = valid.clone(); let position = position.clone(); let duration = duration.clone(); let save = save_progress.clone();
                 let next_episode = video_next_episode.clone(); let selection = selection.clone();
                 let media_failed = media_failed.clone();
+                let stall = buffer_stall.clone();
                 move || {
                     if !valid() || media_failed.get_untracked() { return; }
                     let ended_at = position.get();
@@ -1127,6 +1171,9 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                     // Only a genuine end may replace the saved playback position.
                     if !(total.is_finite() && total > 0.0 && ended_at >= total - 1.5) { return; }
                     position.set(total);
+                    // 播完就是播完，不是「正在缓冲」：别让尾部那条提示挂到下一集。
+                    stall.lock().unwrap_or_else(|error| error.into_inner()).seek();
+                    buffering_attempt.set(None);
                     save(true);
                     let next_episode = next_episode.clone();
                     let selection = selection.clone();
@@ -1593,6 +1640,25 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                         .child(view().absolute().inset_0().items_center()
                             .child(view().relative().w_full().h(px(4.0)).rounded(px(2.0)).bg(rgba(0xFFFFFF3D))
                                 .on_layout(move |bounds: &nsh_core::Bounds<nsh_core::Points>| bar_width.set(bounds.size.width.0))
+                                // 已缓冲的那一段：夹在底轨和播放进度之间，比底轨亮、
+                                // 比品牌色的播放进度淡，一眼能分开。
+                                // 手机上目前不画：平台不给缓冲位置（`buffered_end`
+                                // 一直是未知），就不拿别的数凑一个（见 `buffered_ratio`）。
+                                .child(when({
+                                    let buffered = buffered_end.clone();
+                                    let position = position.clone();
+                                    let duration = duration.clone();
+                                    move || buffered_ratio(buffered.get(), position.get(), duration.get()).is_some()
+                                }, {
+                                    let buffered = buffered_end.clone();
+                                    let position = position.clone();
+                                    let duration = duration.clone();
+                                    move || view().absolute().left_0().top_0().h(px(4.0)).rounded(px(2.0))
+                                        .bg(rgba(0xFFFFFF8C))
+                                        .w(move || px(bar_width.get() * buffered_ratio(
+                                            buffered.get(), position.get(), duration.get(),
+                                        ).unwrap_or(0.0)))
+                                }))
                                 .child(view().absolute().left_0().top_0().h(px(4.0)).rounded(px(2.0)).bg(BRAND)
                                     .w(move || px(bar_width.get() * ratio(position.get(), duration.get()))))
                                 .child(view().absolute().top(px(-4.0)).h(px(12.0)).w(px(12.0)).rounded(px(6.0)).bg(rgba(0xFFFFFFFF))
@@ -2353,6 +2419,77 @@ fn ratio(position: f64, duration: f64) -> f32 {
     if duration <= 0.0 { 0.0 } else { (position / duration).clamp(0.0, 1.0) as f32 }
 }
 
+/// 已缓冲范围画到进度条上的比例；`None` = 未知，那一层就不画。
+///
+/// 只认平台报的「已缓冲到第几秒」：没有就是没有，不拿代理转发过的字节数、
+/// 也不拿播放进度去推一个范围。报告值落在播放位置后面时那一段已经放完了，
+/// 画出来是假的，同样按未知处理；超过总长的按总长截断。
+fn buffered_ratio(buffered: Option<f64>, position: f64, duration: f64) -> Option<f32> {
+    let end = buffered?;
+    if !end.is_finite() || !position.is_finite() || !duration.is_finite() || duration <= 0.0 {
+        return None;
+    }
+    let end = end.min(duration);
+    if end <= position.max(0.0) { return None; }
+    Some((end / duration).clamp(0.0, 1.0) as f32)
+}
+
+/// 时钟要比卡住点多走这么多秒，才算「这一轮等数据结束了」：平台 250ms
+/// 上报一次，这是四个采样点；一次 0.15 秒的抖动不够。
+const STALL_RESUME_STEP: f64 = 1.0;
+
+/// 居中「正在缓冲…」这块提示的生命周期：绑一条媒体会话，并由播放时钟
+/// 真的越过卡住点撤掉。
+///
+/// 为什么需要它：`BUFFER` 只有「开始/结束等数据」两条
+/// （`nsh-platform-android-0.7.2/java/com/longbridge/nsh/VideoBox.java:128-136`），
+/// 而结束那条不保证一定到（暂停中 seek、失音频焦点、播放器在缓冲中被
+/// 换掉都可能只来开始）。只按「开始」置、按「结束」清的旧写法，于是能把
+/// 「正在缓冲…」永久留在正在播的画面上。进度每秒 4 次上报
+/// （同文件 :185-193），时钟越过卡住点 `STALL_RESUME_STEP` 秒，就说明这一轮
+/// 等数据已经结束了——这和「画面真在播」是同一份证据（`PlaybackRecovery`）。
+///
+/// 它不参与「画面卡没卡」的判断：真卡住时时钟不推进，这块提示照旧挂着。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BufferStall {
+    /// 这块状态属于哪条媒体会话（`restart_attempt` 的代次）。
+    generation: Option<u64>,
+    /// 开始等数据时的播放位置（秒）。
+    since: f64,
+    /// 这一轮还在等数据。
+    waiting: bool,
+}
+
+impl BufferStall {
+    /// 新会话开始：上一段等数据的提示一律作废（切集、换源、换画质、重试）。
+    fn start(&mut self, generation: u64) {
+        *self = BufferStall { generation: Some(generation), since: 0.0, waiting: false };
+    }
+
+    /// `BUFFER` 的 `isBuffering`，`position` 是此刻的播放位置（开始等数据的那一点）。
+    /// 返回这块提示是否该挂着。
+    fn mark(&mut self, generation: u64, buffering: bool, position: f64) -> bool {
+        // 旧会话迟到的缓冲事件不改写新会话这块状态。
+        if self.generation != Some(generation) { return false; }
+        self.waiting = buffering;
+        if buffering {
+            self.since = if position.is_finite() && position > 0.0 { position } else { 0.0 };
+        }
+        self.waiting
+    }
+
+    /// 一次播放进度采样。返回 `true` = 刚刚判定「这一轮等数据结束了」。
+    fn observe(&mut self, generation: u64, position: f64) -> bool {
+        if self.generation != Some(generation) || !self.waiting { return false; }
+        if !position.is_finite() || position < self.since + STALL_RESUME_STEP { return false; }
+        self.waiting = false;
+        true
+    }
+
+    /// 一次定位（或一集播完）：卡住点是旧位置上的事，作废等新一轮上报。
+    fn seek(&mut self) { self.waiting = false; }
+}
+
 /// 网页 `video:canplay` 的续播跳转：走到片尾前两秒以内时，从片尾前五秒继续
 /// （`src/app/play/page.tsx` 的 `if (duration && target >= duration - 2)
 /// target = Math.max(0, duration - 5)`）。
@@ -2666,5 +2803,74 @@ mod tests {
         assert!(!recovery.playing(1));
         assert_eq!(recovery.observe(1, 11.0, 101.25, false), None);
         assert!(recovery.playing(1));
+    }
+
+    // ---- 缓冲提示会过期、已缓冲范围不能猜 ----------------------------------
+
+    #[test]
+    fn buffering_that_really_resumes_stops_saying_so() {
+        // 用户看到的：弱网卡了一下，开始等数据；数据到了画面继续，但
+        // 「正在缓冲…」一直盖在画面上（`BUFFERING_END` 没到）。
+        let mut stall = BufferStall::default();
+        stall.start(0);
+        assert!(stall.mark(0, true, 30.0), "开始等数据，提示挂着");
+        // 卡住时时钟不推进：提示该挂着。
+        assert!(!stall.observe(0, 30.0));
+        assert!(!stall.observe(0, 30.25));
+        // 时钟越过了卡住点 `STALL_RESUME_STEP` 秒：这一轮等完了，提示撤掉。
+        assert!(!stall.observe(0, 30.5), "四个采样点之前不算");
+        assert!(stall.observe(0, 31.0), "真的能往前走，就不是在缓冲");
+        // 同一条会话里不会再撤第二次，免得反复刷界面。
+        assert!(!stall.observe(0, 32.0));
+        // 正常到达的结束事件也清一块已经判过的状态。
+        assert!(!stall.mark(0, false, 32.0));
+    }
+
+    #[test]
+    fn a_buffer_event_of_an_old_session_cannot_mask_the_new_one() {
+        // 切集/换源：新会话开始清空旧缓冲提示。
+        let mut stall = BufferStall::default();
+        stall.start(0);
+        assert!(stall.mark(0, true, 100.0));
+        stall.start(1);
+        assert!(!stall.mark(1, false, 0.0));
+        // 旧代次迟到的「开始等数据」不能把新会话拖进缓冲提示。
+        assert!(!stall.mark(0, true, 500.0));
+        // 旧代次迟到的进度也不能凑成新会话的「已经继续」。
+        assert!(stall.mark(1, true, 2.0));
+        assert!(!stall.observe(0, 900.0));
+        assert!(stall.observe(1, 3.0));
+    }
+
+    #[test]
+    fn a_seek_retires_the_point_the_clock_was_waiting_at() {
+        let mut stall = BufferStall::default();
+        stall.start(0);
+        assert!(stall.mark(0, true, 10.0));
+        // 拖到 120 秒：10 秒那个卡住点作废，不靠「位置差很大」去蒙。
+        stall.seek();
+        assert!(!stall.observe(0, 120.0), "定位不是「等数据结束」的证据");
+        // 定位后的新一轮等数据照旧能立住、也能自己撤。
+        assert!(stall.mark(0, true, 120.0));
+        assert!(!stall.observe(0, 120.5));
+        assert!(stall.observe(0, 121.0));
+    }
+
+    #[test]
+    fn the_buffered_layer_is_only_drawn_from_a_reported_range() {
+        // 平台没有可信用值：进度条不画缓冲层（不拿下载字节数、不拿播放进度猜）。
+        assert_eq!(buffered_ratio(None, 100.0, 1200.0), None);
+        assert_eq!(buffered_ratio(None, 0.0, 0.0), None);
+        // 报了就用它，态度与播放进度分开。
+        assert_eq!(buffered_ratio(Some(300.0), 100.0, 1200.0), Some(0.25));
+        // 报告值落在播放位置后面：那一段已经放完了，画出来是假的。
+        assert_eq!(buffered_ratio(Some(90.0), 100.0, 1200.0), None);
+        assert_eq!(buffered_ratio(Some(100.0), 100.0, 1200.0), None);
+        // 超过总长按总长截断，总长未知/怪值当未知。
+        assert_eq!(buffered_ratio(Some(5000.0), 100.0, 1200.0), Some(1.0));
+        assert_eq!(buffered_ratio(Some(300.0), 100.0, 0.0), None);
+        assert_eq!(buffered_ratio(Some(f64::NAN), 100.0, 1200.0), None);
+        assert_eq!(buffered_ratio(Some(300.0), f64::NAN, 1200.0), None);
+        assert_eq!(buffered_ratio(Some(300.0), -5.0, 1200.0), Some(0.25));
     }
 }
