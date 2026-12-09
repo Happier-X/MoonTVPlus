@@ -1,0 +1,55 @@
+name: Build Android MyGo APK
+
+on:
+  push:
+    branches: [kettu/mygo-github-cicd]
+    paths: [apps/android-mygo/**, .github/workflows/android-mygo.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: apps/android-mygo
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: apps/android-mygo/go.sum
+      - name: Verify and test Go module
+        run: |
+          go mod tidy -diff
+          go mod verify
+          go test ./...
+      - name: Build and verify APK
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;29.0.13846066'
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.13846066"
+          go tool mygo build -platform android
+          apk=$(find build/android -maxdepth 1 -name '*.apk' -print -quit)
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
+          unzip -Z1 "$apk" | tee "$RUNNER_TEMP/mygo-apk-files.txt"
+          for abi in arm64-v8a x86_64; do
+            grep -q "^lib/$abi/" "$RUNNER_TEMP/mygo-apk-files.txt"
+          done
+          (cd build/android && sha256sum -- *.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: MoonTVPlus-MyGo-APK
+          path: |
+            apps/android-mygo/build/android/*.apk
+            apps/android-mygo/build/android/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

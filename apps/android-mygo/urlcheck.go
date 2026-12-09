@@ -16,8 +16,12 @@ package main
 import (
 	"errors"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var bareHostPort = regexp.MustCompile(`(?i)^(?:localhost|[^:/?#]+\.[^:/?#]+):[0-9]+(?:[/?#]|$)`)
+var explicitScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
 
 // 提示文案集中在这里，方便验收时逐字核对界面文本。
 const (
@@ -40,9 +44,10 @@ func normalizeSiteURL(raw string) (string, error) {
 		return "", errors.New(noticeSiteURLMissing)
 	}
 
-	// 只有完全没写 "://" 时才补 https。显式写了 scheme 的输入原样交给 url.Parse，
-	// 由下面的 switch 判定；http:// 不会被悄悄改成 https://。
 	if !strings.Contains(value, "://") {
+		if explicitScheme.MatchString(value) && !bareHostPort.MatchString(value) {
+			return "", errors.New(noticeSiteURLScheme)
+		}
 		value = "https://" + value
 	}
 

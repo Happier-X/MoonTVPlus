@@ -29,6 +29,7 @@ func TestNormalizeSiteURL(t *testing.T) {
 		{"https 带端口", "https://tv.example.com:8443/", "https://tv.example.com:8443"},
 		{"https 子路径", "https://example.com/moontv/", "https://example.com/moontv"},
 		{"没写 scheme 按 https 补全", "tv.example.com", "https://tv.example.com"},
+		{"没写 scheme 且保留端口", "tv.example.com:8443", "https://tv.example.com:8443"},
 		{"大写 scheme", "HTTPS://tv.example.com", "https://tv.example.com"},
 		{"去掉查询串与片段", "https://tv.example.com/?a=1#x", "https://tv.example.com"},
 		{"两侧空白", "  https://tv.example.com  ", "https://tv.example.com"},

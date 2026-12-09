@@ -32,9 +32,8 @@ type videoState struct {
 }
 
 // videoPlayer 是 Go 侧唯一认识的播放器接口。
-// 注意：Element 返回 MyGo 的 ui.NativeWebView，播放器画面就是插件注册的原生视图。
 type videoPlayer interface {
-	Element() ui.NativeWebView
+	Mount() ui.Element
 	State() videoState
 	Play()
 	Pause()
@@ -58,7 +57,9 @@ func newVideoPlayer(win *mygo.Window, source string, autoplay bool) (videoPlayer
 	return &pluginPlayer{inner: inner}, nil
 }
 
-func (p *pluginPlayer) Element() ui.NativeWebView { return p.inner }
+// MyGo beta.8 places mobile plugin surfaces through this adapter.
+// The Android plugin supplies TextureView and MediaPlayer.
+func (p *pluginPlayer) Mount() ui.Element { return ui.WebView(p.inner) }
 
 func (p *pluginPlayer) State() videoState {
 	state := p.inner.State()
