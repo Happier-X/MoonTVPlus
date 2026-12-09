@@ -72,15 +72,25 @@ func newApp() *app {
 		log.Printf("读取登录会话失败：%v", err)
 	}
 
+	// 站点地址按 HTTPS-only 复核：早先版本可能存过 http:// 站点，现在按"未配置"处理，
+	// 但把原文回填到输入框，用户能直接改成 https 后重新登录。
+	site, siteErr := normalizeSiteURL(saved.SiteURL)
+	startNotice := ""
+	if siteErr != nil && strings.TrimSpace(saved.SiteURL) != "" {
+		site = strings.TrimSpace(saved.SiteURL)
+		startNotice = siteErr.Error()
+		log.Printf("已保存的站点地址不符合 HTTPS-only 规则，需要重新填写：%v", siteErr)
+	}
+
 	a := &app{
 		router:   ui.NewRouter("/"),
 		store:    store,
-		api:      newAPIClient(saved.SiteURL, token),
-		siteURL:  ui.NewSignal(saved.SiteURL),
+		api:      newAPIClient(site, token),
+		siteURL:  ui.NewSignal(site),
 		username: ui.NewSignal(saved.Username),
 		password: ui.NewSignal(""),
-		signedIn: ui.NewSignal(token != "" && saved.SiteURL != ""),
-		notice:   ui.NewSignal(""),
+		signedIn: ui.NewSignal(token != "" && siteErr == nil),
+		notice:   ui.NewSignal(startNotice),
 		busy:     ui.NewSignal(false),
 		query:    ui.NewSignal(saved.LastQuery),
 		results:  ui.NewSignal([]searchResult{}),
@@ -140,6 +150,7 @@ func (a *app) accountPage() {
 		ui.Column().Style(pageStyle).Children(func() {
 			ui.Text("MoonTVPlus · MyGo 预览").Style(titleStyle)
 			ui.Text("首版只接通一条路径：站点登录、搜索、详情、HLS 播放。").Style(mutedStyle)
+			ui.Text("预览版只支持 HTTPS 站点：http:// 地址会被拒绝，也不会发出请求（见 ACCEPTANCE.md）。").Style(mutedStyle)
 
 			ui.TextInput(a.siteURL).
 				Placeholder("https://你的站点").
@@ -368,9 +379,10 @@ func (a *app) playBody(detail *searchResult, index int, state *ui.Signal[videoSt
 		return
 	}
 
+	// HTTPS-only：http 直链、站内相对地址都在这里被拦下，不进播放器、不放行。
 	episode := strings.TrimSpace(detail.Episodes[index])
-	if !isHTTPAddress(episode) {
-		ui.Text("当前分集不是 http(s) 播放直链，首版不处理站内相对地址").Style(dangerStyle)
+	if problem := playbackURLProblem(episode); problem != "" {
+		ui.Text(problem).Style(dangerStyle)
 		return
 	}
 
@@ -428,7 +440,7 @@ func (a *app) playBody(detail *searchResult, index int, state *ui.Signal[videoSt
 		})
 	})
 
-	ui.Text("首版不提供进度条拖动、字幕、弹幕与画质切换；暂停时会把进度写入站点播放记录。").Style(mutedStyle)
+	ui.Text("首版不提供进度条拖动、字幕、弹幕与画质切换；暂停时会把进度写入站点播放记录。只播放 https:// 直链。").Style(mutedStyle)
 }
 
 // maybeSaveProgress 在暂停/停下时把进度写回 /api/playrecords，5 秒内的重复位置不重发。
@@ -587,6 +599,9 @@ func humanError(err error) string {
 		return "站点响应超时，请检查站点地址与网络"
 	case errors.Is(err, errSessionExpired):
 		return "登录会话已过期，请返回首页重新登录"
+	case errors.Is(err, errBaseNotHTTPS), errors.Is(err, errRedirectPlain):
+		// HTTPS-only 的两道防线，直接用中文原文。
+		return err.Error()
 	case isUnauthorized(err):
 		return "站点判定未登录（401），请返回首页重新登录"
 	}
@@ -598,29 +613,7 @@ func humanError(err error) string {
 	return "请求失败：" + truncateRunes(err.Error(), 160)
 }
 
-func normalizeSiteURL(raw string) (string, error) {
-	value := strings.TrimSpace(raw)
-	if value == "" {
-		return "", errors.New("请先填写站点地址")
-	}
-	if !strings.Contains(value, "://") {
-		value = "https://" + value
-	}
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Host == "" {
-		return "", errors.New("站点地址无效")
-	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", errors.New("站点地址必须是 http 或 https")
-	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return strings.TrimRight(parsed.String(), "/"), nil
-}
-
-func isHTTPAddress(value string) bool {
-	return strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://")
-}
+// 站点地址与播放直链的校验在 urlcheck.go（HTTPS-only，纯函数，带用例）。
 
 func episodeLabel(detail *searchResult, index int) string {
 	if index >= 0 && index < len(detail.EpisodeTitles) {

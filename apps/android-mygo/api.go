@@ -30,6 +30,11 @@ const (
 	maxAPIRead   = 8 << 20 // 8 MiB，防止异常响应占满内存
 )
 
+var (
+	errBaseNotHTTPS  = errors.New("站点地址不是 HTTPS：预览版只支持 https:// 站点，不会发出请求（见 ACCEPTANCE.md）")
+	errRedirectPlain = errors.New("站点把请求重定向到了非 HTTPS 地址，预览版拒绝跟随")
+)
+
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
 // 字段来源：src/lib/types.ts:228-258。
 type searchResult struct {
@@ -103,8 +108,37 @@ func newAPIClient(base, token string) *apiClient {
 	return &apiClient{
 		base:  strings.TrimRight(strings.TrimSpace(base), "/"),
 		token: token,
-		http:  &http.Client{Timeout: 20 * time.Second},
+		http:  newHTTPSClient(),
 	}
+}
+
+// newHTTPSClient 建一个只走 HTTPS 的客户端：站点 302 到 http 时直接失败，
+// 避免把 Bearer token / auth cookie 发到明文链路（HTTPS-only 的防线之一）。
+func newHTTPSClient() *http.Client {
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.URL.Scheme != "https" {
+				return errRedirectPlain
+			}
+			if len(via) >= 10 {
+				return errors.New("重定向次数过多")
+			}
+			return nil
+		},
+	}
+}
+
+// checkBase 在发请求前再确认一次站点地址，是与 normalizeSiteURL 对称的防线：
+// 即使调用方绕过了地址规整，http 站点也不会收到任何请求。
+func (c *apiClient) checkBase() error {
+	if c.base == "" {
+		return errors.New("还没有配置站点地址")
+	}
+	if !strings.HasPrefix(strings.ToLower(c.base), "https://") {
+		return errBaseNotHTTPS
+	}
+	return nil
 }
 
 func (c *apiClient) currentToken() string {
@@ -197,8 +231,8 @@ func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte
 }
 
 func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]byte, error) {
-	if c.base == "" {
-		return nil, errors.New("还没有配置站点地址")
+	if err := c.checkBase(); err != nil {
+		return nil, err
 	}
 	var body io.Reader
 	if in != nil {
@@ -242,8 +276,8 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 }
 
 func (c *apiClient) refresh(ctx context.Context) error {
-	if c.base == "" {
-		return errors.New("还没有配置站点地址")
+	if err := c.checkBase(); err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/auth/refresh", nil)
 	if err != nil {
