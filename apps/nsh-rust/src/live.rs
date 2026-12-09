@@ -907,7 +907,7 @@ pub fn page(
                         if proxy::direct_file(source, &video_url) {
                             video_url.clone()
                         } else {
-                            proxy::playback_source(port.get(), &video_url, 0)
+                            proxy::playback_source(port.get(), &video_url, Some(0))
                         }
                     })
                     .w_full()

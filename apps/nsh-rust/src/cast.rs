@@ -404,7 +404,10 @@ pub fn panel(
     save_phone: impl Fn() + Clone + 'static,
     pause_phone: impl Fn() + Clone + 'static,
     port: Signal<u16>,
-    quality: Signal<usize>,
+    // 当前片源的档位高度（与手机画质面板同一张表，下标就是 `/qualities` 的顺序）。
+    // 投屏默认取这张表里的最高可用档；手机当前档位（尤其是自动模式下的低档）
+    // 不参与，所以手机自动升降档不会传给电视。
+    heights: Signal<Vec<u32>>,
     site: Signal<String>,
     starting: std::rc::Rc<std::cell::Cell<bool>>,
 ) -> impl IntoElement {
@@ -442,7 +445,7 @@ pub fn panel(
     effect({
         let end_session = end_session.clone();
         move || {
-            let _ = (selection.get(), port.get(), quality.get(), site.get());
+            let _ = (selection.get(), port.get(), heights.get(), site.get());
             generation.set(generation.get_untracked().wrapping_add(1));
             end_session();
             can_cancel.set(false);
@@ -522,8 +525,9 @@ pub fn panel(
             let relay = relay.clone();
             let local_port = port.get_untracked();
             let site_url = site.get_untracked();
-            let selected_quality = quality.get_untracked();
-            let root = proxy::playback_source(local_port, &selected.url, selected_quality);
+            let selected_quality = playback::cast_rung_index(&heights.get_untracked());
+            // 投屏一律固定这一档（`q` 总在），不会在单档源上新建自动码率会话。
+            let root = proxy::playback_source(local_port, &selected.url, Some(selected_quality));
             let requested_selection = selected.clone();
             let requested_site = site_url.clone();
             let mime = if direct { transport_mime(original.as_ref().unwrap()) } else { "application/vnd.apple.mpegurl" };
@@ -554,10 +558,11 @@ pub fn panel(
                     Ok((feedback, stream))
                 },
                 move |result| {
+                    let current_rung = playback::cast_rung_index(&heights.get_untracked());
                     let stale = !active.get() || generation.get_untracked() != ticket
                         || selection.get_untracked() != requested_selection
                         || port.get_untracked() != local_port
-                        || quality.get_untracked() != selected_quality
+                        || current_rung != selected_quality
                         || site.get_untracked() != requested_site;
                     if stale || !can_cancel.get_untracked() {
                         // Keep new starts blocked until the old session's Stop completes.

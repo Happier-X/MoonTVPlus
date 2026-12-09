@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use url::Url;
 use urlencoding::{decode, encode};
@@ -101,8 +101,13 @@ struct Instance {
 
 static INSTANCE: Mutex<Option<Instance>> = Mutex::new(None);
 
-pub(super) fn playback_source(port: u16, url: &str, quality: usize) -> String {
-    format!("http://127.0.0.1:{port}/a.m3u8?u={}&q={quality}", encode(url))
+/// 本地播放源。`quality` 是码率下标；`None` = 「自动」，代理按这条会话的实测
+/// 吞吐自己选档（起播用最低码率），`Some` = 用户手选的固定码率。
+pub(super) fn playback_source(port: u16, url: &str, quality: Option<usize>) -> String {
+    match quality {
+        Some(quality) => format!("http://127.0.0.1:{port}/a.m3u8?u={}&q={quality}", encode(url)),
+        None => format!("http://127.0.0.1:{port}/a.m3u8?u={}", encode(url)),
+    }
 }
 
 pub(super) fn standalone_source(source: &str) -> bool {
@@ -163,6 +168,7 @@ pub fn ensure(site: String, token: String) -> std::io::Result<u16> {
 }
 
 pub fn stop() {
+    reset_sessions();
     if let Some(instance) = INSTANCE.lock().unwrap().take() {
         instance.stop.store(true, Ordering::Relaxed);
     }
@@ -237,6 +243,8 @@ fn fetch_playlist(original: &str, config: &ProxyConfig) -> std::io::Result<(u16,
 struct Variant {
     label: String,
     height: u32,
+    /// `BANDWIDTH` in bit/s as the master playlist declares it; 0 when absent.
+    bandwidth: u32,
     url: String,
 }
 
@@ -244,7 +252,7 @@ struct Variant {
 fn variants(text: &str, original: &str) -> Vec<Variant> {
     let base = Url::parse(original).ok();
     let mut out = Vec::new();
-    let mut pending: Option<(String, u32)> = None;
+    let mut pending: Option<(String, u32, u32)> = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(info) = line.strip_prefix("#EXT-X-STREAM-INF:") {
@@ -257,22 +265,319 @@ fn variants(text: &str, original: &str) -> Vec<Variant> {
                 .unwrap_or(0);
             let label = if height > 0 { format!("{height}p") }
                 else if bandwidth > 0 { format!("{}kbps", bandwidth / 1000) } else { "自动".to_owned() };
-            pending = Some((label, height));
+            pending = Some((label, height, bandwidth));
         } else if !line.is_empty() && !line.starts_with('#') {
-            if let Some((label, height)) = pending.take() {
+            if let Some((label, height, bandwidth)) = pending.take() {
                 let url = match &base {
                     Some(base) => absolute(line, base),
                     None => line.to_owned(),
                 };
-                out.push(Variant { label, height, url });
+                out.push(Variant { label, height, bandwidth, url });
             }
         }
     }
     out
 }
 
-fn default_variant(list: &[Variant]) -> usize {
-    list.iter().enumerate().max_by_key(|(_, variant)| variant.height).map(|(index, _)| index).unwrap_or(0)
+/// 主清单里一档码率的可比信息：「自动」选档只用这两点，不需要地址。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Rung {
+    /// 主清单声明的 `BANDWIDTH`（bit/s）；缺省为 0，按分辨率估。
+    pub bandwidth: u32,
+    /// `RESOLUTION` 的高度；缺省为 0。
+    pub height: u32,
+}
+
+/// 主清单没写 `BANDWIDTH` 时按分辨率估一档的码率（bit/s）：
+/// 高度平方 × 30 帧 × 0.07 bit/像素（1080p 约 2.4 Mbit/s）。
+fn estimated_bits(height: u32) -> u64 {
+    let height = u64::from(height);
+    height * height * 30 * 7 / 100
+}
+
+/// 一档的码率需求（bit/s）。
+fn bits_of(rung: Rung) -> u64 {
+    if rung.bandwidth > 0 {
+        u64::from(rung.bandwidth)
+    } else {
+        estimated_bits(rung.height).max(1)
+    }
+}
+
+/// 主清单各档的码率信息，顺序与主清单一致。
+fn rungs(list: &[Variant]) -> Vec<Rung> {
+    list.iter()
+        .map(|variant| Rung { bandwidth: variant.bandwidth, height: variant.height })
+        .collect()
+}
+
+/// 「自动」的起播档位：码率最低的一档（同码率取主清单里更靠前的一档）。
+///
+/// 为什么不取最高档：主清单的最高档是这条片源的峰值码率，弱网下拿它起播
+/// 等于一开始就喂不动播放器；从最低档起步、有实测余量才升，才有自适应。
+pub(super) fn lowest_rung(list: &[Rung]) -> usize {
+    list.iter()
+        .enumerate()
+        .min_by_key(|(index, rung)| (bits_of(**rung), *index))
+        .map(|(index, _)| index)
+        .unwrap_or(0)
+}
+
+/// 码率最接近的更高一档；已经最高档就还是这一档。
+/// 按实测码率比较而不是按主清单顺序：主清单的顺序不保证是升序。
+fn next_higher(list: &[Rung], index: usize) -> usize {
+    let Some(current) = list.get(index) else { return index };
+    let need = bits_of(*current);
+    list.iter()
+        .enumerate()
+        .filter(|(other, rung)| *other != index && bits_of(**rung) > need)
+        .min_by_key(|(other, rung)| (bits_of(**rung), *other))
+        .map(|(other, _)| other)
+        .unwrap_or(index)
+}
+
+/// 码率最接近的更低一档；已经最低档就还是这一档。
+fn next_lower(list: &[Rung], index: usize) -> usize {
+    let Some(current) = list.get(index) else { return index };
+    let need = bits_of(*current);
+    list.iter()
+        .enumerate()
+        .filter(|(other, rung)| *other != index && bits_of(**rung) < need)
+        .min_by_key(|(other, rung)| (std::cmp::Reverse(bits_of(**rung)), *other))
+        .map(|(other, _)| other)
+        .unwrap_or(index)
+}
+
+/// 一次分片下载的实测样本：「自动」据此升/降档。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SegmentSample {
+    /// 这次下载实际跑出来的吞吐（bit/s）。
+    pub bits_per_second: u64,
+    /// 下载失败或超时：比吞吐不足更该降档。
+    pub failed: bool,
+}
+
+/// 「自动」的档位状态：几个整数，不随会话增长。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Ladder {
+    /// 当前档位在主清单里的下标。
+    pub index: usize,
+    /// 连续多少次实测达标：一次快的分片不足以升档。
+    ///
+    /// 只有达标样本（`qualifies_for_upgrade`）才 +1，任何不达标样本归零，
+    /// 所以它真的是「连续」的次数。
+    pub streak: u32,
+    /// 还要再等多少个样本才允许换档（滞回，防抖）。
+    pub cooldown: u32,
+}
+
+impl Ladder {
+    fn start(list: &[Rung]) -> Ladder {
+        Ladder { index: lowest_rung(list), streak: 0, cooldown: 0 }
+    }
+}
+
+/// 升一档要连续这么多次达标。
+pub(super) const UP_STREAK: u32 = 3;
+/// 升一档要求实测吞吐至少是当前档位码率的这个百分比（安全余量）。
+///
+/// 取 150%：一个档位要跑得稳，不能只是「刚好够」，还要留出分片突发、连接
+/// 建立、播放器预读的余量；1.5 倍是流媒体的常用经验值。它不是单独的门槛——
+/// 还要同时喂得动下一档（见 [`up_bounds`]），两者取更严的那个。
+pub(super) const UP_HEADROOM_PERCENT: u64 = 150;
+/// 换档之后的冷却样本数：连着换档是抖动，不是自适应。
+pub(super) const SHIFT_COOLDOWN: u32 = 4;
+
+/// 升一档的两条下界，都以「实测吞吐 × 100」的形式表达（调用方同样先乘 100
+/// 再比较），这样阈值比较是整数精确的，不会先除后比引入取整误差：
+///
+/// * 当前档位码率 × `UP_HEADROOM_PERCENT`：相对当前档的余量；
+/// * 下一档码率 × 100：必须真的喂得动下一档。
+///
+/// 返回 `None` 表示已经最高档，没有下一档可升。两条下界取更严者（调用方
+/// 两条都要满足）：只够当前档的余量不代表喂得动下一档，升上去就饿死；只够
+/// 下一档而没有余量，升上去又会立刻在边界振荡。这里不需要新的魔法数。
+fn up_bounds(list: &[Rung], index: usize) -> Option<(u64, u64)> {
+    let need = bits_of(*list.get(index)?);
+    let higher = next_higher(list, index);
+    if higher == index {
+        return None;
+    }
+    Some((
+        need.saturating_mul(UP_HEADROOM_PERCENT),
+        bits_of(list[higher]).saturating_mul(100),
+    ))
+}
+
+/// 纯函数：这个实测吞吐算不算一次「升档达标」样本。
+///
+/// 达标 = 同时满足 [`up_bounds`] 的两条下界（相对当前档的余量 + 喂得动下一
+/// 档）；阈值恰好相等也算达标（`>=`，与注释一致）。冷却期由调用方判断，最高
+/// 档永远不达标（没有下一档，也就没有可升的余量）。
+fn qualifies_for_upgrade(list: &[Rung], index: usize, bits_per_second: u64) -> bool {
+    let Some((headroom, next_need)) = up_bounds(list, index) else { return false };
+    let scaled = bits_per_second.saturating_mul(100);
+    scaled >= headroom && scaled >= next_need
+}
+
+/// 纯函数：一个实测样本过后这条会话的档位。
+///
+/// 升：一个样本要「达标」才让 `streak` +1；达标 = 不在冷却期、相对当前档有
+/// `UP_HEADROOM_PERCENT` 的余量、并且喂得动下一档。连续 `UP_STREAK` 条达标
+/// 才升一档，升档后清 `streak` 并进冷却期。
+///
+/// 任何不达标样本（包括「只够当前档」这种）都把 `streak` 归零——否则
+/// 「连续 N 条达标」就只是个累加计数，前几条只够当前档、最后一条才达标也会
+/// 升档，等于把余量判据降级成「一条达标即可」。
+///
+/// 降：下载失败/超时立刻降一档并进冷却期；实测吞吐连当前档位的码率都不到，
+/// 也在冷却期外降一档。最低档不再降；最高档没有下一档，不升档、`streak` 也
+/// 不会无意义增长。
+pub(super) fn adaptive_step(list: &[Rung], state: Ladder, sample: Option<SegmentSample>) -> Ladder {
+    if list.is_empty() {
+        return Ladder::default();
+    }
+    let index = state.index.min(list.len() - 1);
+    let gated = state.cooldown > 0;
+    let cooldown = state.cooldown.saturating_sub(1);
+    let Some(sample) = sample else {
+        return Ladder { index, streak: 0, cooldown };
+    };
+    if sample.failed {
+        return Ladder { index: next_lower(list, index), streak: 0, cooldown: SHIFT_COOLDOWN };
+    }
+    let need = bits_of(list[index]);
+    if sample.bits_per_second < need {
+        // 喂不动当前档位：降一档并重新冷却；冷却期内只重新计数，不连降。
+        if gated {
+            return Ladder { index, streak: 0, cooldown };
+        }
+        return Ladder { index: next_lower(list, index), streak: 0, cooldown: SHIFT_COOLDOWN };
+    }
+    if gated {
+        // 冷却期只观察，不攒升档证据。
+        return Ladder { index, streak: 0, cooldown };
+    }
+    if !qualifies_for_upgrade(list, index, sample.bits_per_second) {
+        // 只够当前档（或已经最高档）：不达标就归零，重新数「连续」。
+        return Ladder { index, streak: 0, cooldown };
+    }
+    let streak = state.streak.saturating_add(1);
+    if streak < UP_STREAK {
+        return Ladder { index, streak, cooldown };
+    }
+    Ladder { index: next_higher(list, index), streak: 0, cooldown: SHIFT_COOLDOWN }
+}
+
+/// 「自动」画质的一条会话。身份就是这次播放选中的主清单地址：切集、换源都会
+/// 换地址，于是新会话自然从最低档起播。`generation` 是播放器现有的媒体代次
+/// （`playback_source` 给出的 `r`），用来区分「播放器自己重启了」和「我们刚
+/// 推荐了换档」。
+struct Session {
+    key: String,
+    rungs: Vec<Rung>,
+    ladder: Ladder,
+    /// 上次实际服务的档位；与 `ladder.index` 不同 = 这次重载是推荐的换档。
+    served: Option<usize>,
+    generation: Option<u64>,
+    /// 最后一次清单/分片活动，闲置太久就整条丢掉。
+    touched: Instant,
+}
+
+impl Session {
+    fn new(key: &str, rungs: Vec<Rung>) -> Session {
+        Session {
+            key: key.to_owned(),
+            ladder: Ladder::start(&rungs),
+            rungs,
+            served: None,
+            generation: None,
+            touched: Instant::now(),
+        }
+    }
+
+    /// 播放器开了新的一条媒体（代次 `r` 变了）。如果上次服务的档位就是当前
+    /// 档位，说明这次重载不是推荐的换档，而是重试/定位/手动换画质这类外部
+    /// 重启：档位回到最低档重新起播，弱网下这是更稳的起点。
+    fn restart(&mut self, generation: Option<u64>) {
+        let Some(generation) = generation else { return };
+        let external = self.generation.is_some_and(|previous| previous != generation)
+            && self.served == Some(self.ladder.index);
+        if external {
+            self.ladder = Ladder::start(&self.rungs);
+        }
+        self.generation = Some(generation);
+    }
+
+    /// 记下这次服务的档位（下标夹在码率列表里）。
+    fn serve(&mut self, index: usize) -> usize {
+        let index = index.min(self.rungs.len().saturating_sub(1));
+        self.served = Some(index);
+        index
+    }
+}
+
+/// 同时保留的会话数：手机上只有一条在播，留几条给换集的空档就够。
+const SESSION_LIMIT: usize = 8;
+/// 闲置这么久的会话视为已经结束，下次进来重新从最低档起播。
+const SESSION_IDLE: Duration = Duration::from_secs(300);
+
+static SESSIONS: Mutex<Option<Vec<Session>>> = Mutex::new(None);
+
+/// 会话表操作：按 `key` 找会话（找不到就按 `create` 建一条），把这次访问到的
+/// 会话移到最前，超出 `SESSION_LIMIT` 的旧会话丢掉——状态量因此有界。
+fn with_session<T>(key: &str, create: impl FnOnce() -> Session, body: impl FnOnce(&mut Session) -> T) -> T {
+    let mut guard = SESSIONS.lock().unwrap_or_else(|error| error.into_inner());
+    let sessions = guard.get_or_insert_with(Vec::new);
+    sessions.retain(|session| session.touched.elapsed() < SESSION_IDLE);
+    let position = match sessions.iter().position(|session| session.key == key) {
+        Some(position) => position,
+        None => {
+            sessions.insert(0, create());
+            0
+        }
+    };
+    let mut session = sessions.remove(position);
+    session.touched = Instant::now();
+    let value = body(&mut session);
+    sessions.insert(0, session);
+    sessions.truncate(SESSION_LIMIT);
+    value
+}
+
+/// 只作用于已经存在的会话：分片请求先于清单请求到达时不会凭空造状态。
+fn with_live_session<T>(key: &str, body: impl FnOnce(&mut Session) -> T) -> Option<T> {
+    let mut guard = SESSIONS.lock().unwrap_or_else(|error| error.into_inner());
+    let sessions = guard.as_mut()?;
+    let position = sessions.iter().position(|session| session.key == key)?;
+    let mut session = sessions.remove(position);
+    session.touched = Instant::now();
+    let value = body(&mut session);
+    sessions.insert(0, session);
+    Some(value)
+}
+
+/// 记一次分片下载的实测吞吐：「自动」据此升/降档。没有会话（固定码率）时不算。
+///
+/// 太小的传输不算样本：密钥（EXT-X-KEY）和初始化段只有几十字节，它们的耗时
+/// 被连接开销主导，算出来的吞吐低得没有意义，会把档位白白拉下来。
+fn record_segment(key: Option<&str>, bytes: u64, elapsed: Duration, failed: bool) {
+    let Some(key) = key else { return };
+    const MIN_SAMPLE_BYTES: u64 = 16 * 1024;
+    if !failed && bytes < MIN_SAMPLE_BYTES {
+        return;
+    }
+    let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX).max(1);
+    let bits_per_second = bytes.saturating_mul(8).saturating_mul(1000) / millis;
+    let sample = SegmentSample { bits_per_second, failed };
+    with_live_session(key, |session| {
+        session.ladder = adaptive_step(&session.rungs, session.ladder, Some(sample));
+    });
+}
+
+/// 清掉所有「自动」会话（换站点/换令牌/停代理时）。
+fn reset_sessions() {
+    *SESSIONS.lock().unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io::Result<()> {
@@ -323,7 +628,8 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         }
         let text = String::from_utf8_lossy(&body);
         let list = variants(&text, &original);
-        let default = default_variant(&list);
+        // 「自动」从最低码率起步：这个下标既是起播档位，也是画质面板里的默认高亮。
+        let default = lowest_rung(&rungs(&list));
         let json = serde_json::json!({
             "default": default,
             "variants": list.iter().map(|variant| serde_json::json!({
@@ -331,6 +637,26 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
                 "height": variant.height,
             })).collect::<Vec<_>>(),
         });
+        return respond(&mut stream, 200, "application/json", &[], json.to_string().as_bytes());
+    }
+
+    if request.path.starts_with("/auto") {
+        // 「自动」档位的查询：播放侧每几秒问一次要不要换档。
+        let Some(original) = query_value(&request.path, "u").or_else(|| query_value(&request.path, "url")) else {
+            return respond(&mut stream, 400, "text/plain", &[], b"missing url");
+        };
+        // 播放侧卡顿（`BufferStall` 认为这一轮在等数据）也算一次吞吐不足的
+        // 样本：该降一档就降一档，冷却期内只重新计数。
+        let waiting = query_value(&request.path, "stall").is_some_and(|value| value == "1");
+        let state = with_live_session(&original, |entry| {
+            if waiting {
+                let sample = SegmentSample { bits_per_second: 0, failed: false };
+                entry.ladder = adaptive_step(&entry.rungs, entry.ladder, Some(sample));
+            }
+            (entry.ladder.index, entry.rungs.len())
+        });
+        let (index, count) = state.unwrap_or((0, 0));
+        let json = serde_json::json!({ "index": index, "count": count });
         return respond(&mut stream, 200, "application/json", &[], json.to_string().as_bytes());
     }
 
@@ -346,11 +672,31 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         let mut text = String::from_utf8_lossy(&body).into_owned();
         let mut base = original.clone();
         let list = variants(&text, &original);
+        // 会话只有「自动」分支会建（下面 `None` 那条臂）；固定档走 `Some` 分支，
+        // 不建会话、分片 URL 也就不带 `s`。单档源在没有 `q` 时同样进 `None` 臂，
+        // 是 4ac2698 起的既有语义（只有一档，升降档不可能发生），本次不动。
+        // 声明必须和末尾的 `rewrite_playlist(…, session.as_deref())` 同一作用域，
+        // 所以提到 `if` 块外。
+        let mut session = None;
         if !list.is_empty() {
-            let picked = query_value(&request.path, "q")
+            let asked = query_value(&request.path, "q")
                 .and_then(|value| value.parse::<usize>().ok())
-                .filter(|index| *index < list.len())
-                .unwrap_or_else(|| default_variant(&list));
+                .filter(|index| *index < list.len());
+            // 没有 `q` = 「自动」：档位由这条会话的分片实测吞吐决定，起播是最低档。
+            // 有会话时，`s` 会跟着分片 URL 走，代理才能把每次下载的吞吐记在它身上。
+            let picked = match asked {
+                Some(index) => index,
+                None => {
+                    let generation = query_value(&request.path, "r")
+                        .and_then(|value| value.parse::<u64>().ok());
+                    let plan = rungs(&list);
+                    session = Some(original.clone());
+                    with_session(&original, || Session::new(&original, plan.clone()), |entry| {
+                        entry.restart(generation);
+                        entry.serve(entry.ladder.index)
+                    })
+                }
+            };
             base = list[picked].url.clone();
             let (status, content_type, body) = fetch_playlist(&base, &config)?;
             if status != 200 {
@@ -359,7 +705,7 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
             }
             text = String::from_utf8_lossy(&body).into_owned();
         }
-        let rewritten = rewrite_playlist(&text, &base, &config.site, port);
+        let rewritten = rewrite_playlist(&text, &base, &config.site, port, session.as_deref());
         return respond(
             &mut stream,
             200,
@@ -373,10 +719,20 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         let Some(target) = query_value(&request.path, "u").or_else(|| query_value(&request.path, "url")) else {
             return respond(&mut stream, 400, "text/plain", &[], b"missing url");
         };
+        // `s` 是这条分片所属的「自动」会话（主清单地址），用来记实测吞吐。
+        let session = query_value(&request.path, "s");
+        let started = Instant::now();
         if is_site_url(&target, &config.site)
             && Url::parse(&target).is_ok_and(|url| url.path() == "/api/proxy/vod/segment")
         {
-            if let Some(result) = relay_site_segment(&mut stream, &target, &config, request.range.as_deref()) {
+            if let Some(result) = relay_site_segment(
+                &mut stream,
+                &target,
+                &config,
+                request.range.as_deref(),
+                session.as_deref(),
+                started,
+            ) {
                 return result;
             }
         }
@@ -402,7 +758,12 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         if let Some(value) = content_range {
             extra.push(("Content-Range", value));
         }
-        return respond(&mut stream, status, segment_type, &extra, &body);
+        let written = respond(&mut stream, status, segment_type, &extra, &body);
+        let failed = !matches!(status, 200 | 206);
+        if written.is_ok() || failed {
+            record_segment(session.as_deref(), body.len() as u64, started.elapsed(), failed);
+        }
+        return written;
     }
 
     respond(&mut stream, 404, "text/plain", &[], b"not found")
@@ -415,8 +776,10 @@ fn relay_site_segment(
     target: &str,
     config: &ProxyConfig,
     range: Option<&str>,
+    session: Option<&str>,
+    started: Instant,
 ) -> Option<std::io::Result<()>> {
-    relay_site_segment_range(stream, target, config, range, range)
+    relay_site_segment_range(stream, target, config, range, range, session, started)
 }
 
 fn relay_site_segment_range(
@@ -425,6 +788,8 @@ fn relay_site_segment_range(
     config: &ProxyConfig,
     upstream_range: Option<&str>,
     requested_range: Option<&str>,
+    session: Option<&str>,
+    started: Instant,
 ) -> Option<std::io::Result<()>> {
     static MEDIA_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let agent = MEDIA_AGENT.get_or_init(|| ureq::AgentBuilder::new()
@@ -442,13 +807,17 @@ fn relay_site_segment_range(
     }
     let response = match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-        Err(_) => return Some(respond(stream, 502, "text/plain", &[
-            ("X-MoonTV-Stage", "site-headers".into()),
-        ], b"Site media request failed")),
+        Err(_) => {
+            record_segment(session, 0, started.elapsed(), true);
+            return Some(respond(stream, 502, "text/plain", &[
+                ("X-MoonTV-Stage", "site-headers".into()),
+            ], b"Site media request failed"));
+        }
     };
     let status = response.status();
     let upstream = ("X-MoonTV-Upstream-Status", status.to_string());
     if !matches!(status, 200 | 206) {
+        record_segment(session, 0, started.elapsed(), true);
         let stage = if (300..400).contains(&status) { "site-redirect" } else { "site-status" };
         let code = if (400..600).contains(&status) { status } else { 502 };
         return Some(respond(stream, code, "text/plain", &[
@@ -472,6 +841,7 @@ fn relay_site_segment_range(
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => 504,
             _ => 502,
         };
+        record_segment(session, 0, started.elapsed(), true);
         headers.truncate(1);
         headers.push(("X-MoonTV-Stage", "site-first-bytes".into()));
         return Some(respond(stream, code, "text/plain", &headers, b"Site media body unavailable"));
@@ -480,7 +850,7 @@ fn relay_site_segment_range(
         if status == 206 && upstream_range.is_some() {
             // The upstream range is measured in the wrapped file, not the TS.
             drop(reader);
-            return relay_site_segment_range(stream, target, config, None, requested_range);
+            return relay_site_segment_range(stream, target, config, None, requested_range, session, started);
         }
         if status != 200 { return None; }
         let range_end = match requested_range {
@@ -491,15 +861,36 @@ fn relay_site_segment_range(
             },
         };
         headers.truncate(1);
-        return Some(relay_masked_site_segment(stream, reader, prefix, length, requested_range, range_end, headers));
+        return Some(relay_masked_site_segment(
+            stream,
+            reader,
+            prefix,
+            length,
+            requested_range,
+            range_end,
+            headers,
+            session,
+            started,
+        ));
     }
     headers.push(("X-MoonTV-Stage", "stream".into()));
-    Some((|| {
-        respond_head(stream, status, segment_type, &headers, length)?;
-        stream.write_all(&prefix)?;
-        std::io::copy(&mut reader, stream)?;
-        stream.flush()
-    })())
+    if let Err(error) = respond_head(stream, status, segment_type, &headers, length) {
+        return Some(Err(error));
+    }
+    if let Err(error) = stream.write_all(&prefix) {
+        return Some(Err(error));
+    }
+    match std::io::copy(&mut reader, stream) {
+        Ok(copied) => {
+            if let Err(error) = stream.flush() {
+                return Some(Err(error));
+            }
+            record_segment(session, prefix.len() as u64 + copied, started.elapsed(), false);
+            Some(Ok(()))
+        }
+        // 播放器自己断开不算链路问题：不记样本。
+        Err(error) => Some(Err(error)),
+    }
 }
 
 fn relay_masked_site_segment(
@@ -510,6 +901,8 @@ fn relay_masked_site_segment(
     requested_range: Option<&str>,
     range_end: Option<u64>,
     mut headers: Vec<(&str, String)>,
+    session: Option<&str>,
+    started: Instant,
 ) -> std::io::Result<()> {
     const PREFIX_LIMIT: usize = 4096 + 2 * 188;
     // Stop reading as soon as three TS sync bytes establish the packet start.
@@ -527,12 +920,14 @@ fn relay_masked_site_segment(
                     _ => 502,
                 };
                 headers.push(("X-MoonTV-Stage", "site-masked-prefix".into()));
+                record_segment(session, 0, started.elapsed(), true);
                 return respond(stream, code, "text/plain", &headers, b"Site media prefix unavailable");
             }
         }
     };
     let Some(offset) = offset else {
         headers.push(("X-MoonTV-Stage", "site-masked-prefix".into()));
+        record_segment(session, 0, started.elapsed(), true);
         return respond(stream, 502, "text/plain", &headers, b"Masked media did not contain an MPEG-TS prefix");
     };
     let length = wrapped_length.and_then(|length| length.checked_sub(offset as u64));
@@ -548,12 +943,14 @@ fn relay_masked_site_segment(
     headers.push(("X-MoonTV-Stage", "stream-unmasked".into()));
     respond_head(stream, status, "video/mp2t", &headers, send_length)?;
     let mut data = (&prefix[offset..]).chain(reader);
-    if let Some(length) = send_length {
-        std::io::copy(&mut data.take(length), stream)?;
+    let copied = if let Some(length) = send_length {
+        std::io::copy(&mut data.take(length), stream)?
     } else {
-        std::io::copy(&mut data, stream)?;
-    }
-    stream.flush()
+        std::io::copy(&mut data, stream)?
+    };
+    stream.flush()?;
+    record_segment(session, copied, started.elapsed(), false);
+    Ok(())
 }
 
 fn fetch(
@@ -736,16 +1133,28 @@ fn absolute(uri: &str, base: &Url) -> String {
 /// Rewrites every URI in a site-rewritten playlist to the local proxy.
 /// Handles plain URIs, EXT-X-MEDIA/KEY/MAP URI attributes and byte ranges
 /// (the player turns EXT-X-BYTERANGE into a Range request, which we pass on).
-fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16) -> String {
+///
+/// In an 「自动」 session every segment URI carries that session (`s`): the segment
+/// request is the only place the proxy can measure what this session really gets.
+fn rewrite_playlist(text: &str, original: &str, _site: &str, port: u16, session: Option<&str>) -> String {
     let base = Url::parse(original).ok();
     let local = |target: &str, playlist: bool| {
         let path = if playlist { "a.m3u8" } else { "b.ts" };
-        format!(
-            "http://127.0.0.1:{}/{}?u={}",
-            port,
-            path,
-            encode(target)
-        )
+        match session.filter(|_| !playlist) {
+            Some(session) => format!(
+                "http://127.0.0.1:{}/{}?u={}&s={}",
+                port,
+                path,
+                encode(target),
+                encode(session)
+            ),
+            None => format!(
+                "http://127.0.0.1:{}/{}?u={}",
+                port,
+                path,
+                encode(target)
+            ),
+        }
     };
     let mut output = Vec::new();
     let mut variant = false;
@@ -815,7 +1224,10 @@ fn referer_for_image(target: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{referer_for_image, rewrite_playlist};
+    use super::{
+        adaptive_step, lowest_rung, qualifies_for_upgrade, referer_for_image, rewrite_playlist, rungs,
+        variants, Ladder, Rung, SegmentSample, Session, SHIFT_COOLDOWN, UP_STREAK,
+    };
 
     #[test]
     fn referer_matches_source_host() {
@@ -841,9 +1253,13 @@ mod tests {
             assert!(!super::direct_file(source, "https://example.invalid/media.M3U8?x=1"));
         }
         assert!(!super::direct_file("catalogue", file));
-        let root = super::playback_source(3210, file, 2);
+        let root = super::playback_source(3210, file, Some(2));
         assert_eq!(super::query_value(&root, "u").as_deref(), Some(file));
         assert_eq!(super::query_value(&root, "q").as_deref(), Some("2"));
+        // 「自动」不带 `q`：档位由代理按这条会话的实测吞吐选。
+        let auto = super::playback_source(3210, file, None);
+        assert_eq!(super::query_value(&auto, "u").as_deref(), Some(file));
+        assert_eq!(super::query_value(&auto, "q"), None);
     }
 
     #[test]
@@ -854,11 +1270,255 @@ mod tests {
             "https://cdn.example.com/play/index.m3u8",
             "https://tv.example.com",
             4567,
+            None,
         );
         assert!(out.contains("URI=\"http://127.0.0.1:4567/a.m3u8?u=https%3A%2F%2Fcdn.example.com%2Fplay%2Faudio%2Fa.m3u8\""));
         assert!(out.contains("URI=\"http://127.0.0.1:4567/b.ts?u=https%3A%2F%2Fcdn.example.com%2Fplay%2Finit.mp4\""));
         assert!(out.contains("#EXT-X-BYTERANGE:1000@0"));
         assert!(out.contains("http://127.0.0.1:4567/b.ts?u=https%3A%2F%2Fcdn.example.com%2Fplay%2Fseg-1.ts"));
         assert!(out.contains("http://127.0.0.1:4567/b.ts?u=https%3A%2F%2Fcdn.example.com%2Fseg-2.ts"));
+        // 固定码率的会话不记实测吞吐，分片 URL 不带 `s`。
+        assert!(!out.contains("&s="));
+    }
+
+    #[test]
+    fn auto_segments_carry_their_session() {
+        let text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nseg-1.ts\n";
+        let session = "https://tv.example.com/api/proxy-m3u8?url=abc";
+        let out = rewrite_playlist(
+            text,
+            "https://cdn.example.com/play/720p/index.m3u8",
+            "https://tv.example.com",
+            4567,
+            Some(session),
+        );
+        let encoded = "https%3A%2F%2Ftv.example.com%2Fapi%2Fproxy-m3u8%3Furl%3Dabc";
+        assert!(out.contains(&format!("b.ts?u=https%3A%2F%2Fcdn.example.com%2Fplay%2F720p%2Fseg-1.ts&s={encoded}")));
+        assert!(out.contains(&format!("b.ts?u=https%3A%2F%2Fcdn.example.com%2Fplay%2F720p%2Finit.mp4&s={encoded}")));
+    }
+
+    fn ladder(bandwidths: &[u32]) -> Vec<Rung> {
+        bandwidths.iter().map(|bandwidth| Rung { bandwidth: *bandwidth, height: 0 }).collect()
+    }
+
+    fn sample(bits_per_second: u64) -> SegmentSample {
+        SegmentSample { bits_per_second, failed: false }
+    }
+
+    #[test]
+    fn the_master_playlist_keeps_each_bandwidth() {
+        let text = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080\nhigh/index.m3u8\n";
+        let list = variants(text, "https://cdn.example.com/play/master.m3u8");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].label, "360p");
+        assert_eq!(list[0].bandwidth, 800_000);
+        assert_eq!(list[1].bandwidth, 5_000_000);
+        assert_eq!(list[1].url, "https://cdn.example.com/play/high/index.m3u8");
+        assert_eq!(lowest_rung(&rungs(&list)), 0);
+    }
+
+    #[test]
+    fn auto_starts_at_the_lowest_bitrate() {
+        assert_eq!(lowest_rung(&ladder(&[800_000, 2_500_000, 5_000_000])), 0);
+        // 选档不依赖主清单的顺序：降序的主清单最低档在最后。
+        assert_eq!(lowest_rung(&ladder(&[5_000_000, 2_500_000, 800_000])), 2);
+        assert_eq!(lowest_rung(&ladder(&[])), 0);
+        // 缺 BANDWIDTH 时按分辨率估：480p 比 720p 低。
+        let estimated = [
+            Rung { bandwidth: 0, height: 720 },
+            Rung { bandwidth: 0, height: 1080 },
+            Rung { bandwidth: 0, height: 480 },
+        ];
+        assert_eq!(lowest_rung(&estimated), 2);
+    }
+
+    #[test]
+    fn one_fast_segment_does_not_upgrade() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let state = adaptive_step(&list, Ladder::default(), Some(sample(9_000_000)));
+        assert_eq!(state.index, 0, "一次快的分片不够，要连续达标");
+        assert_eq!(state.streak, 1);
+    }
+
+    #[test]
+    fn sustained_headroom_upgrades_one_rung_at_a_time() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        for _ in 0..UP_STREAK {
+            state = adaptive_step(&list, state, Some(sample(9_000_000)));
+        }
+        assert_eq!(state.index, 1, "连续达标升一档");
+        assert_eq!(state.cooldown, SHIFT_COOLDOWN, "升档后要冷却");
+        // 冷却期内继续达标也不连升。
+        state = adaptive_step(&list, state, Some(sample(9_000_000)));
+        assert_eq!(state.index, 1);
+    }
+
+    /// 升档判据本身的边界：两条下界取更严者，阈值恰好相等算达标。
+    #[test]
+    fn the_qualifying_sample_needs_both_headroom_and_the_next_rung() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        // 下一档 2.5Mbps 比当前档的 150%（1.2Mbps）更严：门槛就是 2.5Mbps。
+        assert!(qualifies_for_upgrade(&list, 0, 2_500_000), "恰好等于下一档码率算达标（>=）");
+        assert!(!qualifies_for_upgrade(&list, 0, 2_499_999), "差 1 bit/s 就不算达标");
+        assert!(!qualifies_for_upgrade(&list, 0, 1_500_000), "过了 150% 当前档，但喂不动下一档");
+        assert!(qualifies_for_upgrade(&list, 1, 5_000_000), "中间档：下一档 5Mbps");
+        assert!(!qualifies_for_upgrade(&list, 2, 900_000_000), "最高档没有下一档，永远不达标");
+        // 「当前档 × 余量」更严时同样生效：下一档只高一点点。
+        let tight = ladder(&[800_000, 1_000_000]);
+        assert!(!qualifies_for_upgrade(&tight, 0, 1_000_000), "够下一档但不足当前档的 150%");
+        assert!(qualifies_for_upgrade(&tight, 0, 1_200_000), "恰好 150% 当前档算达标");
+    }
+
+    /// 两条只够当前档 + 一条达到当前档 150%：不升档，streak 不得被前两条累加。
+    #[test]
+    fn two_samples_that_only_fit_the_current_rung_do_not_accumulate() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        state = adaptive_step(&list, state, Some(sample(900_000)));
+        assert_eq!(state, Ladder { index: 0, streak: 0, cooldown: 0 }, "只够当前档不算达标");
+        state = adaptive_step(&list, state, Some(sample(900_000)));
+        assert_eq!(state.streak, 0, "不达标样本不累加 streak");
+        // 第三条达到当前档的 150%（1.2Mbps），但依旧喂不动下一档 2.5Mbps。
+        state = adaptive_step(&list, state, Some(sample(1_400_000)));
+        assert_eq!(state.index, 0, "前两条不算数，第三条单独也不够连续达标");
+        assert_eq!(state.streak, 0);
+        assert_eq!(state.cooldown, 0, "没换过档就不进冷却期");
+    }
+
+    /// 连续 3 条都达标（按新判据：能喂动下一档并有余量）。
+    #[test]
+    fn three_qualifying_samples_in_a_row_upgrade_one_rung() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        for counted in 1..UP_STREAK {
+            state = adaptive_step(&list, state, Some(sample(3_000_000)));
+            assert_eq!(state.index, 0);
+            assert_eq!(state.streak, counted);
+        }
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        assert_eq!(
+            state,
+            Ladder { index: 1, streak: 0, cooldown: SHIFT_COOLDOWN },
+            "连续达标只升一档，并清 streak、进冷却"
+        );
+    }
+
+    /// 达标 2 条 + 夹 1 条不达标 + 再达标 1 条：不升档，streak 归零后重新计数。
+    #[test]
+    fn a_sample_below_the_bar_resets_the_streak_to_zero() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        assert_eq!(state.streak, 2);
+        state = adaptive_step(&list, state, Some(sample(1_000_000)));
+        assert_eq!(state, Ladder { index: 0, streak: 0, cooldown: 0 }, "只够当前档：不达标就归零");
+        state = adaptive_step(&list, state, Some(sample(3_000_000)));
+        assert_eq!(state.index, 0, "归零后只有一条达标，不升档");
+        assert_eq!(state.streak, 1, "从零重新数");
+    }
+
+    /// 缺陷 2 的回归：当前档有余量（≥150% 当前档）但低于下一档码率 → 不升档。
+    #[test]
+    fn headroom_over_the_current_rung_alone_does_not_upgrade() {
+        // 800kbps 的档跑出 2.0Mbps：是当前档的 250%，但下一档要 2.5Mbps。
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder::default();
+        for _ in 0..(UP_STREAK * 3) {
+            state = adaptive_step(&list, state, Some(sample(2_000_000)));
+        }
+        assert_eq!(state.index, 0, "喂不动下一档就不升，否则升上去就饿死");
+        assert_eq!(state.streak, 0, "不达标样本不累计");
+    }
+
+    /// 最高档 + 达标样本：停在最高档、无 panic、streak 不无意义增长。
+    #[test]
+    fn the_top_rung_does_not_upgrade_and_does_not_count() {
+        let list = ladder(&[800_000, 2_500_000]);
+        let mut state = Ladder { index: 1, streak: 0, cooldown: 0 };
+        for _ in 0..10 {
+            state = adaptive_step(&list, state, Some(sample(90_000_000)));
+            assert_eq!(state.index, 1, "最高档不升档");
+            assert_eq!(state.streak, 0, "没有下一档就不累计 streak");
+        }
+        assert_eq!(state.cooldown, 0);
+    }
+
+    /// 冷却期内的达标样本：不累计、不升档。
+    #[test]
+    fn qualifying_samples_during_cooldown_do_not_accumulate() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder { index: 0, streak: 0, cooldown: SHIFT_COOLDOWN };
+        for remaining in (0..SHIFT_COOLDOWN).rev() {
+            state = adaptive_step(&list, state, Some(sample(9_000_000)));
+            assert_eq!(state.index, 0, "冷却期内不升档");
+            assert_eq!(state.streak, 0, "冷却期内不攒升档证据");
+            assert_eq!(state.cooldown, remaining);
+        }
+        state = adaptive_step(&list, state, Some(sample(9_000_000)));
+        assert_eq!(state.streak, 1, "冷却期过后重新开始计数");
+    }
+
+    #[test]
+    fn a_rung_that_barely_fits_is_not_abandoned_for_a_higher_one() {
+        // 2.5 Mbps 的档跑出 2.6 Mbps：够播，但没有 1.5 倍余量，不该升。
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut state = Ladder { index: 1, streak: 0, cooldown: 0 };
+        for _ in 0..10 {
+            state = adaptive_step(&list, state, Some(sample(2_600_000)));
+        }
+        assert_eq!(state.index, 1);
+    }
+
+    #[test]
+    fn a_timeout_drops_one_rung_at_once() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let state = Ladder { index: 2, streak: 3, cooldown: 0 };
+        let failed = SegmentSample { bits_per_second: 0, failed: true };
+        let state = adaptive_step(&list, state, Some(failed));
+        assert_eq!(state, Ladder { index: 1, streak: 0, cooldown: SHIFT_COOLDOWN }, "超时立刻降一档、清 streak、进冷却");
+    }
+
+    #[test]
+    fn low_throughput_drops_a_rung_but_not_during_cooldown() {
+        let list = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let state = Ladder { index: 2, streak: 0, cooldown: 0 };
+        let state = adaptive_step(&list, state, Some(sample(500_000)));
+        assert_eq!(state.index, 1, "喂不动当前档位就降一档");
+        let cooled = adaptive_step(&list, state, Some(sample(500_000)));
+        assert_eq!(cooled.index, 1, "冷却期内不连降，避免抖动");
+        assert_eq!(cooled.cooldown, SHIFT_COOLDOWN - 1);
+    }
+
+    #[test]
+    fn the_ladder_stays_inside_the_list() {
+        let list = ladder(&[800_000, 2_500_000]);
+        assert_eq!(adaptive_step(&list, Ladder::default(), Some(sample(0))).index, 0, "最低档不再降");
+        let clamped = adaptive_step(&list, Ladder { index: 9, ..Ladder::default() }, Some(sample(9_000_000)));
+        assert_eq!(clamped.index, 1, "越界下标夹回最高档");
+        let mut top = Ladder { index: 1, streak: 0, cooldown: 0 };
+        for _ in 0..10 {
+            top = adaptive_step(&list, top, Some(sample(90_000_000)));
+        }
+        assert_eq!(top.index, 1, "最高档不再升");
+        assert_eq!(adaptive_step(&[], Ladder::default(), Some(sample(1))), Ladder::default());
+    }
+
+    #[test]
+    fn an_external_restart_returns_to_the_lowest_rung() {
+        let plan = ladder(&[800_000, 2_500_000, 5_000_000]);
+        let mut session = Session::new("https://tv.example.com/api/proxy-m3u8?url=x", plan);
+        // 第一次播放：起播最低档，服务第 0 档。
+        assert_eq!(session.serve(session.ladder.index), 0);
+        session.restart(Some(1));
+        // 推荐的换档：上次服务第 0 档，现在档位已经升到第 2 档，代次变了也不重置。
+        session.ladder = Ladder { index: 2, streak: 0, cooldown: SHIFT_COOLDOWN };
+        session.restart(Some(2));
+        assert_eq!(session.ladder.index, 2, "推荐换档后的重载不重置");
+        assert_eq!(session.serve(session.ladder.index), 2);
+        // 档位没变而代次变了：重试/定位这类外部重启，回到最低档。
+        session.restart(Some(3));
+        assert_eq!(session.ladder.index, 0);
     }
 }
