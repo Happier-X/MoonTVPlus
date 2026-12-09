@@ -1,0 +1,194 @@
+package dev.mygo
+
+import android.app.Activity
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.os.Handler
+import android.os.Looper
+import android.view.TextureView
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.FrameLayout
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.ui.SubtitleView
+import androidx.media3.common.text.CueGroup
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+
+private val mediaHTTP = OkHttpClient.Builder().followSslRedirects(false).build()
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private class MoonPlayerView(context: Context, private val id: Long, args: JSONObject) : FrameLayout(context) {
+    private val site = args.optString("site").toHttpUrlOrNull()
+    private val token = args.optString("token")
+    private val client = mediaHTTP.newBuilder().addNetworkInterceptor { chain ->
+        val request = chain.request()
+        val url = request.url
+        if (url.scheme != "https") throw java.io.IOException("Unsupported media transport")
+        val builder = request.newBuilder().removeHeader("Authorization").removeHeader("Cookie")
+        if (site != null && url.host == site.host && url.port == site.port && site.scheme == "https" && token.isNotEmpty()) {
+            builder.header("Authorization", "Bearer $token").header("Cookie", "auth=$token")
+        }
+        chain.proceed(builder.build())
+    }.build()
+    private val dataSource = OkHttpDataSource.Factory(client).setUserAgent("MoonTVPlus-MyGo/0.3 (Android)")
+    val player = ExoPlayer.Builder(context)
+        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource)).build()
+    private val activity = PluginHost.activity ?: context as? Activity
+    private val previousOrientation = activity?.requestedOrientation
+    private var fullscreen = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (player.isPlaying) send()
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    init {
+        setBackgroundColor(android.graphics.Color.BLACK)
+        val frame = AspectRatioFrameLayout(context)
+        val texture = TextureView(context)
+        val subtitles = SubtitleView(context)
+        subtitles.setUserDefaultStyle()
+        subtitles.setUserDefaultTextSize()
+        addView(frame, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        frame.addView(texture, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        frame.addView(subtitles, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        player.setVideoTextureView(texture)
+        player.setAudioAttributes(androidx.media3.common.AudioAttributes.DEFAULT, true)
+        player.setHandleAudioBecomingNoisy(true)
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+        player.addListener(object : Player.Listener {
+            override fun onCues(cueGroup: CueGroup) { subtitles.setCues(cueGroup.cues) }
+            override fun onVideoSizeChanged(size: VideoSize) {
+                if (size.height > 0) frame.setAspectRatio(size.width * size.pixelWidthHeightRatio / size.height)
+            }
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (player.playWhenReady && player.playerError == null && player.playbackState != Player.STATE_ENDED) activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                else activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                send()
+            }
+        })
+        val item = MediaItem.Builder().setUri(args.getString("source"))
+        if (args.optBoolean("hls")) item.setMimeType(MimeTypes.APPLICATION_M3U8)
+        player.setMediaItem(item.build(), args.optLong("positionMS").coerceAtLeast(0))
+        player.playWhenReady = true
+        player.prepare()
+        handler.post(ticker)
+    }
+
+    private fun trackOptions(type: Int) = player.currentTracks.groups
+        .filter { it.type == type }
+        .flatMap { group -> (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it } }
+
+    private fun trackLabel(type: Int, option: Int): String {
+        val (group, index) = trackOptions(type).getOrNull(option) ?: return ""
+        val format = group.getTrackFormat(index)
+        return format.label ?: format.language ?: "${option + 1}"
+    }
+
+    private var audioOption = -1
+    private var subtitleOption = -1
+
+    fun switchTrack(type: Int) {
+        val options = trackOptions(type)
+        if (options.isEmpty()) return
+        val current = if (type == C.TRACK_TYPE_AUDIO) audioOption else subtitleOption
+        val next = if (current + 1 >= options.size) -1 else current + 1
+        val builder = player.trackSelectionParameters.buildUpon().clearOverridesOfType(type)
+        builder.setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT && next < 0)
+        options.getOrNull(next)?.let { (group, index) ->
+            builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, index))
+        }
+        player.trackSelectionParameters = builder.build()
+        if (type == C.TRACK_TYPE_AUDIO) audioOption = next else subtitleOption = next
+        send()
+    }
+
+    fun send() {
+        val duration = player.duration.let { if (it == C.TIME_UNSET) 0 else it }
+        PluginHost.emit("moonplayer", "state", JSONObject().put("id", id)
+            .put("ready", player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED)
+            .put("buffering", player.playbackState == Player.STATE_BUFFERING)
+            .put("ended", player.playbackState == Player.STATE_ENDED)
+            .put("playing", player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null)
+            .put("positionMS", player.currentPosition).put("durationMS", duration)
+            .put("error", player.playerError?.errorCodeName ?: "")
+            .put("audioTracks", trackOptions(C.TRACK_TYPE_AUDIO).size)
+            .put("textTracks", trackOptions(C.TRACK_TYPE_TEXT).size)
+            .put("audioLabel", trackLabel(C.TRACK_TYPE_AUDIO, audioOption))
+            .put("textLabel", trackLabel(C.TRACK_TYPE_TEXT, subtitleOption)))
+    }
+
+    @Suppress("DEPRECATION")
+    fun fullScreen(enabled: Boolean) {
+        val activity = activity ?: return
+        if (fullscreen == enabled) return
+        fullscreen = enabled
+        activity.requestedOrientation = if (enabled) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else previousOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            activity.window.insetsController?.let {
+                if (enabled) {
+                    it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    it.hide(WindowInsets.Type.systemBars())
+                } else it.show(WindowInsets.Type.systemBars())
+            }
+        } else {
+            activity.window.decorView.systemUiVisibility = if (enabled) 5894 else 0
+        }
+    }
+
+    fun dispose() {
+        fullScreen(false)
+        handler.removeCallbacks(ticker)
+        player.release()
+        activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+}
+
+class MoonPlayerPlugin : MyGoPlugin {
+    private val views = mutableMapOf<Long, MoonPlayerView>()
+
+    init {
+        PluginHost.registerView("moonplayer") { context, id, args ->
+            MoonPlayerView(context, id, args).also { views[id] = it }
+        }
+    }
+
+    override fun call(method: String, args: JSONObject, reply: PluginReply) {
+        val id = args.optLong("id")
+        val view = views[id] ?: return reply.failure(PluginFailure("NoView"))
+        val player = view.player
+        when (method) {
+            "play" -> {
+                if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                player.play()
+            }
+            "pause" -> player.pause()
+            "seek" -> player.seekTo(args.optLong("ms"))
+            "rate" -> player.setPlaybackSpeed(args.optDouble("rate", 1.0).toFloat())
+            "fullscreen" -> view.fullScreen(args.optBoolean("enabled"))
+            "audio" -> view.switchTrack(C.TRACK_TYPE_AUDIO)
+            "subtitles" -> view.switchTrack(C.TRACK_TYPE_TEXT)
+            "retry" -> { player.prepare(); player.play() }
+            "dispose" -> views.remove(id)?.dispose()
+            else -> return reply.failure(PluginFailure("NoMethod", method))
+        }
+        reply.success(null)
+    }
+}

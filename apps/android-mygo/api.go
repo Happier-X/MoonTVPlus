@@ -96,10 +96,13 @@ func isUnauthorized(err error) bool {
 }
 
 type apiClient struct {
-	base  string
-	http  *http.Client
-	mu    sync.RWMutex
-	token string
+	base         string
+	http         *http.Client
+	mu           sync.RWMutex
+	token        string
+	renewMu      sync.Mutex
+	progressMu   sync.Mutex
+	progressTail chan struct{}
 	// onRenew 在续期拿到新 token 后调用，用来把新会话写回本地存储；可为 nil。
 	onRenew func(string)
 }
@@ -120,6 +123,9 @@ func newHTTPSClient() *http.Client {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" {
 				return errRedirectPlain
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				return errors.New("站点重定向到了其他域名")
 			}
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")
@@ -217,6 +223,7 @@ func (c *apiClient) savePlayRecord(ctx context.Context, source, id string, recor
 // do 发一次请求；遇到 401 且本地有 token 时，按 nsh 的做法先续期再重试一次
 // （apps/nsh-rust/src/lib.rs:273、286-305）。
 func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte, error) {
+	before := c.currentToken()
 	data, err := c.doOnce(ctx, method, path, in)
 	if err == nil {
 		return data, nil
@@ -224,13 +231,30 @@ func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte
 	if !isUnauthorized(err) || c.currentToken() == "" || strings.HasPrefix(path, "/api/login") {
 		return nil, err
 	}
-	if refreshErr := c.refresh(ctx); refreshErr != nil {
+	if refreshErr := c.refreshIfCurrent(ctx, before); refreshErr != nil {
 		return nil, refreshErr
 	}
 	return c.doOnce(ctx, method, path, in)
 }
 
 func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]byte, error) {
+	resp, err := c.open(ctx, method, path, "*/*", in)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIRead))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &apiError{Status: resp.StatusCode, Message: serverMessage(data)}
+	}
+	return data, nil
+}
+
+func (c *apiClient) open(ctx context.Context, method, path, accept string, in any) (*http.Response, error) {
 	if err := c.checkBase(); err != nil {
 		return nil, err
 	}
@@ -246,7 +270,7 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", appUserAgent)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -259,20 +283,20 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 		req.Header.Set("Cookie", "auth="+token)
 	}
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	return c.http.Do(req)
+}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIRead))
-	if err != nil {
-		return nil, err
+func (c *apiClient) refreshIfCurrent(ctx context.Context, previous string) error {
+	c.renewMu.Lock()
+	defer c.renewMu.Unlock()
+	token := c.currentToken()
+	if token == "" {
+		return errSessionExpired
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &apiError{Status: resp.StatusCode, Message: serverMessage(data)}
+	if token != previous {
+		return nil
 	}
-	return data, nil
+	return c.refresh(ctx)
 }
 
 func (c *apiClient) refresh(ctx context.Context) error {
@@ -315,7 +339,13 @@ func (c *apiClient) refresh(ctx context.Context) error {
 	if out.Token == "" {
 		return errSessionExpired
 	}
-	c.setToken(out.Token)
+	c.mu.Lock()
+	if c.token != token {
+		c.mu.Unlock()
+		return errSessionExpired
+	}
+	c.token = out.Token
+	c.mu.Unlock()
 	if c.onRenew != nil {
 		c.onRenew(out.Token)
 	}

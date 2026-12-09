@@ -30,7 +30,11 @@ func requestJSON[T any](ctx context.Context, client *apiClient, path string) (T,
 
 func (c *apiClient) recommendations(ctx context.Context, kind string) ([]recommendation, error) {
 	params := url.Values{"kind": {"movie"}, "category": {"热门"}, "type": {"全部"}, "limit": {"24"}}
-	if kind != "movie" {
+	if kind == "anime" {
+		params.Set("kind", "tv")
+		params.Set("category", "动画")
+		params.Set("type", "全部")
+	} else if kind != "movie" {
 		params.Set("kind", "tv")
 		params.Set("category", kind)
 		params.Set("type", kind)
@@ -108,9 +112,18 @@ func playPath(source, id string, index int, position int64) string {
 
 func (c *apiClient) vodURL(detail *searchResult, index int) string {
 	raw := strings.TrimSpace(detail.Episodes[index])
+	site, siteErr := url.Parse(c.base + "/")
 	parsed, err := url.Parse(raw)
-	if err != nil || !detail.ProxyMode || !isAllowedPlaybackURL(raw) ||
-		strings.HasPrefix(parsed.Path, "/api/proxy") {
+	if err != nil || siteErr != nil || raw == "" {
+		return raw
+	}
+	if !parsed.IsAbs() && parsed.Host == "" {
+		parsed = site.ResolveReference(parsed)
+		raw = parsed.String()
+	}
+	if !detail.ProxyMode || parsed.User != nil ||
+		(strings.EqualFold(parsed.Host, site.Host) && strings.HasPrefix(parsed.Path, "/api/proxy")) ||
+		(parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return raw
 	}
 	params := url.Values{"url": {raw}, "source": {detail.Source}}

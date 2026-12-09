@@ -85,7 +85,7 @@ func playbackURLProblem(raw string) string {
 	}
 
 	parsed, err := url.Parse(value)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Host == "" || parsed.User != nil {
 		// 站内相对地址、相对分片、纯字符串都落到这里；单独辨认 http:// 以便给出更准的提示。
 		if strings.HasPrefix(strings.ToLower(value), "http://") {
 			return noticePlayHTTP

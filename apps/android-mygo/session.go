@@ -23,9 +23,11 @@ const (
 )
 
 type settings struct {
-	SiteURL   string `json:"site_url"`
-	Username  string `json:"username"`
-	LastQuery string `json:"last_query"`
+	HideContinueWatching bool   `json:"hide_continue_watching,omitempty"`
+	SiteURL              string `json:"site_url"`
+	Username             string `json:"username"`
+	LastQuery            string `json:"last_query"`
+	Theme                string `json:"theme,omitempty"`
 }
 
 // sessionStore 是会话存储的平台边界：换 Keychain / keystore / 加密文件只改实现。
@@ -87,24 +89,18 @@ func (d *deviceStore) saveSettings(s settings) error {
 }
 
 func (d *deviceStore) loadToken() (string, error) {
+	if path := d.tokenPath(); path != "" {
+		if data, err := os.ReadFile(path); err == nil {
+			return strings.TrimSpace(string(data)), nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
 	value, err := mygo.Secrets.Get(tokenSecretKey)
-	if err == nil {
-		return strings.TrimSpace(string(value)), nil
-	}
-	if !errors.Is(err, mygo.ErrSecretNotFound) {
-		// 只报错类别，不打印内容。
-		log.Printf("系统密钥库读取失败，尝试应用私有会话文件：%v", err)
-	}
-
-	path := d.tokenPath()
-	if path == "" {
+	if errors.Is(err, mygo.ErrSecretNotFound) {
 		return "", nil
 	}
-	data, fileErr := os.ReadFile(path)
-	if fileErr != nil {
-		return "", nil
-	}
-	return strings.TrimSpace(string(data)), nil
+	return strings.TrimSpace(string(value)), err
 }
 
 func (d *deviceStore) tokenPath() string {
@@ -124,7 +120,7 @@ func (d *deviceStore) saveToken(token string) error {
 	if len(token) <= mygo.MaxSecretSize {
 		secretErr := mygo.Secrets.Set(tokenSecretKey, []byte(token))
 		if secretErr == nil {
-			return nil
+			return d.removeTokenFile()
 		}
 		log.Printf("系统密钥库写入失败，改存应用私有会话文件：%v", secretErr)
 	}
@@ -137,12 +133,18 @@ func (d *deviceStore) saveToken(token string) error {
 }
 
 func (d *deviceStore) clearToken() error {
-	if err := mygo.Secrets.Delete(tokenSecretKey); err != nil && !errors.Is(err, mygo.ErrSecretNotFound) {
-		log.Printf("清除系统密钥库会话失败：%v", err)
+	secretErr := mygo.Secrets.Delete(tokenSecretKey)
+	if errors.Is(secretErr, mygo.ErrSecretNotFound) {
+		secretErr = nil
 	}
+	return errors.Join(secretErr, d.removeTokenFile())
+}
+
+func (d *deviceStore) removeTokenFile() error {
 	if path := d.tokenPath(); path != "" {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("清除私有会话文件失败：%v", err)
+		err := os.Remove(path)
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
 	}
 	return nil

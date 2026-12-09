@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -78,9 +79,11 @@ func (a *app) mediaRow(title, meta, poster string, open func()) {
 		card.Role(ui.RoleButton).OnClick(open)
 	}
 	card.Children(func() {
-		coverStyle := s.Of(s.Width(66), s.Height(96), s.Radius(10), s.Shrink(0))
+		coverStyle := s.Of(s.Width(64), s.Height(96), s.Radius(16), s.Shrink(0))
 		if isAllowedPlaybackURL(poster) {
-			netimage.Image(poster, netimage.Options{MaxSide: 300}).Style(coverStyle)
+			ui.Box().Style(coverStyle, s.Background(s.Palette.Border)).Children(func() {
+				netimage.Image(poster, netimage.Options{MaxSide: 300}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(16))
+			})
 		} else {
 			ui.Box().Style(coverStyle, s.Background(s.Palette.Border))
 		}
@@ -96,41 +99,79 @@ func (a *app) mediaRow(title, meta, poster string, open func()) {
 func (a *app) homePage() {
 	kind := ui.NewSignal("movie")
 	reload := ui.NewSignal(0)
-	ui.Column().Style(pageStyle).Children(func() {
+	ui.Column().Style(pageStyle, s.PaddingBottom(0)).Children(func() {
 		ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("MoonTVPlus").Style(brandStyle)
-			ui.Button("我的").Style(touchStyle).OnClick(func() { a.router.Push("/account") })
-		})
-		ui.PrimaryButton("搜索电影、剧集").Style(primaryStyle).OnClick(func() {
-			a.notice.Set("")
-			a.router.Push("/search")
-		})
-		a.homeNav()
-		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-			for _, tab := range []struct{ key, title string }{
-				{"movie", "热门电影"}, {"tv", "电视剧"}, {"show", "综艺"},
-			} {
-				ui.Button(tab.title).Style(touchStyle).Disabled(func() bool {
-					return kind.Get() == tab.key
-				}).OnClick(func() { kind.Set(tab.key) })
-			}
+			ui.Text("MoonTVPlus").Style(brandStyle, s.FontSize(24), s.Shrink(1))
+			ui.Button("搜索").Style(touchStyle).OnClick(func() {
+				a.notice.Set("")
+				a.router.Push("/search")
+			})
 		})
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 				ui.Dynamic(func() {
 					current := kind.Get()
 					reload.Get()
+					if current == "movie" && a.continueWatching.Get() {
+						a.continueRow()
+					}
+					titles := map[string]string{"movie": "热门电影", "tv": "热门剧集", "anime": "动画", "show": "热门综艺"}
+					ui.Text(titles[current]).Style(titleStyle)
 					a.recommendationList(current, func() { reload.Set(reload.Get() + 1) })
 				})
 			})
 		})
+		ui.Row().Style(rowStyle, s.Background(s.Palette.Surface), s.MinHeight(56), s.Gap(2)).Children(func() {
+			for _, tab := range []struct{ key, label string }{
+				{"movie", "首页"}, {"tv", "剧集"}, {"anime", "动漫"}, {"show", "综艺"}, {"account", "我的"},
+			} {
+				ui.Button(tab.label).
+					Style(s.MinHeight(48), s.MinWidth(0), s.Grow(1), s.Padding(3), s.FontSize(12),
+						s.TextColor(func() s.Color {
+							if kind.Get() == tab.key {
+								return s.Palette.Accent
+							}
+							return s.Palette.Text
+						})).
+					OnClick(func() {
+						if tab.key == "account" {
+							a.router.Push("/account")
+							return
+						}
+						kind.Set(tab.key)
+					})
+			}
+		})
+	})
+}
+
+func (a *app) continueRow() {
+	entries := ui.NewSignalFunc[[]libraryEntry](nil, nil)
+	a.load(func(ctx context.Context, client *apiClient) func() {
+		values, _ := readLibrary(ctx, client, "/api/playrecords")
+		return func() { entries.Set(values[:min(len(values), 3)]) }
+	})
+	ui.Dynamic(func() {
+		items := entries.Get()
+		if len(items) == 0 {
+			return
+		}
+		ui.Text("继续观看").Style(titleStyle)
+		for _, entry := range items {
+			a.mediaRow(entry.Title, fmt.Sprintf("第 %d 集 · %s", entry.Index, clock(entry.PlayTime*1000)), entry.Cover, func() {
+				a.openPlayback(entry.Source, entry.ID, max(0, entry.Index-1), entry.PlayTime)
+			})
+			if entry.TotalTime > 0 {
+				ui.ProgressBar(min(1, float64(entry.PlayTime)/float64(entry.TotalTime))).Style(s.Width(s.Fill))
+			}
+		}
 	})
 }
 
 func (a *app) homeNav() {
 	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 		for _, link := range []struct{ title, path string }{
-			{"收藏", "/favorites"}, {"继续观看", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"},
+			{"收藏", "/favorites"}, {"观看历史", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"},
 		} {
 			ui.Button(link.title).Style(touchStyle).OnClick(func() { a.router.Push(link.path) })
 		}
@@ -210,11 +251,34 @@ func (a *app) libraryPage(favorite bool) {
 								a.openPlayback(entry.Source, entry.ID, entry.Index-1, entry.PlayTime)
 							}
 						})
+						a.removeLibraryEntry(entry, path, reload)
 					})
 				})
 			})
 		})
 	})
+}
+
+func (a *app) removeLibraryEntry(entry libraryEntry, path string, reload *ui.Signal[int]) {
+	ctx, stop := context.WithCancel(context.Background())
+	ui.OnCleanup(stop)
+	busy, problem := ui.NewSignal(false), ui.NewSignal("")
+	ui.Button("移除").Style(touchStyle, s.AlignSelf(s.End)).Disabled(busy).OnClick(func() {
+		busy.Set(true)
+		request, cancel := context.WithTimeout(ctx, 15*time.Second)
+		a.runRequest(request, cancel, func(ctx context.Context, client *apiClient) func() {
+			_, err := client.do(ctx, http.MethodDelete, path+"?key="+url.QueryEscape(entry.Source+"+"+entry.ID), nil)
+			return func() {
+				busy.Set(false)
+				if err == nil {
+					reload.Set(reload.Get() + 1)
+					return
+				}
+				problem.Set(humanError(err))
+			}
+		})
+	})
+	ui.Show(func() bool { return problem.Get() != "" }, func() { ui.Text(problem).Style(dangerStyle) })
 }
 
 func (a *app) favoriteButton(detail *searchResult) {

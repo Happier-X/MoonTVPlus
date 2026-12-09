@@ -1,17 +1,32 @@
-# MoonTVPlus Android · MyGo
+# MoonTVPlus Android · MyGo 预览
 
-这是 MoonTVPlus 的独立 Android 预览应用，使用 [MyGo](https://mygo.run) v1.0.0-beta.8 原生 Go UI，包名为 `com.moontvplus.mygo.preview`。
+使用 MyGo v1.0.0-beta.8 的原生组件绘制界面。Android 播放插件在 TextureView 上使用 Media3 1.4.1，字幕由 Android SubtitleView 绘制。MyGo beta.8 的播放器挂载入口名为 `ui.WebView`，在这里接收 `NewPluginView` 提供的 Android 原生表面。
 
-- 使用 MoonTVPlus HTTPS 站点登录。首页读取站点推荐，支持搜索、详情、选集、收藏、观看历史和续播。
-- 播放使用 Android MediaPlayer，支持兼容的 HTTPS HLS 和 MP4，提供暂停、快进快退、切集及站点配置的 VOD 代理。
-- 从有权限的站点读取电视直播源和频道。也可手动打开 HTTPS 视频直链。
-- 当前覆盖范围之外包括弹幕、字幕、画质选择、投屏、下载、观影室、进阶片库、网络直播、账号管理、OIDC 与 Telegram 登录。
+## 预览功能
 
-在本目录使用 Go 1.27.5 运行 `go test -mod=readonly ./...`。安装 JDK 17、Android SDK 36 与 NDK 29 后用 `go tool mygo build -platform android` 构建，APK 位于 `build/android/`。GitHub Actions 在专用分支推送时执行相同构建，核验签名和 ABI 后上传 `MoonTVPlus-MyGo-APK`。APK 使用调试签名，包含 arm64-v8a 和 x86_64。
+- HTTPS 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与 NSH 正式版并装。
+- 站点推荐、首页继续观看、流式分源搜索、搜索建议与历史、详情、选集、换源、收藏与观看历史读写。
+- HTTPS HLS 和 MP4、站内相对媒体地址、VOD 代理、直播、暂停、拖动、倍速、上一集和下一集、续播、横屏全屏和内嵌字幕/音轨选择。代理媒体请求仅向配置站点的 HTTPS 同源地址附加鉴权。
+- 跟随系统、浅色和深色外观，首页继续观看开关。支持 D1 站点启用部分写入时手动读取和写入首页开关。
 
-以下章节与同目录的 `ACCEPTANCE.md`、`DEPENDENCIES.md` 保留首轮原型设计记录。现行构建与功能范围以上述说明为准。
+局域网明文站点、客户端去广告代理策略、短剧、高级推荐、网络直播、弹幕、外部字幕、手动选画质、画中画、投屏、离线、观影室、通知、应用内更新和扩展登录仍有差异。多源切换依赖当前同名同年搜索结果。本轮专用预览包使用调试签名。
 
----
+## 构建
+
+在本目录运行：
+
+```sh
+go mod verify
+go mod tidy -diff
+go test ./...
+go tool mygo build -platform android
+```
+
+Go 最低 1.27.3，Android SDK 36，NDK 29.0.13846066。APK 位于 `build/android/`，包括 arm64-v8a 和 x86_64。`ACCEPTANCE.md` 和 `DEPENDENCIES.md` 保留初始原型的验收与依赖背景。
+
+## 原型历史记录
+
+以下章节描述早期原型，供追溯方案和接口；当前行为以上文为准。
 
 ## 1. 方案决策
 

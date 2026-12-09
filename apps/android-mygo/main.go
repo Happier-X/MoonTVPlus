@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,13 +19,13 @@ import (
 
 var (
 	pageStyle    = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(12))
-	titleStyle   = s.Of(s.FontSize(23), s.FontWeight(s.Bold))
+	titleStyle   = s.Of(s.FontSize(20), s.FontWeight(s.Bold))
 	mutedStyle   = s.TextColor(s.Palette.TextMuted)
 	dangerStyle  = s.TextColor(s.Palette.Danger)
 	rowStyle     = s.Of(s.Width(s.Fill), s.Gap(10), s.Align(s.Center))
 	touchStyle   = s.Of(s.MinHeight(48), s.Radius(24))
 	brandStyle   = s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.TextColor(s.Hex("#27ae60")))
-	primaryStyle = s.Of(touchStyle, s.Width(s.Fill), s.Background(s.Hex("#197743")), s.TextColor(s.Hex("#ffffff")))
+	primaryStyle = s.Of(touchStyle, s.Radius(8), s.Width(s.Fill), s.Background(s.Hex("#197743")), s.TextColor(s.Hex("#ffffff")))
 )
 
 type app struct {
@@ -31,12 +34,14 @@ type app struct {
 	store  sessionStore
 	api    *apiClient
 
-	siteURL  *ui.Signal[string]
-	username *ui.Signal[string]
-	password *ui.Signal[string]
-	signedIn *ui.Signal[bool]
-	notice   *ui.Signal[string]
-	busy     *ui.Signal[bool]
+	siteURL          *ui.Signal[string]
+	username         *ui.Signal[string]
+	password         *ui.Signal[string]
+	signedIn         *ui.Signal[bool]
+	notice           *ui.Signal[string]
+	theme            *ui.Signal[mygo.ThemeSource]
+	continueWatching *ui.Signal[bool]
+	busy             *ui.Signal[bool]
 
 	query    *ui.Signal[string]
 	results  *ui.Signal[[]searchResult]
@@ -90,6 +95,12 @@ func newApp() *app {
 		results:  ui.NewSignalFunc[[]searchResult](nil, nil),
 		searched: ui.NewSignal(false),
 	}
+	a.continueWatching = ui.NewSignal(!saved.HideContinueWatching)
+	a.theme = ui.NewSignal(mygo.ThemeSource(saved.Theme))
+	if saved.Theme == "" {
+		a.theme.Set(mygo.ThemeSystem)
+	}
+	mygo.Theme.SetSource(a.theme.Get())
 	a.bindSession(a.api)
 	return a
 }
@@ -112,6 +123,7 @@ func (a *app) view() {
 	light := ui.LightTheme().WithAccent(s.Hex("#197743"))
 	dark := ui.DarkTheme().WithAccent(s.Hex("#52c77a"))
 	light.Background = s.Hex("#f8f9fa")
+	light.Text = s.Hex("#2c3e50")
 	dark.Background = s.Hex("#121212")
 	ui.Current().SetThemes(light, dark)
 	// 手机上交给系统导航栈：顶部标题栏、Android 返回键都由系统处理。
@@ -166,6 +178,9 @@ func (a *app) accountPage() {
 
 			ui.Show(a.signedIn, func() {
 				ui.Text(a.api.base).Style(mutedStyle)
+				a.homeNav()
+				a.preferences()
+				a.syncPreferences()
 				ui.Text(func() string {
 					if name := strings.TrimSpace(a.username.Get()); name != "" {
 						return "账号：" + name
@@ -178,13 +193,13 @@ func (a *app) accountPage() {
 			}, func() {
 				ui.Text("登录你的站点").Style(titleStyle)
 				ui.TextInput(a.siteURL).Placeholder("https://你的站点").Autocorrect(false).
-					Label("站点地址").Style(s.Width(s.Fill), s.MinHeight(48))
+					Label("站点地址").Style(s.Width(s.Fill), s.MinHeight(48), s.Radius(8))
 				ui.TextInput(a.username).
 					Placeholder("用户名（站点单密码模式可留空）").
-					Autocorrect(false).Label("用户名").Style(s.Width(s.Fill), s.MinHeight(48))
+					Autocorrect(false).Label("用户名").Style(s.Width(s.Fill), s.MinHeight(48), s.Radius(8))
 				ui.TextInput(a.password).
 					Placeholder("密码").
-					Password(true).OnSubmit(a.signIn).Label("密码").Style(s.Width(s.Fill), s.MinHeight(48))
+					Password(true).OnSubmit(a.signIn).Label("密码").Style(s.Width(s.Fill), s.MinHeight(48), s.Radius(8))
 				ui.PrimaryButton("登录").Style(primaryStyle).Disabled(a.busy).OnClick(func() {
 					a.signIn()
 				})
@@ -199,6 +214,7 @@ func (a *app) accountPage() {
 }
 
 func (a *app) searchPage() {
+	onEdit := func() {}
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		ui.Text("搜索").Style(titleStyle)
@@ -209,12 +225,13 @@ func (a *app) searchPage() {
 				OnSubmit(func() {
 					a.searchNow()
 				}).
-				Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
+				OnChange(func() { onEdit() }).Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
 			ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
 				a.searchNow()
 			})
 		})
 
+		a.searchHints(&onEdit)
 		ui.Show(a.busy, func() { ui.Text("正在搜索…").Style(mutedStyle) })
 		ui.Show(a.searched, func() {
 			ui.Text(func() string {
@@ -371,11 +388,19 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 			a.saveProgress(detail, index, current)
 		}
 	})
-	if index+1 < len(detail.Episodes) {
-		ui.Button("下一集").Style(touchStyle).OnClick(func() {
-			a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0))
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		if index > 0 {
+			ui.Button("上一集").Style(touchStyle).OnClick(func() { a.router.Replace(playPath(detail.Source, detail.ID, index-1, 0)) })
+		}
+		if index+1 < len(detail.Episodes) {
+			ui.Button("下一集").Style(touchStyle).OnClick(func() {
+				a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0))
+			})
+		}
+		ui.Button("选集 / 换源").Style(touchStyle).OnClick(func() {
+			a.router.Replace("/detail/" + url.PathEscape(detail.ID) + "?source=" + url.QueryEscape(detail.Source))
 		})
-	}
+	})
 }
 
 func (a *app) playVideo(episode string, position int64, save func(videoState)) {
@@ -384,44 +409,40 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 		ui.Text(problem).Style(dangerStyle)
 		return
 	}
-	player, err := newVideoPlayer(a.win, episode, position <= 0)
+	state := ui.NewSignal(videoState{})
+	seek := ui.NewSignal(0.0)
+	full := ui.NewSignal(false)
+	player, err := newVideoPlayer(a.win, a.api, episode, position, func(current videoState) {
+		state.Set(current)
+		if current.DurationMS > 0 {
+			seek.Set(float64(current.PositionMS) / float64(current.DurationMS))
+		}
+		save(current)
+	})
 	if err != nil {
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
-		ui.Text(err.Error()).Style(mutedStyle)
 		return
 	}
-	state := ui.NewSignal(videoState{})
-	resume := position > 0
-	player.OnState(func(current videoState) {
-		state.Set(current)
-		if resume && current.Ready {
-			resume = false
-			player.Seek(min(position*1000, max(0, current.DurationMS-1000)))
-			player.Play()
-		} else if !current.Playing {
-			save(current)
-		}
-	})
 	ui.OnCleanup(func() {
-		save(player.State())
+		save(player.state)
 		player.Close()
 	})
 	ui.Show(func() bool { return state.Get().Error != "" }, func() {
 		ui.Text(func() string { return "播放失败 · " + state.Get().Error }).Style(dangerStyle)
+		ui.Button("重试播放").Style(touchStyle).OnClick(func() { player.call("retry", nil) })
 	})
-	ui.Show(func() bool { return !state.Get().Ready && state.Get().Error == "" }, func() {
+	ui.Show(func() bool { return (!state.Get().Ready || state.Get().Buffering) && state.Get().Error == "" }, func() {
 		ui.Text("正在缓冲…").Style(mutedStyle)
 	})
-	player.Mount().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(160))
+	player.Mount().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(110))
 	ui.Show(func() bool { return state.Get().DurationMS > 0 }, func() {
-		ui.ProgressBar(func() float64 {
-			current := state.Get()
-			return float64(current.PositionMS) / float64(max(1, current.DurationMS))
-		}).Style(s.Width(s.Fill))
+		ui.Slider(seek, 0, 1).Style(s.Width(s.Fill)).OnChange(func() {
+			player.SeekTo(int64(seek.Get() * float64(player.state.DurationMS)))
+		})
 	})
 	ui.Row().Style(rowStyle, s.Justify(s.Center)).Children(func() {
 		ui.Button("−10 秒").Style(touchStyle).OnClick(func() {
-			player.Seek(max(0, player.State().PositionMS-10000))
+			player.SeekTo(max(0, player.state.PositionMS-10000))
 		})
 		ui.PrimaryButton(func() string {
 			if state.Get().Playing {
@@ -429,29 +450,62 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 			}
 			return "播放"
 		}).Style(touchStyle).Disabled(func() bool { return !state.Get().Ready }).OnClick(func() {
-			if player.State().Playing {
-				player.Pause()
+			if player.state.Playing {
+				player.call("pause", nil)
 			} else {
-				player.Play()
+				player.call("play", nil)
 			}
 		})
 		ui.Button("+10 秒").Style(touchStyle).OnClick(func() {
-			current := player.State()
+			current := player.state
 			if current.DurationMS > 0 {
-				player.Seek(min(current.DurationMS, current.PositionMS+10000))
+				player.SeekTo(min(current.DurationMS, current.PositionMS+10000))
 			}
 		})
 	})
-	rates := []float64{1, 1.25, 1.5, 2, 0.75}
-	rateIndex := ui.NewSignal(0)
-	ui.Button(func() string { return fmt.Sprintf("%g×", rates[rateIndex.Get()]) }).
-		Style(touchStyle, s.AlignSelf(s.Start)).
-		Disabled(func() bool { return !state.Get().Ready }).
-		OnClick(func() {
-			next := (rateIndex.Get() + 1) % len(rates)
-			rateIndex.Set(next)
-			player.SetRate(rates[next])
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		rates := []float64{1, 1.25, 1.5, 2, 0.75}
+		rateIndex := ui.NewSignal(0)
+		ui.Button(func() string { return fmt.Sprintf("%g×", rates[rateIndex.Get()]) }).
+			Style(touchStyle, s.AlignSelf(s.Start)).
+			Disabled(func() bool { return !state.Get().Ready }).
+			OnClick(func() {
+				next := (rateIndex.Get() + 1) % len(rates)
+				rateIndex.Set(next)
+				player.call("rate", map[string]any{"rate": rates[next]})
+			})
+		ui.Button(func() string {
+			if full.Get() {
+				return "退出全屏"
+			}
+			return "横屏全屏"
+		}).Style(touchStyle).OnClick(func() {
+			full.Set(!full.Get())
+			player.call("fullscreen", map[string]any{"enabled": full.Get()})
 		})
+	})
+
+	ui.Show(func() bool { return state.Get().AudioTracks > 1 || state.Get().TextTracks > 0 }, func() {
+		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+			ui.Show(func() bool { return state.Get().AudioTracks > 1 }, func() {
+				ui.Button(func() string {
+					if label := state.Get().AudioLabel; label != "" {
+						return "音轨 · " + label
+					}
+					return "音轨 · 自动"
+				}).Style(touchStyle).OnClick(func() { player.call("audio", nil) })
+			})
+			ui.Show(func() bool { return state.Get().TextTracks > 0 }, func() {
+				ui.Button(func() string {
+					if label := state.Get().TextLabel; label != "" {
+						return "字幕 · " + label
+					}
+					return "字幕 · 关"
+				}).Style(touchStyle).OnClick(func() { player.call("subtitles", nil) })
+			})
+		})
+	})
+
 	ui.Text(func() string {
 		current := state.Get()
 		if current.DurationMS <= 0 {
@@ -477,12 +531,28 @@ func (a *app) saveProgress(detail *searchResult, index int, current videoState) 
 
 	client := a.api
 	source, id := detail.Source, detail.ID
+	client.queueProgress(source, id, record)
+}
+
+func (client *apiClient) queueProgress(source, id string, record playRecord) {
+	client.progressMu.Lock()
+	previous := client.progressTail
+	done := make(chan struct{})
+	client.progressTail = done
+	client.progressMu.Unlock()
 	go func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		if client.currentToken() == "" {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := client.savePlayRecord(ctx, source, id, record); err != nil {
 			// 只记录失败类别与状态，不打印 token。
-			log.Printf("保存播放进度失败：%v", err)
+			log.Printf("保存播放进度失败")
 		}
 	}()
 }
@@ -507,7 +577,12 @@ func (a *app) signIn() {
 		client := newAPIClient(base, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		result, loginErr := client.login(ctx, username, password)
+		_, configErr := client.do(ctx, http.MethodGet, "/api/server-config", nil)
+		var result loginResult
+		loginErr := configErr
+		if loginErr == nil {
+			result, loginErr = client.login(ctx, username, password)
+		}
 
 		a.win.Update(func() {
 			a.busy.Set(false)
@@ -515,18 +590,24 @@ func (a *app) signIn() {
 				a.notice.Set(humanError(loginErr))
 				return
 			}
-			if result.Token == "" {
+			if !result.OK || result.Token == "" {
 				a.notice.Set("站点没有返回客户端会话")
 				return
+			}
+			if result.Auth.Username != "" {
+				username = result.Auth.Username
+				a.username.Set(username)
 			}
 			if err := a.store.saveToken(result.Token); err != nil {
 				// 存不下来不拦本次会话：token 仍在内存里，下次启动需要重新登录。
 				log.Printf("保存登录会话失败（本次会话仍可用）：%v", err)
 			}
 			if err := a.store.saveSettings(settings{
-				SiteURL:   base,
-				Username:  username,
-				LastQuery: a.query.Get(),
+				SiteURL:              base,
+				Username:             username,
+				LastQuery:            a.query.Get(),
+				Theme:                string(a.theme.Get()),
+				HideContinueWatching: !a.continueWatching.Get(),
 			}); err != nil {
 				log.Printf("保存站点设置失败：%v", err)
 			}
@@ -540,6 +621,7 @@ func (a *app) signIn() {
 }
 
 func (a *app) signOut() {
+	a.api.setToken("")
 	if err := a.store.clearToken(); err != nil {
 		log.Printf("清除登录会话失败：%v", err)
 	}
@@ -572,7 +654,18 @@ func (a *app) searchNow() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		items, err := client.search(ctx, query)
+		go func() {
+			historyCtx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			_, _ = client.do(historyCtx, http.MethodPost, "/api/searchhistory", map[string]string{"keyword": query})
+		}()
+		err := client.streamSearch(ctx, query, func(batch []searchResult) {
+			a.win.Update(func() {
+				if a.api == client {
+					a.results.Set(append(slices.Clone(a.results.Get()), batch...))
+				}
+			})
+		})
 
 		a.win.Update(func() {
 			if a.api != client {
@@ -583,12 +676,13 @@ func (a *app) searchNow() {
 				a.notice.Set(humanError(err))
 				return
 			}
-			a.results.Set(items)
 			a.searched.Set(true)
 			if saveErr := a.store.saveSettings(settings{
-				SiteURL:   a.siteURL.Get(),
-				Username:  strings.TrimSpace(a.username.Get()),
-				LastQuery: query,
+				SiteURL:              a.siteURL.Get(),
+				Username:             strings.TrimSpace(a.username.Get()),
+				LastQuery:            query,
+				Theme:                string(a.theme.Get()),
+				HideContinueWatching: !a.continueWatching.Get(),
 			}); saveErr != nil {
 				log.Printf("保存最近搜索失败：%v", saveErr)
 			}
@@ -670,4 +764,24 @@ func clock(ms int64) string {
 		return fmt.Sprintf("%d:%02d:%02d", hours, minutes, seconds)
 	}
 	return fmt.Sprintf("%02d:%02d", minutes, seconds)
+}
+
+func (a *app) preferences() {
+	ui.Text("外观").Style(titleStyle)
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		for _, option := range []struct {
+			mode  mygo.ThemeSource
+			label string
+		}{
+			{mygo.ThemeSystem, "跟随系统"}, {mygo.ThemeLight, "浅色"}, {mygo.ThemeDark, "深色"},
+		} {
+			ui.Button(option.label).Style(touchStyle).Disabled(func() bool { return a.theme.Get() == option.mode }).OnClick(func() {
+				mygo.Theme.SetSource(option.mode)
+				a.theme.Set(option.mode)
+				saved := a.store.loadSettings()
+				saved.Theme = string(option.mode)
+				a.notice.Set(humanError(a.store.saveSettings(saved)))
+			})
+		}
+	})
 }
