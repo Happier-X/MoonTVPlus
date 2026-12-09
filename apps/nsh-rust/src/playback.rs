@@ -2186,7 +2186,10 @@ pub fn page(port: Signal<u16>, server: Signal<String>, token: Signal<String>, da
                                     let position = position.clone();
                                     let cast_starting = cast_starting.clone();
                                     let save = save.clone();
-                                    let cast_heights = quality_heights_e.clone();
+                                    // 投屏面板在页面作用域，拿不到控制层闭包里的
+                                    // `quality_heights_e`（152de45 在这里用了它，编译不过）；
+                                    // 和同级兄弟分支一样，从页面作用域的 signal 克隆一份。
+                                    let cast_heights = quality_heights.clone();
                                     when(move || shown.get(), move || {
                                         cast::panel(
                                             selection.clone(),

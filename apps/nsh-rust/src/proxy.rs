@@ -672,13 +672,18 @@ fn handle(mut stream: TcpStream, config: Arc<ProxyConfig>, port: u16) -> std::io
         let mut text = String::from_utf8_lossy(&body).into_owned();
         let mut base = original.clone();
         let list = variants(&text, &original);
+        // 会话只有「自动」分支会建（下面 `None` 那条臂）；固定档走 `Some` 分支，
+        // 不建会话、分片 URL 也就不带 `s`。单档源在没有 `q` 时同样进 `None` 臂，
+        // 是 4ac2698 起的既有语义（只有一档，升降档不可能发生），本次不动。
+        // 声明必须和末尾的 `rewrite_playlist(…, session.as_deref())` 同一作用域，
+        // 所以提到 `if` 块外。
+        let mut session = None;
         if !list.is_empty() {
             let asked = query_value(&request.path, "q")
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|index| *index < list.len());
             // 没有 `q` = 「自动」：档位由这条会话的分片实测吞吐决定，起播是最低档。
             // 有会话时，`s` 会跟着分片 URL 走，代理才能把每次下载的吞吐记在它身上。
-            let mut session = None;
             let picked = match asked {
                 Some(index) => index,
                 None => {
