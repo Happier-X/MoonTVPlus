@@ -8,9 +8,13 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/egoist/mygo"
 )
 
 type recommendation struct {
@@ -30,12 +34,19 @@ func requestJSON[T any](ctx context.Context, client *apiClient, path string) (T,
 }
 
 func (c *apiClient) recommendations(ctx context.Context, kind string) ([]recommendation, error) {
-	params := url.Values{"kind": {"movie"}, "category": {"热门"}, "type": {"全部"}, "limit": {"24"}}
 	if kind == "anime" {
-		params.Set("kind", "tv")
-		params.Set("category", "动画")
-		params.Set("type", "全部")
-	} else if kind != "movie" {
+		days, err := requestJSON[[]bangumiDay](ctx, c, "/api/bangumi/calendar")
+		if err != nil {
+			return nil, err
+		}
+		weekday, err := calendarWeekday(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return bangumiRecommendations(days, weekday), nil
+	}
+	params := url.Values{"kind": {"movie"}, "category": {"热门"}, "type": {"全部"}, "limit": {"24"}}
+	if kind != "movie" {
 		params.Set("kind", "tv")
 		params.Set("category", kind)
 		params.Set("type", kind)
@@ -44,6 +55,68 @@ func (c *apiClient) recommendations(ctx context.Context, kind string) ([]recomme
 		List []recommendation `json:"list"`
 	}](ctx, c, "/api/douban/categories?"+params.Encode())
 	return result.List, err
+}
+
+// Go on Android defaults to UTC. Use the Activity platform's civil date.
+func calendarWeekday(ctx context.Context) (time.Weekday, error) {
+	if runtime.GOOS != "android" {
+		return time.Now().Weekday(), nil
+	}
+	var weekday time.Weekday
+	if err := mygo.Native("moonplayer").Call(ctx, "calendarWeekday", nil, &weekday); err != nil {
+		return 0, err
+	}
+	if weekday < time.Sunday || weekday > time.Saturday {
+		return 0, errors.New("无法读取设备星期")
+	}
+	return weekday, nil
+}
+
+type bangumiDay struct {
+	Weekday struct{ EN string }
+	Items   []struct {
+		Name    string
+		NameCN  string `json:"name_cn"`
+		AirDate string `json:"air_date"`
+		Rating  struct{ Score float64 }
+		Images  *struct{ Large, Common, Medium, Small, Grid string }
+	}
+}
+
+func bangumiRecommendations(days []bangumiDay, weekday time.Weekday) []recommendation {
+	var items []recommendation
+	for _, day := range days {
+		if day.Weekday.EN != weekday.String()[:3] {
+			continue
+		}
+		for _, anime := range day.Items {
+			title := firstNonempty(anime.NameCN, anime.Name)
+			if title == "" || anime.Images == nil {
+				continue
+			}
+			images := anime.Images
+			year, _, _ := strings.Cut(anime.AirDate, "-")
+			rating := ""
+			if anime.Rating.Score > 0 {
+				rating = strconv.FormatFloat(anime.Rating.Score, 'f', 1, 64)
+			}
+			items = append(items, recommendation{
+				Title: title, Poster: firstNonempty(images.Large, images.Common, images.Medium, images.Small, images.Grid),
+				Year: year, Rate: rating,
+			})
+		}
+		break
+	}
+	return items
+}
+
+func firstNonempty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 type libraryEntry struct {

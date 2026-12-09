@@ -109,13 +109,11 @@ func (a *app) homePage() {
 		})
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
+				ui.Show(a.continueWatching, func() { a.continueRow(kind) })
 				ui.Dynamic(func() {
 					current := kind.Get()
 					reload.Get()
-					if current == "movie" && a.continueWatching.Get() {
-						a.continueRow()
-					}
-					titles := map[string]string{"movie": "热门电影", "tv": "热门剧集", "anime": "动画", "show": "热门综艺"}
+					titles := map[string]string{"movie": "热门电影", "tv": "热门剧集", "anime": "今日新番放送", "show": "热门综艺"}
 					ui.Text(titles[current]).Style(titleStyle)
 					a.recommendationList(current, func() { reload.Set(reload.Get() + 1) })
 				})
@@ -156,7 +154,7 @@ func (a *app) homePage() {
 	})
 }
 
-func (a *app) continueRow() {
+func (a *app) continueRow(kind *ui.Signal[string]) {
 	entries := ui.NewSignalFunc[[]libraryEntry](nil, nil)
 	a.load(func(ctx context.Context, client *apiClient) func() {
 		values, _ := readLibrary(ctx, client, "/api/playrecords")
@@ -164,7 +162,7 @@ func (a *app) continueRow() {
 	})
 	ui.Dynamic(func() {
 		items := entries.Get()
-		if len(items) == 0 {
+		if kind.Get() != "movie" || len(items) == 0 {
 			return
 		}
 		ui.Text("继续观看").Style(titleStyle)

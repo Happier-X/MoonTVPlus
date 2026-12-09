@@ -31,6 +31,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+import java.util.Calendar
 
 private val mediaHTTP = OkHttpClient.Builder().followSslRedirects(false).build()
 
@@ -229,6 +230,10 @@ class MoonPlayerPlugin : MyGoPlugin {
 
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         when (method) {
+            "calendarWeekday" -> {
+                reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
+                return
+            }
             "attachNavigation" -> {
                 attachNavigation()
                 reply.success(null)
