@@ -122,24 +122,35 @@ func (a *app) homePage() {
 			})
 		})
 		ui.Row().Style(rowStyle, s.Background(s.Palette.Surface), s.MinHeight(56), s.Gap(2)).Children(func() {
-			for _, tab := range []struct{ key, label string }{
-				{"movie", "首页"}, {"tv", "剧集"}, {"anime", "动漫"}, {"show", "综艺"}, {"account", "我的"},
+			for _, tab := range []struct{ key, label, path string }{
+				{"movie", "首页", "M3 11l9-8 9 8v9h-6v-6H9v6H3z"},
+				{"tv", "剧集", "M3 5h18v13H3z M8 22h8 M8 1l4 4 4-4"},
+				{"anime", "动漫", "M12 2l2.6 6.7 7.4.6-5.7 4.5 1.8 7.2-6.1-4-6.1 4 1.8-7.2L2 9.3l7.4-.6z"},
+				{"show", "综艺", "M3 8h18v12H3z M3 8l17-5 M6 7l2 3 M13 5l2 3"},
+				{"account", "我的", "M16 7a4 4 0 1 0-8 0 4 4 0 0 0 8 0z M4 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2"},
 			} {
-				ui.Button(tab.label).
-					Style(s.MinHeight(48), s.MinWidth(0), s.Grow(1), s.Padding(3), s.FontSize(12),
-						s.TextColor(func() s.Color {
-							if kind.Get() == tab.key {
-								return s.Palette.Accent
-							}
-							return s.Palette.Text
-						})).
+				icon := ui.MustParseSVG([]byte(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="%s" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>`, tab.path)))
+				color := s.TextColor(func() s.Color {
+					if kind.Get() == tab.key {
+						return s.Palette.Accent
+					}
+					return s.Palette.TextMuted
+				})
+				ui.ButtonBase().Label(tab.label).
+					Style(s.MinHeight(56), s.MinWidth(0), s.Basis(0), s.Grow(1), s.Radius(8),
+						s.Hover(s.Background(s.Palette.Border)), s.Pressed(s.Background(s.Palette.Border))).
 					OnClick(func() {
 						if tab.key == "account" {
 							a.router.Push("/account")
 							return
 						}
 						kind.Set(tab.key)
+					}).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
+						ui.Icon(icon).Style(s.Width(24), s.Height(24), color)
+						ui.Text(tab.label).Style(s.FontSize(12), color)
 					})
+				})
 			}
 		})
 	})
@@ -171,7 +182,7 @@ func (a *app) continueRow() {
 func (a *app) homeNav() {
 	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 		for _, link := range []struct{ title, path string }{
-			{"收藏", "/favorites"}, {"观看历史", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"},
+			{"收藏", "/favorites"}, {"观看历史", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"}, {"高级推荐", "/advanced"}, {"短剧", "/shorts"},
 		} {
 			ui.Button(link.title).Style(touchStyle).OnClick(func() { a.router.Push(link.path) })
 		}
@@ -320,13 +331,15 @@ func (a *app) favoriteButton(detail *searchResult) {
 
 func (a *app) directPage() {
 	address, playing := ui.NewSignal(""), ui.NewSignal("")
-	ui.Column().Style(pageStyle).Children(func() {
-		a.backButton()
-		ui.Text("直链播放").Style(titleStyle)
-		ui.TextInput(address).Placeholder("https://…").Autocorrect(false).
-			Label("视频地址").Style(s.Width(s.Fill), s.MinHeight(48))
-		ui.PrimaryButton("播放").Style(primaryStyle).OnClick(func() {
-			playing.Set(strings.TrimSpace(address.Get()))
+	ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
+		ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+			a.backButton()
+			ui.Text("直链播放").Style(titleStyle)
+			ui.TextInput(address).Placeholder("https://…").Autocorrect(false).
+				Label("视频地址").Style(s.Width(s.Fill), s.MinHeight(48))
+			ui.PrimaryButton("播放").Style(primaryStyle).OnClick(func() {
+				playing.Set(strings.TrimSpace(address.Get()))
+			})
 		})
 		ui.Dynamic(func() {
 			if video := playing.Get(); video != "" {
@@ -339,17 +352,23 @@ func (a *app) directPage() {
 func (a *app) livePage(source string) {
 	selected := ui.NewSignal(liveItem{})
 	reload := ui.NewSignal(0)
-	ui.Column().Style(pageStyle).Children(func() {
-		a.backButton()
-		ui.Text("电视直播").Style(titleStyle)
+	ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
+		ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+			a.backButton()
+			ui.Text("电视直播").Style(titleStyle)
+		})
 		ui.Dynamic(func() {
 			channel := selected.Get()
 			if channel.URL == "" {
 				return
 			}
-			ui.Text(channel.Name).Style(s.FontWeight(s.Bold))
+			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+				ui.Text(channel.Name).Style(s.FontWeight(s.Bold))
+			})
 			a.playVideo(channel.URL, 0, func(videoState) {})
-			ui.Button("返回频道列表").Style(touchStyle).OnClick(func() { selected.Set(liveItem{}) })
+			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+				ui.Button("返回频道列表").Style(touchStyle).OnClick(func() { selected.Set(liveItem{}) })
+			})
 		})
 		ui.Show(func() bool { return selected.Get().URL == "" }, func() {
 			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {

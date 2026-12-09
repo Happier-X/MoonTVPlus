@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -121,7 +122,7 @@ func (c *apiClient) vodURL(detail *searchResult, index int) string {
 		parsed = site.ResolveReference(parsed)
 		raw = parsed.String()
 	}
-	if !detail.ProxyMode || parsed.User != nil ||
+	if !detail.ProxyMode || parsed.User != nil || isDirectVideoFile(parsed.Path) ||
 		(strings.EqualFold(parsed.Host, site.Host) && strings.HasPrefix(parsed.Path, "/api/proxy")) ||
 		(parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return raw
@@ -146,4 +147,12 @@ func (c *apiClient) liveItems(ctx context.Context, source string) ([]liveItem, e
 		Data []liveItem `json:"data"`
 	}](ctx, c, path)
 	return result.Data, err
+}
+
+func isDirectVideoFile(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp4", ".m4v", ".mov", ".webm", ".mkv":
+		return true
+	}
+	return false
 }

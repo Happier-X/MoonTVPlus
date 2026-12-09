@@ -23,6 +23,8 @@ const (
 )
 
 type settings struct {
+	ExactSearch          bool   `json:"exact_search,omitempty"`
+	AggregateSearch      bool   `json:"aggregate_search,omitempty"`
 	HideContinueWatching bool   `json:"hide_continue_watching,omitempty"`
 	SiteURL              string `json:"site_url"`
 	Username             string `json:"username"`

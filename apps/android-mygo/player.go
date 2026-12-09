@@ -13,6 +13,9 @@ import (
 )
 
 type videoState struct {
+	VideoTracks             int
+	VideoLabel              string
+	Checkpoint              bool
 	AudioTracks, TextTracks int
 	AudioLabel, TextLabel   string
 	Ready                   bool
@@ -47,9 +50,13 @@ func newVideoPlayer(win *mygo.Window, client *apiClient, source string, position
 	path := strings.ToLower(target.Path)
 	hls := strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, "/m3u8") ||
 		strings.HasSuffix(path, "/proxy-m3u8")
+	plainHost := ""
+	if target.Scheme == "http" && privateHost(target.Hostname()) {
+		plainHost = target.Hostname()
+	}
 	view, err := mygo.NewPluginView(win, "moonplayer", map[string]any{
 		"source": source, "site": client.base, "token": client.currentToken(),
-		"positionMS": position * 1000, "hls": hls,
+		"positionMS": position * 1000, "hls": hls, "plainHost": plainHost,
 	})
 	if err != nil {
 		return nil, err

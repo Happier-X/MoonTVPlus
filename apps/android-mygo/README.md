@@ -4,12 +4,12 @@
 
 ## 预览功能
 
-- HTTPS 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与 NSH 正式版并装。
-- 站点推荐、首页继续观看、流式分源搜索、搜索建议与历史、详情、选集、换源、收藏与观看历史读写。
+- HTTPS 与显式确认的局域网 IP 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与 NSH 正式版并装。
+- 站点推荐、短剧和高级推荐、首页继续观看、流式分源搜索、搜索建议与历史、详情、选集、换源、收藏与观看历史读写。
 - HTTPS HLS 和 MP4、站内相对媒体地址、VOD 代理、直播、暂停、拖动、倍速、上一集和下一集、续播、横屏全屏和内嵌字幕/音轨选择。代理媒体请求仅向配置站点的 HTTPS 同源地址附加鉴权。
 - 跟随系统、浅色和深色外观，首页继续观看开关。支持 D1 站点启用部分写入时手动读取和写入首页开关。
 
-局域网明文站点、客户端去广告代理策略、短剧、高级推荐、网络直播、弹幕、外部字幕、手动选画质、画中画、投屏、离线、观影室、通知、应用内更新和扩展登录仍有差异。多源切换依赖当前同名同年搜索结果。本轮专用预览包使用调试签名。
+局域网 HTTP 需要输入私有 IP 并在登录页二次确认。继续观看、片名过滤与同名同年合并支持 D1 部分设置同步，支持已启用站点的 TVBox 订阅。网络直播、弹幕、外部字幕、画中画、投屏、离线、观影室、通知、应用内更新及扩展登录仍有差异。预览包使用调试签名。
 
 ## 构建
 
@@ -19,10 +19,10 @@
 go mod verify
 go mod tidy -diff
 go test ./...
-go tool mygo build -platform android
+./build-android.ps1
 ```
 
-Go 最低 1.27.3，Android SDK 36，NDK 29.0.13846066。APK 位于 `build/android/`，包括 arm64-v8a 和 x86_64。`ACCEPTANCE.md` 和 `DEPENDENCIES.md` 保留初始原型的验收与依赖背景。
+Windows 构建脚本临时使用应用专用的 Gradle init 配置允许 Android 的局域网明文传输；客户端继续限制请求目标。Go 最低 1.27.3，Android SDK 36，NDK 29.0.13846066。APK 位于 `build/android/`，包括 arm64-v8a 和 x86_64。`ACCEPTANCE.md` 和 `DEPENDENCIES.md` 保留初始原型的验收与依赖背景。
 
 ## 原型历史记录
 

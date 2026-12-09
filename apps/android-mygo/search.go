@@ -165,3 +165,29 @@ func (a *app) searchHints(onEdit *func()) {
 		})
 	})
 }
+
+func (a *app) visibleSearchResults() []searchResult {
+	items := a.results.Get()
+	exact, aggregate := a.exactSearch.Get(), a.aggregateSearch.Get()
+	if !exact && !aggregate {
+		return items
+	}
+	query := strings.ToLower(strings.TrimSpace(a.query.Get()))
+	seen := make(map[[2]string]bool)
+	visible := make([]searchResult, 0, len(items))
+	for _, item := range items {
+		title := strings.ToLower(strings.TrimSpace(item.Title))
+		if exact && !strings.Contains(title, query) {
+			continue
+		}
+		key := [2]string{title, item.Year}
+		if aggregate && title != "" && item.Year != "" && item.Year != "unknown" {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		visible = append(visible, item)
+	}
+	return visible
+}

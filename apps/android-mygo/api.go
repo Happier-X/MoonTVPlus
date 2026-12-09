@@ -26,13 +26,13 @@ import (
 )
 
 const (
-	appUserAgent = "MoonTVPlus-MyGo/0.1 (Android; preview)"
+	appUserAgent = "MoonTVPlus App/0.3.1 (Android; MyGo)"
 	maxAPIRead   = 8 << 20 // 8 MiB，防止异常响应占满内存
 )
 
 var (
-	errBaseNotHTTPS  = errors.New("站点地址不是 HTTPS：预览版只支持 https:// 站点，不会发出请求（见 ACCEPTANCE.md）")
-	errRedirectPlain = errors.New("站点把请求重定向到了非 HTTPS 地址，预览版拒绝跟随")
+	errBaseNotHTTPS  = errors.New("站点地址无效，请使用 HTTPS 或局域网 HTTP。")
+	errRedirectPlain = errors.New("站点重定向到了未经授权的明文地址。")
 )
 
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
@@ -121,7 +121,7 @@ func newHTTPSClient() *http.Client {
 	return &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" {
+			if req.URL.Scheme != "https" && (len(via) == 0 || via[0].URL.Scheme != "http" || !privateHost(req.URL.Hostname())) {
 				return errRedirectPlain
 			}
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
@@ -141,7 +141,7 @@ func (c *apiClient) checkBase() error {
 	if c.base == "" {
 		return errors.New("还没有配置站点地址")
 	}
-	if !strings.HasPrefix(strings.ToLower(c.base), "https://") {
+	if base, err := normalizeSiteURL(c.base); err != nil || base != c.base {
 		return errBaseNotHTTPS
 	}
 	return nil

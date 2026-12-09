@@ -6,6 +6,10 @@ import android.content.pm.ActivityInfo
 import android.os.Handler
 import android.os.Looper
 import android.view.TextureView
+import android.view.Gravity
+import androidx.activity.ComponentActivity
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -33,12 +37,13 @@ private val mediaHTTP = OkHttpClient.Builder().followSslRedirects(false).build()
 private class MoonPlayerView(context: Context, private val id: Long, args: JSONObject) : FrameLayout(context) {
     private val site = args.optString("site").toHttpUrlOrNull()
     private val token = args.optString("token")
+    private val plainHost = args.optString("plainHost")
     private val client = mediaHTTP.newBuilder().addNetworkInterceptor { chain ->
         val request = chain.request()
         val url = request.url
-        if (url.scheme != "https") throw java.io.IOException("Unsupported media transport")
+        if (url.scheme != "https" && url.host != plainHost) throw java.io.IOException("Unsupported media transport")
         val builder = request.newBuilder().removeHeader("Authorization").removeHeader("Cookie")
-        if (site != null && url.host == site.host && url.port == site.port && site.scheme == "https" && token.isNotEmpty()) {
+        if (site != null && url.host == site.host && url.port == site.port && url.scheme == site.scheme && token.isNotEmpty()) {
             builder.header("Authorization", "Bearer $token").header("Cookie", "auth=$token")
         }
         chain.proceed(builder.build())
@@ -57,6 +62,16 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
         }
     }
 
+    private val lifecycle = (activity as? ComponentActivity)?.lifecycle
+    private val lifecycleObserver = object : DefaultLifecycleObserver {
+        override fun onPause(owner: LifecycleOwner) {
+            if (player.playWhenReady) {
+                player.pause()
+                send(checkpoint = true)
+            }
+        }
+    }
+
     init {
         setBackgroundColor(android.graphics.Color.BLACK)
         val frame = AspectRatioFrameLayout(context)
@@ -64,7 +79,7 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
         val subtitles = SubtitleView(context)
         subtitles.setUserDefaultStyle()
         subtitles.setUserDefaultTextSize()
-        addView(frame, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(frame, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT, Gravity.CENTER))
         frame.addView(texture, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         frame.addView(subtitles, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         player.setVideoTextureView(texture)
@@ -88,6 +103,7 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
         player.setMediaItem(item.build(), args.optLong("positionMS").coerceAtLeast(0))
         player.playWhenReady = true
         player.prepare()
+        lifecycle?.addObserver(lifecycleObserver)
         handler.post(ticker)
     }
 
@@ -103,11 +119,16 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
 
     private var audioOption = -1
     private var subtitleOption = -1
+    private var videoOption = -1
 
     fun switchTrack(type: Int) {
         val options = trackOptions(type)
         if (options.isEmpty()) return
-        val current = if (type == C.TRACK_TYPE_AUDIO) audioOption else subtitleOption
+        val current = when (type) {
+            C.TRACK_TYPE_AUDIO -> audioOption
+            C.TRACK_TYPE_TEXT -> subtitleOption
+            else -> videoOption
+        }
         val next = if (current + 1 >= options.size) -1 else current + 1
         val builder = player.trackSelectionParameters.buildUpon().clearOverridesOfType(type)
         builder.setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT && next < 0)
@@ -115,19 +136,29 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
             builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, index))
         }
         player.trackSelectionParameters = builder.build()
-        if (type == C.TRACK_TYPE_AUDIO) audioOption = next else subtitleOption = next
+        when (type) {
+            C.TRACK_TYPE_AUDIO -> audioOption = next
+            C.TRACK_TYPE_TEXT -> subtitleOption = next
+            else -> videoOption = next
+        }
         send()
     }
 
-    fun send() {
+    fun send(checkpoint: Boolean = false) {
         val duration = player.duration.let { if (it == C.TIME_UNSET) 0 else it }
         PluginHost.emit("moonplayer", "state", JSONObject().put("id", id)
+            .put("checkpoint", checkpoint)
             .put("ready", player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED)
             .put("buffering", player.playbackState == Player.STATE_BUFFERING)
             .put("ended", player.playbackState == Player.STATE_ENDED)
             .put("playing", player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null)
             .put("positionMS", player.currentPosition).put("durationMS", duration)
             .put("error", player.playerError?.errorCodeName ?: "")
+            .put("videoTracks", trackOptions(C.TRACK_TYPE_VIDEO).size)
+            .put("videoLabel", trackOptions(C.TRACK_TYPE_VIDEO).getOrNull(videoOption)?.let { (group, index) ->
+                val format = group.getTrackFormat(index)
+                if (format.height > 0) "${format.height}p" else trackLabel(C.TRACK_TYPE_VIDEO, videoOption)
+            } ?: "")
             .put("audioTracks", trackOptions(C.TRACK_TYPE_AUDIO).size)
             .put("textTracks", trackOptions(C.TRACK_TYPE_TEXT).size)
             .put("audioLabel", trackLabel(C.TRACK_TYPE_AUDIO, audioOption))
@@ -154,6 +185,7 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
     }
 
     fun dispose() {
+        lifecycle?.removeObserver(lifecycleObserver)
         fullScreen(false)
         handler.removeCallbacks(ticker)
         player.release()
@@ -183,6 +215,7 @@ class MoonPlayerPlugin : MyGoPlugin {
             "seek" -> player.seekTo(args.optLong("ms"))
             "rate" -> player.setPlaybackSpeed(args.optDouble("rate", 1.0).toFloat())
             "fullscreen" -> view.fullScreen(args.optBoolean("enabled"))
+            "quality" -> view.switchTrack(C.TRACK_TYPE_VIDEO)
             "audio" -> view.switchTrack(C.TRACK_TYPE_AUDIO)
             "subtitles" -> view.switchTrack(C.TRACK_TYPE_TEXT)
             "retry" -> { player.prepare(); player.play() }

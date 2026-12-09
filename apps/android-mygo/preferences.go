@@ -29,27 +29,36 @@ func (a *app) syncPreferences() {
 			}
 		}
 	})
-	setContinue := func(enabled bool) {
-		saved := a.store.loadSettings()
-		saved.HideContinueWatching = !enabled
-		if err := a.store.saveSettings(saved); err != nil {
-			status.Set(humanError(err))
-			return
-		}
-		a.continueWatching.Set(enabled)
+	prefs := []struct {
+		key, label string
+		value      *ui.Signal[bool]
+		save       func(*settings, bool)
+	}{
+		{continueWatchingKey, "首页继续观看", a.continueWatching, func(s *settings, b bool) { s.HideContinueWatching = !b }},
+		{"exactSearch", "按片名过滤", a.exactSearch, func(s *settings, b bool) { s.ExactSearch = b }},
+		{"defaultAggregateSearch", "合并同名同年结果", a.aggregateSearch, func(s *settings, b bool) { s.AggregateSearch = b }},
 	}
-	ui.Button(func() string {
-		if a.continueWatching.Get() {
-			return "首页继续观看 · 开"
-		}
-		return "首页继续观看 · 关"
-	}).Style(touchStyle).OnClick(func() {
-		status.Set("")
-		setContinue(!a.continueWatching.Get())
-	})
+	for _, pref := range prefs {
+		ui.Button(func() string {
+			if pref.value.Get() {
+				return pref.label + " · 开"
+			}
+			return pref.label + " · 关"
+		}).Style(touchStyle).OnClick(func() {
+			enabled := !pref.value.Get()
+			saved := a.store.loadSettings()
+			pref.save(&saved, enabled)
+			if err := a.store.saveSettings(saved); err != nil {
+				status.Set(humanError(err))
+				return
+			}
+			pref.value.Set(enabled)
+			status.Set("")
+		})
+	}
 	ui.Show(canSync, func() {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-			ui.Button("读取云端首页设置").Style(touchStyle).Disabled(busy).OnClick(func() {
+			ui.Button("读取云端浏览设置").Style(touchStyle).Disabled(busy).OnClick(func() {
 				busy.Set(true)
 				status.Set("")
 				ctx, cancel := context.WithTimeout(page, 15*time.Second)
@@ -63,24 +72,45 @@ func (a *app) syncPreferences() {
 							status.Set(humanError(err))
 							return
 						}
+						loaded := map[string]bool{}
+						saved := a.store.loadSettings()
 						if out.Payload != nil {
-							if enabled, err := strconv.ParseBool(out.Payload.Data[continueWatchingKey]); err == nil {
-								setContinue(enabled)
-								return
+							for _, pref := range prefs {
+								if value, err := strconv.ParseBool(out.Payload.Data[pref.key]); err == nil {
+									pref.save(&saved, value)
+									loaded[pref.key] = value
+								}
 							}
 						}
-						status.Set("云端没有首页设置")
+						if len(loaded) == 0 {
+							status.Set("云端没有浏览设置")
+							return
+						}
+						if err := a.store.saveSettings(saved); err != nil {
+							status.Set(humanError(err))
+							return
+						}
+						for _, pref := range prefs {
+							if value, ok := loaded[pref.key]; ok {
+								pref.value.Set(value)
+							}
+						}
+						status.Set("已读取云端浏览设置")
+
 					}
 				})
 			})
-			ui.Button("保存首页设置到云端").Style(touchStyle).Disabled(busy).OnClick(func() {
-				enabled := strconv.FormatBool(a.continueWatching.Get())
+			ui.Button("保存浏览设置到云端").Style(touchStyle).Disabled(busy).OnClick(func() {
+				data := make(map[string]string, len(prefs))
+				for _, pref := range prefs {
+					data[pref.key] = strconv.FormatBool(pref.value.Get())
+				}
 				busy.Set(true)
 				status.Set("")
 				ctx, cancel := context.WithTimeout(page, 15*time.Second)
 				a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
 					_, err := client.do(ctx, http.MethodPatch, "/api/local-settings-sync",
-						map[string]any{"data": map[string]string{continueWatchingKey: enabled}})
+						map[string]any{"data": data})
 					return func() {
 						busy.Set(false)
 						if err != nil {

@@ -40,6 +40,11 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;29.0.13846066'
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.13846066"
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          mkdir -p "$init_dir"
+          init_file=$(mktemp "$init_dir/moontvplus-XXXXXX.gradle")
+          trap 'rm -f "$init_file"' EXIT
+          cp android-transport.init.gradle "$init_file"
           go tool mygo build -platform android
           apk=$(find build/android -maxdepth 1 -name '*.apk' -print -quit)
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
