@@ -29,6 +29,17 @@ func requestJSON[T any](ctx context.Context, client *apiClient, path string) (T,
 }
 
 func (c *apiClient) recommendations(ctx context.Context, kind string) ([]recommendation, error) {
+	switch kind {
+	case "short":
+		result, err := requestJSON[struct {
+			Data []recommendation
+		}](ctx, c, "/api/duanju/recommends")
+		return result.Data, err
+	case "anime":
+		return c.animeCalendar(ctx)
+	case "upcoming":
+		return c.upcoming(ctx)
+	}
 	params := url.Values{"kind": {"movie"}, "category": {"热门"}, "type": {"全部"}, "limit": {"24"}}
 	if kind != "movie" {
 		params.Set("kind", "tv")
@@ -39,6 +50,61 @@ func (c *apiClient) recommendations(ctx context.Context, kind string) ([]recomme
 		List []recommendation `json:"list"`
 	}](ctx, c, "/api/douban/categories?"+params.Encode())
 	return result.List, err
+}
+
+func (c *apiClient) animeCalendar(ctx context.Context) ([]recommendation, error) {
+	days, err := requestJSON[[]struct {
+		Weekday struct{ ID int }
+		Items   []struct {
+			Name   string
+			NameCN string `json:"name_cn"`
+			Images struct{ Large string }
+		}
+	}](ctx, c, "/api/bangumi/calendar")
+	var out []recommendation
+	// Bangumi numbers Monday–Sunday as 1–7.
+	today := (int(time.Now().Weekday())+6)%7 + 1
+	for _, day := range days {
+		if day.Weekday.ID != today {
+			continue
+		}
+		for _, item := range day.Items {
+			title := item.NameCN
+			if title == "" {
+				title = item.Name
+			}
+			if title != "" {
+				out = append(out, recommendation{Title: title, Poster: item.Images.Large})
+			}
+		}
+	}
+	return out, err
+}
+
+func (c *apiClient) upcoming(ctx context.Context) ([]recommendation, error) {
+	response, err := requestJSON[struct {
+		Data []struct {
+			Title  string
+			Name   string
+			Poster string `json:"poster_path"`
+			Date   string `json:"release_date"`
+		}
+	}](ctx, c, "/api/tmdb/upcoming")
+	var out []recommendation
+	for _, item := range response.Data {
+		title := item.Title
+		if title == "" {
+			title = item.Name
+		}
+		if title != "" {
+			var poster string
+			if strings.HasPrefix(item.Poster, "/") {
+				poster = "https://image.tmdb.org/t/p/w500" + item.Poster
+			}
+			out = append(out, recommendation{Title: title, Poster: poster, Year: item.Date})
+		}
+	}
+	return out, err
 }
 
 type libraryEntry struct {
@@ -109,8 +175,18 @@ func playPath(source, id string, index int, position int64) string {
 func (c *apiClient) vodURL(detail *searchResult, index int) string {
 	raw := strings.TrimSpace(detail.Episodes[index])
 	parsed, err := url.Parse(raw)
-	if err != nil || !detail.ProxyMode || !isAllowedPlaybackURL(raw) ||
-		strings.HasPrefix(parsed.Path, "/api/proxy") {
+	if err != nil {
+		return raw
+	}
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		base, err := url.Parse(c.base)
+		if err == nil {
+			return base.ResolveReference(parsed).String()
+		}
+	}
+	if !detail.ProxyMode || !isAllowedPlaybackURL(raw) ||
+		strings.HasPrefix(parsed.Path, "/api/proxy") ||
+		!strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") {
 		return raw
 	}
 	params := url.Values{"url": {raw}, "source": {detail.Source}}

@@ -12,6 +12,7 @@ package main
 // 约定：token 只在内存与本地会话存储中，不打印、不写日志、不进错误信息。
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -26,7 +27,7 @@ import (
 )
 
 const (
-	appUserAgent = "MoonTVPlus-MyGo/0.1 (Android; preview)"
+	appUserAgent = "MoonTVPlus APP/MyGo-0.2 (Android; preview)"
 	maxAPIRead   = 8 << 20 // 8 MiB，防止异常响应占满内存
 )
 
@@ -96,10 +97,11 @@ func isUnauthorized(err error) bool {
 }
 
 type apiClient struct {
-	base  string
-	http  *http.Client
-	mu    sync.RWMutex
-	token string
+	base      string
+	http      *http.Client
+	mu        sync.RWMutex
+	token     string
+	refreshMu sync.Mutex
 	// onRenew 在续期拿到新 token 后调用，用来把新会话写回本地存储；可为 nil。
 	onRenew func(string)
 }
@@ -120,6 +122,11 @@ func newHTTPSClient() *http.Client {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if req.URL.Scheme != "https" {
 				return errRedirectPlain
+			}
+			origin := via[0].URL
+			if !strings.EqualFold(origin.Host, req.URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
 			}
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")
@@ -167,6 +174,74 @@ func (c *apiClient) login(ctx context.Context, username, password string) (login
 		return loginResult{}, fmt.Errorf("登录响应格式无效：%w", err)
 	}
 	return out, nil
+}
+
+func (c *apiClient) streamSearch(ctx context.Context, query string, publish func([]searchResult)) ([]searchResult, error) {
+	path := "/api/search/ws?q=" + url.QueryEscape(query)
+	token := c.currentToken()
+	open := func() (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		c.authorize(req)
+		// The page context bounds the whole stream. Avoid the buffered client's shorter timeout.
+		client := *c.http
+		client.Timeout = 0
+		return client.Do(req)
+	}
+	if err := c.checkBase(); err != nil {
+		return nil, err
+	}
+	resp, err := open()
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized && token != "" {
+		resp.Body.Close()
+		if err := c.refreshAfter(ctx, token); err != nil {
+			return nil, err
+		}
+		resp, err = open()
+		if err != nil {
+			return nil, err
+		}
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		return c.search(ctx, query)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &apiError{Status: resp.StatusCode, Message: "搜索服务不可用"}
+	}
+	var items []searchResult
+	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxAPIRead))
+	scanner.Buffer(make([]byte, 64<<10), maxAPIRead)
+	for scanner.Scan() {
+		value, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
+			continue
+		}
+		var event struct {
+			Type    string
+			Results []searchResult
+		}
+		if json.Unmarshal([]byte(value), &event) != nil {
+			continue
+		}
+		switch event.Type {
+		case "source_result":
+			items = append(items, event.Results...)
+			publish(event.Results)
+		case "complete":
+			return items, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return items, err
+	}
+	return items, io.ErrUnexpectedEOF
 }
 
 func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, error) {
@@ -217,14 +292,15 @@ func (c *apiClient) savePlayRecord(ctx context.Context, source, id string, recor
 // do 发一次请求；遇到 401 且本地有 token 时，按 nsh 的做法先续期再重试一次
 // （apps/nsh-rust/src/lib.rs:273、286-305）。
 func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte, error) {
+	token := c.currentToken()
 	data, err := c.doOnce(ctx, method, path, in)
 	if err == nil {
 		return data, nil
 	}
-	if !isUnauthorized(err) || c.currentToken() == "" || strings.HasPrefix(path, "/api/login") {
+	if !isUnauthorized(err) || token == "" || strings.HasPrefix(path, "/api/login") {
 		return nil, err
 	}
-	if refreshErr := c.refresh(ctx); refreshErr != nil {
+	if refreshErr := c.refreshAfter(ctx, token); refreshErr != nil {
 		return nil, refreshErr
 	}
 	return c.doOnce(ctx, method, path, in)
@@ -251,13 +327,7 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if token := c.currentToken(); token != "" {
-		// 站点以 auth cookie 为主要会话载体（src/lib/auth.ts:64-72），
-		// 现有 App 客户端同样带 Cookie（apps/nsh-phone/src/lib.rs:314）；
-		// Authorization 是站点同时支持的另一种写法（src/lib/auth.ts:16-30）。
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Cookie", "auth="+token)
-	}
+	c.authorize(req)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -275,7 +345,24 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 	return data, nil
 }
 
+func (c *apiClient) authorize(req *http.Request) {
+	req.Header.Set("User-Agent", appUserAgent)
+	if token := c.currentToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Cookie", "auth="+token)
+	}
+}
+
 func (c *apiClient) refresh(ctx context.Context) error {
+	return c.refreshAfter(ctx, c.currentToken())
+}
+
+func (c *apiClient) refreshAfter(ctx context.Context, rejected string) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if token := c.currentToken(); token != "" && token != rejected {
+		return nil
+	}
 	if err := c.checkBase(); err != nil {
 		return err
 	}
