@@ -6,6 +6,7 @@
 - 基线提交：`481bae51518b1e90720691851df4e7882679e81f`（正式版 1.9.43 冻结提交）
 - 状态：**源码候选，本轮未编译、未出包、未上真机**。本机没有 Go、没有 mygo CLI，也没有安装它们。
 - 最短路径：站点地址配置 → 登录 → 搜索 → 详情 → HLS 播放。
+- 首轮边界：**只支持 HTTPS**（站点与播放直链），**只出 android/amd64**；验收口径见 `ACCEPTANCE.md`，`go.sum` 生成方案与当前阻塞见 `DEPENDENCIES.md`。
 
 ---
 
@@ -108,14 +109,18 @@ type videoPlayer interface {
 
 ```
 apps/android-mygo/
-├── README.md      本文件（方案、契约、边界、QA 步骤、验收清单）
-├── mygo.json      MyGo 应用配置（name/slug/identifier/version/android.minSdk）
-├── go.mod         Go module（依赖 mygo v1.0.0-beta.8，tool 方式锁定 CLI）
-├── .gitignore     构建产物与本地产物
-├── main.go        应用状态、窗口、Router、四个页面、错误文案、站点 URL 规整
-├── api.go         站点 API 客户端（登录/搜索/详情/播放取集/续期/播放记录）
-├── session.go     会话存储边界：token 走 mygo.Secrets，设置走应用数据目录
-└── player.go      播放器平台边界：videoPlayer 接口 + plugins/videoplayer 实现
+├── README.md         本文件（方案、契约、边界、QA 步骤、验收清单）
+├── ACCEPTANCE.md     首轮验收说明：HTTPS-only、android/amd64、HLS/MP4 分开记录
+├── DEPENDENCIES.md   依赖可复现方案：Go 版本、`go.sum` 生成命令、资源估算、当前阻塞
+├── mygo.json         MyGo 应用配置（name/slug/identifier/version/android.minSdk）
+├── go.mod            Go module（`go 1.27.3`、依赖 mygo v1.0.0-beta.8、`tool` 方式锁 CLI）
+├── .gitignore        构建产物与本地产物
+├── main.go           应用状态、窗口、Router、四个页面、错误文案
+├── urlcheck.go       HTTPS-only 校验（`normalizeSiteURL` / `playbackURLProblem`，纯函数）
+├── urlcheck_test.go  上述纯函数的用例（本轮只写不执行）
+├── api.go            站点 API 客户端（登录/搜索/详情/播放取集/续期/播放记录）
+├── session.go        会话存储边界：token 走 mygo.Secrets，设置走应用数据目录
+└── player.go         播放器平台边界：videoPlayer 接口 + plugins/videoplayer 实现
 ```
 
 界面只有四个页面（`main.go` 的 `view()`）：
@@ -133,13 +138,14 @@ apps/android-mygo/
 
 ## 4. 一条最短路径（给验收人看）
 
-1. 打开应用 → 在「站点地址」填站点根地址（如 `https://你的站点`，可省略 `https://`）。
+1. 打开应用 → 在「站点地址」填站点根地址（如 `https://你的站点`；不写协议时按 `https://` 补全）。
+   **首轮预览只支持 HTTPS**：填 `http://` 会被拒绝并在首页给出提示，不会发出任何请求（详见 `ACCEPTANCE.md` §1）。
 2. 填用户名/密码（站点为单密码模式时用户名留空）→「保存站点并登录」。
 3. 登录成功后进入搜索页；输入片名 →「搜索」。
 4. 点一条结果 → 详情页列出分集 → 点某一集。
 5. 播放页取 fresh 分集后创建播放器：播放/暂停、位置/时长文本、关闭（写入一次播放记录）。
 
-失败时页面显示中文错误（401、超时、站点 error 文案），不会显示 token，也不会把 m3u8 地址打到界面或日志。
+失败时页面显示中文错误（401、超时、站点 error 文案、非 HTTPS 地址），不会显示 token，也不会把 m3u8 地址打到界面或日志。
 
 ---
 
@@ -167,10 +173,10 @@ apps/android-mygo/
 | 画质/码率切换 | 不支持 | `MediaPlayer` 不暴露轨道；Media3 才可控 |
 | 代理模式（`proxyMode`） | 不支持 | 网页对 `proxyMode` 源改写为 `/api/proxy/vod/m3u8?...`（`src/app/play/page.tsx:3398-3399`）；该代理要 `auth` cookie，播放器请求头需平台层支持。首版直连 `episodes[]` 原始 m3u8，防盗链源可能 403 |
 | 客户端去广告代理（UA 分支） | 不启用 | 见第 2 节 UA 决策 |
-| 站内相对播放地址 | 不支持 | 只接受 `http(s)` 直链，其它显示明确提示 |
+| 站内相对播放地址 | 不支持 | 只接受 `https://` 绝对直链；http 直链、站内相对地址都给明确提示（`ACCEPTANCE.md` §1.2） |
 | 首页推荐/收藏/直播/短剧/多源换源/特殊源 | 不支持 | 首版只做一条路径 |
 | 后台音频、画中画、通知栏控制 | 不支持 | 需要平台生命周期与媒体会话 |
-| 明文 HTTP 站点 | **待校准** | Android 9+ 默认阻断 cleartext；`mygo.json` 未见对应配置项，见第 8 节 |
+| 明文 HTTP 站点 / HTTP 直链 | **不支持（首轮 HTTPS-only）** | 站点地址、播放直链都只接受 `https://`；`http://` 明确拒绝、不改写、不降级（`ACCEPTANCE.md` §1）。不添加 `usesCleartextTraffic`/`networkSecurityConfig`；MyGo 生成的清单默认值需 CI/审核侧确认 |
 | 站点"无 PASSWORD"开放模式 | 不支持 | `/api/login` 在该模式下不返回 token，后续接口仍要会话，首版会明确报错 |
 
 已知行为细节：
@@ -186,12 +192,12 @@ apps/android-mygo/
 以下写法来自官方文档（v1.0.0-beta.8 同期文档）与模板，但**本轮没有工具链，无法编译验证**，QA 首次构建时要逐条确认：
 
 1. `mygo.json` 字段：`name/slug/identifier/version/out/ios.minimumSystemVersion/android.identifier/android.minSdk`（官方 configuration 文档与 `cmd/mygo/template/native/mygo.json.tmpl`）；未使用的 `icon` 未提供，若 CLI 要求图标需补 `resources/icon.png`。
-2. `go.mod` 的 `tool github.com/egoist/mygo/cmd/mygo` 与 `go 1.27`：按 native 模板与 getting-started 文档；**没有 `go.sum`**，QA 需先 `go mod tidy` 生成。
+2. `go.mod` 的 `tool github.com/egoist/mygo/cmd/mygo`、`go 1.27.3` 与 `require github.com/egoist/mygo v1.0.0-beta.8`：按 native 模板与 getting-started 文档；**没有 `go.sum`**，QA 需先按 `DEPENDENCIES.md` §3 生成。
 3. `ui` API：`ui.NewRouter`/`Router.SystemStack`/`Route.Title`/`Route.Query`；`ui.Show`/`ui.Dynamic`/`ui.Effect`；`ui.Text(func() string)`、`ui.Button(func() string)`、`ui.Textf`；`ui.TextInput(...).Placeholder/Label/Autocorrect/Password/OnSubmit`；`ui.WebView(player)`；`s.Palette.TextMuted/Danger`。
 4. `mygo.Secrets`（`ErrSecretNotFound`、`MaxSecretSize`）、`mygo.App.Path(mygo.PathUserData)`。
 5. `plugins/videoplayer`：`New(win, source, Options{AutoPlay})`、`State()`、`OnState`、`Play/Pause/Seek/Destroy`；以及它在 Android 上的 HLS 实测。
 6. `router.Param` 是否对路径段做 URL 解码（首版 id 只用 `[\w-]`，不受影响）。
-7. Android 明文 HTTP：`mygo.json` 是否有 manifest 级开关（如 `usesCleartextTraffic`）；没有的话，局域网 `http://` 站点需要改用 https 或由构建侧处理。
+7. Android 明文 HTTP：`mygo.json` 的 `android` 段官方字段（identifier/minSdk/versionCode/permissions/keystore/keyAlias/appLinks/adaptiveIcon/splash/extractNativeLibs/abis/v1Signing）里**没有**明文开关；`android:usesCleartextTraffic` 的默认值需审核侧在构建产物里确认。无论结果如何，**我们都不主动打开 cleartext**（见 `ACCEPTANCE.md` §1.3）。
 
 ---
 
@@ -201,34 +207,40 @@ apps/android-mygo/
 
 按官方文档，构建需要：
 
-- **Go 1.27 或更高**（`getting-started.md`：Install Go 1.27 or later）
+- **Go 1.27.3 或更高**（`getting-started.md`：Install Go 1.27 or later；下界 1.27.3 来自 mygo v1.0.0-beta.8 自己的 `go` 声明，见 `DEPENDENCIES.md` §1.1），建议用 go1.27.5
 - **mygo CLI v1.0.0-beta.8**（`go tool mygo` 按 `go.mod` 的版本运行）
 - **Android**：Android Studio 的 SDK、NDK；SDK 在默认位置或 `ANDROID_HOME`，NDK 在 SDK 内或 `ANDROID_NDK_HOME`，JDK 17+（`mobile.md`）
 - 原生 UI 不需要 Bun/Vite/`mygo generate`
+- **`go.sum` 尚未生成**：本机没有 Go 工具链，生成方案（隔离命令、资源估算、当前阻塞）见 `DEPENDENCIES.md`
 
 建议 QA 顺序（每一步单独跑完再跑下一步，遵守"同一时刻一个重任务"）：
 
 ```sh
 cd apps/android-mygo
 
-# 1) 生成 go.sum（会访问 Go module 代理）
+# 1) 生成 go.sum（会访问 Go module 代理；命令与判据见 DEPENDENCIES.md §3）
 go mod tidy
+go mod tidy -diff   # 必须无输出
+go mod verify
 
-# 2) 检查 SDK/NDK/JDK/设备
+# 2) 跑纯函数用例（urlcheck_test.go；不需要设备与窗口）
+go test ./...
+
+# 3) 检查 SDK/NDK/JDK/设备
 go tool mygo doctor
 
-# 3) 桌面冒烟（可选）：能打开窗口、登录、搜索、详情；播放会提示当前平台无播放器
+# 4) 桌面冒烟（可选）：能打开窗口、登录、搜索、详情；播放会提示当前平台无播放器
 go tool mygo dev
 
-# 4) Android 设备/模拟器
+# 5) Android 设备/模拟器
 go tool mygo devices
 go tool mygo dev -platform android
 
-# 5) 出包（apk + aab）
-go tool mygo build -platform android
+# 6) 出包（首轮只出 android/amd64，见 ACCEPTANCE.md §2）
+go tool mygo build -platform android/amd64
 ```
 
-产物按官方文档落在 `build/`（`dist/android/<slug>-<version>.apk` 与 `.aab`）——具体路径以 beta.8 实际输出为准，README 不预设。
+产物按官方文档落在 `build/`（`dist/android/<slug>-<version>.apk` 与 `.aab`）——具体路径以 beta.8 实际输出为准，README 不预设。首轮只对 `android/amd64` 的产物作结论（`ACCEPTANCE.md` §2）。
 
 构建失败时请记录：冻结提交、失败步骤、完整命令、关键日志（脱敏，不要贴 token），交回开发返工。
 
@@ -236,7 +248,7 @@ go tool mygo build -platform android
 
 ## 9. 负责人真机验收清单（MuMu 模拟器，候选出包后）
 
-前置：使用独立预览包 `com.moontvplus.mygo.preview`，**不要覆盖/清理**正式线 `com.moontvplus.phone`；同一时刻只做一个重任务；安装与启动命令要能取到 PID 并记录结束方式，结束前确认进程消失。一次跑完记录结果，失败就贴报错，不反复重跑。
+前置：使用独立预览包 `com.moontvplus.mygo.preview`，**不要覆盖/清理**正式线 `com.moontvplus.phone`；同一时刻只做一个重任务；安装与启动命令要能取到 PID 并记录结束方式，结束前确认进程消失。一次跑完记录结果，失败就贴报错，不反复重跑。ABI、网络、账号与包隔离的记录要求见 `ACCEPTANCE.md` §5。
 
 | # | 检查 | 期望 |
 | --- | --- | --- |
@@ -246,12 +258,14 @@ go tool mygo build -platform android
 | 4 | 错误路径：错密码 | 显示站点错误文案（如"密码错误"），不崩溃 |
 | 5 | 搜索 | 输入片名返回结果列表；无结果时显示"没有搜索到结果" |
 | 6 | 详情 | 标题、来源、年份、类型、集数正确；分集标题与网页一致 |
-| 7 | HLS 播放 | 点某一集能出画面与声音；`State()` 位置/时长在走；暂停/播放可用 |
+| 7 | HLS 播放（单独结论） | 点某一集能出画面与声音；`State()` 位置/时长在走；暂停/播放可用。HLS 结论单独一行，MP4 通过不得当 HLS 通过（`ACCEPTANCE.md` §3） |
 | 8 | 播放器错误通道 | 若设备解不了该流，界面显示 `State().Error` 文本，而不是黑屏无提示 |
 | 9 | 返回与清理 | 系统返回键回详情/搜索；离开播放页后无残留声音 |
 | 10 | 播放记录 | 暂停 ≥5 秒后，站点侧该片记录更新（`index` 1 基、`play_time` 秒、`save_time` 毫秒） |
 | 11 | 会话持久化 | 杀掉应用重开，仍是已登录状态（token 从 Secrets 读回） |
-| 12 | 明文 HTTP 站点（可选） | 如站点为 `http://`，确认能否访问；不能则记录为待校准项 |
+| 12 | 明文 HTTP 站点（负例） | 填 `http://站点` 应显示「预览版只支持 HTTPS 站点…」并停在登录页，站点侧**无请求**；不得静默改写为 https |
+| 13 | HTTP 播放直链（负例） | 若某集返回 `http://` 直链，应显示「预览版只支持 HTTPS 播放地址…」，页面无播放控件 |
+| 14 | HTTPS MP4 对照基线 | 与 HLS 分开记录：MP4 通过只证明播放器视图与 `State()` 通路正常（`ACCEPTANCE.md` §3） |
 
 ---
 
@@ -259,11 +273,11 @@ go tool mygo build -platform android
 
 1. `plugins/videoplayer` 在 Android 上对**具体 HLS 流**的兼容性（编码、TS/fMP4、鉴权头）未实测；插件注释只说 HLS among them。
 2. `MediaPlayer` 不解码的流只能通过 `State().Error` 报错，首版没有降级/换源路径。
-3. `mygo.json` 的 Android 明文 HTTP 开关未知。
+3. `mygo.json` 的 Android 明文 HTTP 开关未知（官方字段表里没有）；`android:usesCleartextTraffic` 默认值需在构建产物里确认，无论结果都不主动打开。
 4. 原生 UI 在 MuMu 上的渲染/安全区表现（MyGo 文档说会自动处理安全区）未经本项目实测。
 5. `ui.Show` 的分支在详情/播放页只构建一次，如果将来加"重试"按钮，需要换成可重建的结构（当前重试方式是返回再进）。
 6. `Router.SystemStack = true` 在 Android 上的标题栏/返回行为按文档实现，未实测。
-7. 首版没有 `go.sum`，QA 的 `go mod tidy` 会拉取 mygo v1.0.0-beta.8 及其依赖；离线 CI 需要预热 module 缓存。
+7. 首版没有 `go.sum`，QA 需按 `DEPENDENCIES.md` §3 生成；离线 CI 需要预热 module 缓存（`GOMODCACHE`）。
 8. `auth` cookie 的值直接用登录返回的 token 原串（与 `apps/nsh-phone/src/lib.rs:314` 一致）；若某个站点/代理层会把 cookie 值做 `encodeURIComponent`，这里需要跟着编码，尚未实测。
 
 ---
@@ -271,6 +285,7 @@ go tool mygo build -platform android
 ## 11. 本轮做了什么 / 没做什么
 
 做了：方案决策、`apps/android-mygo/` 源码候选（4 个 Go 文件 + `mygo.json` + `go.mod` + `.gitignore`）、站点 API 客户端、会话存储边界、播放器平台边界、本 README。
+第二轮（HTTPS-only 候选）做了：`urlcheck.go`（HTTPS-only 纯函数）+ `urlcheck_test.go`（用例，本轮不执行）、`api.go` 的两道请求前防线与重定向策略、`main.go` 的提示文案与旧地址复核、`ACCEPTANCE.md`、`DEPENDENCIES.md`、`go.mod` 的 `go` 行改为 1.27.3。
 
 没做：编译、`mygo build/dev/doctor`、出包、安装/启动模拟器或设备、截图、浏览器、任何常驻进程；没有新增依赖或工具链；没有触碰 `apps/nsh-rust`、`apps/nsh-phone`、`apps/android-tv`、`src/`、`migrations/`、服务端与 NSH 发行线；没有混入 `d8c2b46` 的自适应候选。
 
