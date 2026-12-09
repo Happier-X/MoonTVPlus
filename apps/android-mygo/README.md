@@ -1,13 +1,13 @@
 # MoonTVPlus Android · MyGo
 
-这是 MoonTVPlus 的独立 Android 预览应用，使用 [MyGo](https://mygo.run) v1.0.0-beta.8 原生 Go UI，包名为 `com.moontvplus.mygo.preview`。
+这是 MoonTVPlus 的 MyGo Android 客户端，使用 [MyGo](https://mygo.run) v1.0.0-beta.8 原生 Go UI。正式版沿用 `com.moontvplus.phone` 和既有发布证书，可从 NSH 1.9.43 覆盖安装。首次启动读取旧版站点、用户名、最近搜索和适用的 HTTPS 登录会话。
 
 - 使用 MoonTVPlus HTTPS 站点登录。首页读取站点推荐，支持搜索、详情、选集、收藏、观看历史和续播。
 - 播放使用 Android MediaPlayer，支持兼容的 HTTPS HLS 和 MP4，提供暂停、快进快退、切集及站点配置的 VOD 代理。
 - 从有权限的站点读取电视直播源和频道。也可手动打开 HTTPS 视频直链。
 - 当前覆盖范围之外包括弹幕、字幕、画质选择、投屏、下载、观影室、进阶片库、网络直播、账号管理、OIDC 与 Telegram 登录。
 
-在本目录使用 Go 1.27.5 运行 `go test -mod=readonly ./...`。安装 JDK 17、Android SDK 36 与 NDK 29 后用 `go tool mygo build -platform android` 构建，APK 位于 `build/android/`。GitHub Actions 在专用分支推送时执行相同构建，核验签名和 ABI 后上传 `MoonTVPlus-MyGo-APK`。APK 使用调试签名，包含 arm64-v8a 和 x86_64。
+在本目录使用 Go 1.27.5 运行 `go test -mod=readonly ./...`。安装 JDK 17、Android SDK 36 与 NDK 29 后用 `go tool mygo build -platform android` 构建，APK 位于 `build/android/`。GitHub Actions 在 `release/android-mygo-*` 分支上使用仓库的 Android 发布密钥构建，核验客户端包名、版本、arm64-v8a 和 x86_64 及正式证书后上传 `MoonTVPlus-MyGo-Release-APK`。
 
 以下章节与同目录的 `ACCEPTANCE.md`、`DEPENDENCIES.md` 保留首轮原型设计记录。现行构建与功能范围以上述说明为准。
 

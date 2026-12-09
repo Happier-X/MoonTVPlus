@@ -60,6 +60,10 @@ func main() {
 
 func newApp() *app {
 	store := newDeviceStore()
+	if err := store.importNSHSession(); err != nil {
+		// Legacy storage contains a token. Keep read/parse errors out of logs.
+		log.Print("无法导入旧版站点或登录信息")
+	}
 	saved := store.loadSettings()
 	token, err := store.loadToken()
 	if err != nil {
