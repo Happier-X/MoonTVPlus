@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,6 +62,9 @@ func main() {
 			Height:  780,
 			Content: ui.View(a.view),
 		})
+		if runtime.GOOS == "android" {
+			a.bindAndroidBack()
+		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
@@ -132,7 +136,16 @@ func (a *app) view() {
 	light.Background = s.Hex("#f8f9fa")
 	light.Text = s.Hex("#2c3e50")
 	dark.Background = s.Hex("#121212")
-	ui.Current().SetThemes(light, dark)
+	view := ui.Current()
+	fullscreenTheme := ui.DarkTheme().WithAccent(s.Hex("#52c77a"))
+	fullscreenTheme.Background = s.Hex("#000000")
+	ui.Effect(func() {
+		if a.fullscreen.Get() {
+			view.SetTheme(fullscreenTheme)
+		} else {
+			view.SetThemes(light, dark)
+		}
+	})
 	ui.Show(a.fullscreen, func() {
 		ui.Shortcut(0, ui.KeyBack, func() {
 			if a.exitFullscreen != nil {
@@ -474,7 +487,7 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Dynamic(func() s.Attr {
 		if a.fullscreen.Get() {
 			return s.Of(s.Position(s.Absolute), s.Bottom(0), s.Left(0), s.PaddingLeft(16), s.PaddingRight(16),
-				s.PaddingBottom(8), s.Background(s.Hex("#161616")), s.TextColor(s.Hex("#ffffff")))
+				s.PaddingBottom(8), s.Background(s.Hex("#161616")))
 		}
 		return s.Padding(0)
 	})).Children(func() {
@@ -867,4 +880,28 @@ func (a *app) playPageStyle() s.Attr {
 		}
 		return s.Of(s.Padding(16), s.Gap(12))
 	})
+}
+
+func (a *app) bindAndroidBack() {
+	bridge := mygo.Native("moonplayer")
+	invoke := func(method string) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := bridge.Call(ctx, method, nil, nil); err != nil {
+				log.Printf("Android 导航调用失败: %s", method)
+			}
+		}()
+	}
+	bridge.On("back", func([]byte) {
+		if a.exitFullscreen != nil {
+			a.exitFullscreen()
+		} else if a.router.CanGoBack() {
+			a.router.Back()
+		} else {
+			invoke("background")
+		}
+	})
+	mygo.App.OnDidBecomeActive(func() { invoke("attachNavigation") })
+	invoke("attachNavigation")
 }

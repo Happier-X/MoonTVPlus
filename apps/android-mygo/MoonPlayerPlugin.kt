@@ -8,6 +8,7 @@ import android.os.Looper
 import android.view.TextureView
 import android.view.Gravity
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import android.view.ViewGroup
@@ -195,6 +196,30 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
 
 class MoonPlayerPlugin : MyGoPlugin {
     private val views = mutableMapOf<Long, MoonPlayerView>()
+    private var navigationActivity: ComponentActivity? = null
+    private var navigationCallback: OnBackPressedCallback? = null
+
+    private fun attachNavigation() {
+        val activity = PluginHost.activity as? ComponentActivity ?: return
+        if (activity === navigationActivity) return
+        navigationCallback?.remove()
+        val callback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                PluginHost.emit("moonplayer", "back", null)
+            }
+        }
+        activity.onBackPressedDispatcher.addCallback(activity, callback)
+        activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                if (navigationActivity === activity) {
+                    navigationActivity = null
+                    navigationCallback = null
+                }
+            }
+        })
+        navigationActivity = activity
+        navigationCallback = callback
+    }
 
     init {
         PluginHost.registerView("moonplayer") { context, id, args ->
@@ -203,6 +228,18 @@ class MoonPlayerPlugin : MyGoPlugin {
     }
 
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
+        when (method) {
+            "attachNavigation" -> {
+                attachNavigation()
+                reply.success(null)
+                return
+            }
+            "background" -> {
+                PluginHost.activity?.moveTaskToBack(true)
+                reply.success(null)
+                return
+            }
+        }
         val id = args.optLong("id")
         val view = views[id] ?: return reply.failure(PluginFailure("NoView"))
         val player = view.player

@@ -3,6 +3,7 @@
 def manifestPath = System.getenv('ORG_GRADLE_PROJECT_mygoManifest')
 def packageName = System.getenv('ORG_GRADLE_PROJECT_mygoApplicationId')
 if (manifestPath != null && packageName == 'com.moontvplus.mygo.preview') {
+    if (System.getenv('MOONTV_GRADLE_OFFLINE') == '1') gradle.startParameter.offline = true
     def manifest = new File(manifestPath)
     def xml = manifest.getText('UTF-8')
     if (!xml.contains('android:usesCleartextTraffic=')) {
