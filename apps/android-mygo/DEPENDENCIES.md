@@ -115,6 +115,14 @@ sha256sum go.sum                                  # Windows: certutil -hashfile 
 4. 核对通过后由开发用自己的签名提交（`go.sum` 单独一个提交，便于回滚与逐行审阅）。
 5. **本轮不新增任何会在 push 时自动运行的 workflow 文件**（`apps/android-mygo/**` 里没有 `.github/workflows`；将来若加，必须 `workflow_dispatch` + 仅 artifact，权限 `contents: read`）。
 
+### 4.1 草案：`mygo-deps-go-sum`（只生成 `go.sum`，未推送未触发）
+
+- 草案文件：`.github/workflows/mygo-deps-go-sum.yml`（仓库级 workflows，**草案**，本轮未推送、未触发、未运行）。
+- 唯一触发：`push` 到一次性非默认分支 **`mygo-deps/go-sum`**；job 级再校验 `github.ref == 'refs/heads/mygo-deps/go-sum'`。无 `schedule` / `workflow_dispatch` / `pull_request` / tag。
+- 该分支**一次性**：由负责人在需要时创建，跑完**必须删除**；未创建前任何正常推送（含本工作区分支）都不会触发——即 §4 第 5 条的意图仍成立。
+- 产物是 **artifact** `mygo-go-sum-<run_id>`（`go.sum`、`go.mod.diff`、`env.txt` 等，保留 7 天），**不是提交**：工作流 `permissions: contents: read`、`persist-credentials: false`，不 commit、不 push。
+- 其余：`ubuntu-latest`、Go 固定 1.27.5、`GOTOOLCHAIN: local`、子树校验 `4f8167fcacc897bbbba1b94780fd2bddb0ce9e67`（不符即失败）、`timeout-minutes: 20`。下载 artifact 后的核对与提交步骤同 §4 第 3、4 条。
+
 ---
 
 ## 5. 资源估算（标明估算/实测）

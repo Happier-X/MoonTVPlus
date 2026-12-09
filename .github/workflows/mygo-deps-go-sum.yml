@@ -1,0 +1,175 @@
+# MyGo 依赖解析：只生成 go.sum，产物是 artifact，不是提交。
+#
+# 状态：**草案，未推送、未触发、未运行**（本轮只做文件 + 静态自查）。
+#
+# 触发面（刻意最小化）：
+#   - 只有 push 到一个非默认的一次性分支 `mygo-deps/go-sum` 才会触发；
+#   - 没有 schedule / workflow_dispatch / pull_request / tag / 其它分支模式。
+#
+# 这个分支是**一次性**的：由负责人在需要时创建，跑完由负责人删除。
+# 在它被创建之前，任何正常推送（包括本工作区的 `Happier-X/android-mygo` 分支、
+# 主干与其它既有分支）都不会命中本工作流；即使有人误建同名分支，job 级 guard
+# `if: github.ref == 'refs/heads/mygo-deps/go-sum'` 仍会再挡一次。
+#
+# 边界：不 commit、不 push、不调用任何写 API；DEPENDENCIES.md §4「CI 不直推、
+# 不自动提交」保持不变。生成的 go.sum 由开发本地核对后用自己的签名提交。
+
+name: MyGo go.sum (draft, one-shot branch)
+
+on:
+  push:
+    branches: [ mygo-deps/go-sum ]
+
+# 只读权限，工作流没有任何写仓库的能力。
+permissions:
+  contents: read
+
+concurrency:
+  group: mygo-deps-go-sum
+  cancel-in-progress: false
+
+jobs:
+  go-sum:
+    name: Resolve deps and produce go.sum (artifact only)
+    # 第二道守卫：只认这一个分支 ref。
+    if: github.ref == 'refs/heads/mygo-deps/go-sum'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 只走官方代理与官方校验和数据库。
+      GOPROXY: https://proxy.golang.org,direct
+      GOSUMDB: sum.golang.org
+      GOFLAGS: -mod=mod
+      # 禁止 go 命令私自下载/切换工具链。
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          # 不留令牌在 .git/config，避免后续步骤能推。
+          persist-credentials: false
+
+      - name: Setup Go 1.27.5 (pinned, no cache, no auto-upgrade)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          check-latest: false
+          cache: false
+
+      - name: Verify frozen subtree of apps/android-mygo
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected="4f8167fcacc897bbbba1b94780fd2bddb0ce9e67"
+          actual="$(git rev-parse HEAD:apps/android-mygo)"
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "apps/android-mygo tree = ${actual}"
+          if [ "${actual}" != "${expected}" ]; then
+            echo "::error::apps/android-mygo 子树与冻结版本不一致：expected ${expected}, actual ${actual}。拒绝在未冻结的代码上生成 go.sum。"
+            exit 1
+          fi
+          echo "OK: apps/android-mygo 子树等于冻结 tree ${expected}"
+
+      - name: Record environment to env.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/mygo-deps-out"
+          mkdir -p "${out}"
+          {
+            echo "# commit"
+            git rev-parse HEAD
+            echo "# apps/android-mygo tree"
+            git rev-parse HEAD:apps/android-mygo
+            echo "# go version"
+            go version
+            echo "# go env"
+            go env GOPROXY GOSUMDB GOFLAGS GOTOOLCHAIN GOMODCACHE
+            echo "# runner"
+            echo "runner.os=${RUNNER_OS} image=${ImageOS:-unknown} arch=${RUNNER_ARCH}"
+            echo "# date(UTC)"
+            date -u +%Y-%m-%dT%H:%M:%SZ
+          } > "${out}/env.txt"
+          cat "${out}/env.txt"
+
+      - name: go mod download all
+        working-directory: apps/android-mygo
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod download all
+
+      - name: go mod tidy (generates go.sum)
+        working-directory: apps/android-mygo
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod tidy
+
+      - name: go mod tidy -diff (must be empty = idempotent)
+        working-directory: apps/android-mygo
+        shell: bash
+        run: |
+          set -euo pipefail
+          # stdout 是 diff（必须为空），stderr 单独收，避免下载进度等消息误判。
+          set +e
+          go mod tidy -diff > "${RUNNER_TEMP}/tidy.diff" 2> "${RUNNER_TEMP}/tidy.err"
+          status=$?
+          set -e
+          echo "exit=${status}"
+          if [ -s "${RUNNER_TEMP}/tidy.err" ]; then
+            echo "--- tidy stderr ---"
+            cat "${RUNNER_TEMP}/tidy.err"
+          fi
+          if [ -s "${RUNNER_TEMP}/tidy.diff" ]; then
+            echo "--- tidy diff（应为空）---"
+            cat "${RUNNER_TEMP}/tidy.diff"
+          fi
+          if [ "${status}" -ne 0 ] || [ -s "${RUNNER_TEMP}/tidy.diff" ]; then
+            echo "::error::go mod tidy -diff 非空或失败（结果不幂等），见上方 diff。"
+            exit 1
+          fi
+          echo "OK: go mod tidy -diff 输出为空"
+
+      - name: go mod verify
+        working-directory: apps/android-mygo
+        shell: bash
+        run: |
+          set -euo pipefail
+          go mod verify
+
+      - name: Collect go.sum, go.mod.diff, env.txt
+        working-directory: apps/android-mygo
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/mygo-deps-out"
+          mkdir -p "${out}"
+          if [ ! -f go.sum ]; then
+            echo "::error::apps/android-mygo/go.sum 未生成。"
+            exit 1
+          fi
+          cp go.sum "${out}/go.sum"
+          sha256sum go.sum > "${out}/go.sum.sha256"
+          # go.mod 的 diff 单独存档，供人工逐行审阅（只允许间接依赖行变化）。
+          git diff -- go.mod > "${out}/go.mod.diff"
+          git status --porcelain -- . > "${out}/git-status.txt"
+          go version > "${out}/go-version.txt" 2>&1
+          ls -l "${out}"
+          echo "--- go.mod.diff ---"
+          cat "${out}/go.mod.diff"
+
+      - name: Upload artifacts (no commit, no push)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mygo-go-sum-${{ github.run_id }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/mygo-deps-out/go.sum
+            ${{ runner.temp }}/mygo-deps-out/go.sum.sha256
+            ${{ runner.temp }}/mygo-deps-out/go.mod.diff
+            ${{ runner.temp }}/mygo-deps-out/env.txt
+            ${{ runner.temp }}/mygo-deps-out/go-version.txt
+            ${{ runner.temp }}/mygo-deps-out/git-status.txt
