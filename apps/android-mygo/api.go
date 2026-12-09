@@ -31,7 +31,7 @@ const (
 )
 
 var (
-	errBaseNotHTTPS  = errors.New("站点地址必须以 https:// 开头")
+	errBaseNotHTTPS  = errors.New("站点必须使用 HTTPS，地址应以 https:// 开头")
 	errRedirectPlain = errors.New("站点重定向到了非 HTTPS 地址，请检查站点配置")
 )
 
