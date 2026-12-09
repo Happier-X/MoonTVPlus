@@ -1,18 +1,31 @@
 # MyGo 依赖解析：只生成 go.sum，产物是 artifact，不是提交。
 #
-# 状态：**草案，未推送、未触发、未运行**（本轮只做文件 + 静态自查）。
+# 状态：**草案，未推送、未触发、未运行**（只做文件 + 静态核查）。
+# 这就是 DEPENDENCIES.md §4「CI 不直推、不自动提交」里的那个 CI 草案文件本身。
 #
-# 触发面（刻意最小化）：
-#   - 只有 push 到一个非默认的一次性分支 `mygo-deps/go-sum` 才会触发；
-#   - 没有 schedule / workflow_dispatch / pull_request / tag / 其它分支模式。
+# ── 为什么触发/流程说明写在这里，而不是 apps/android-mygo/DEPENDENCIES.md ──
+# 冻结基线 df20c49 的 apps/android-mygo 子树 SHA 是
+#   4f8167fcacc897bbbba1b94780fd2bddb0ce9e67
+# 本工作流第一步就断言这个值。只要在 apps/android-mygo 下动一个字节（连
+# 文档也算），子树 SHA 就会变，校验必然在解析依赖之前失败。因此说明文字放在
+# 本文件头部：相对 df20c49，本分支只新增这一个 .github 下的文件，应用子树
+# 保持逐字节不变。
 #
-# 这个分支是**一次性**的：由负责人在需要时创建，跑完由负责人删除。
-# 在它被创建之前，任何正常推送（包括本工作区的 `Happier-X/android-mygo` 分支、
-# 主干与其它既有分支）都不会命中本工作流；即使有人误建同名分支，job 级 guard
-# `if: github.ref == 'refs/heads/mygo-deps/go-sum'` 仍会再挡一次。
+# ── 触发面（刻意最小化）──
+#   - 只有 push 到一个非默认的**一次性**分支 `mygo-deps/go-sum` 才会触发；
+#   - 没有 schedule / workflow_dispatch / pull_request / tag / 其它分支模式；
+#   - job 级再挡一次：if: github.ref == 'refs/heads/mygo-deps/go-sum'。
+#   - 该分支由负责人在需要时创建，跑完**必须删除**（本地与远端都删）。
+#   - 在它被创建之前，任何正常推送（含本工作区的 `Happier-X/android-mygo`、
+#     主干 `main` 与 `release/*`）都不会命中本工作流。
 #
-# 边界：不 commit、不 push、不调用任何写 API；DEPENDENCIES.md §4「CI 不直推、
-# 不自动提交」保持不变。生成的 go.sum 由开发本地核对后用自己的签名提交。
+# ── 产物与边界 ──
+#   - 产物是 **artifact** `mygo-go-sum-<run_id>`（go.sum / go.mod.diff / env.txt
+#     等，保留 7 天），**不是提交**；
+#   - permissions: contents: read、persist-credentials: false；不引用任何 secrets；
+#     全程不 commit、不 push、不调用写 API。生成物由开发本地核对后用自己的签名提交。
+#   - 三个第三方 action 全部钉到经 `gh api` 核验过的完整 commit SHA（后面带版本注释），
+#     避免 tag 被移动导致代码漂移；复审时可再复核一次 SHA。
 
 name: MyGo go.sum (draft, one-shot branch)
 
@@ -31,7 +44,7 @@ concurrency:
 jobs:
   go-sum:
     name: Resolve deps and produce go.sum (artifact only)
-    # 第二道守卫：只认这一个分支 ref。
+    # 第二道守卫：只认这一个 ref。
     if: github.ref == 'refs/heads/mygo-deps/go-sum'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -44,20 +57,19 @@ jobs:
       GOTOOLCHAIN: local
     steps:
       - name: Checkout (no persisted credentials)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # 不留令牌在 .git/config，避免后续步骤能推。
           persist-credentials: false
 
       - name: Setup Go 1.27.5 (pinned, no cache, no auto-upgrade)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.27.5'
           check-latest: false
           cache: false
 
       - name: Verify frozen subtree of apps/android-mygo
-        working-directory: .
         shell: bash
         run: |
           set -euo pipefail
@@ -161,7 +173,7 @@ jobs:
           cat "${out}/go.mod.diff"
 
       - name: Upload artifacts (no commit, no push)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mygo-go-sum-${{ github.run_id }}
           retention-days: 7
