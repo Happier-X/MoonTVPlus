@@ -49,6 +49,29 @@ func (a *app) openPlayback(source, id string, index int, position int64) {
 	a.router.Push(playPath(source, id, index, position))
 }
 
+func (a *app) sourceChoices(detail *searchResult) {
+	if detail.Year == "" || detail.Year == "unknown" {
+		return
+	}
+	var matches []searchResult
+	for _, item := range a.results.Get() {
+		if item.Source != detail.Source && item.Year == detail.Year && item.Title == detail.Title {
+			matches = append(matches, item)
+		}
+	}
+	if len(matches) == 0 {
+		return
+	}
+	ui.Text("其他片源").Style(s.FontWeight(s.Bold))
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		for _, item := range matches {
+			ui.Button(item.SourceName).Style(touchStyle).OnClick(func() {
+				a.router.Replace("/detail/" + url.PathEscape(item.ID) + "?source=" + url.QueryEscape(item.Source))
+			})
+		}
+	})
+}
+
 func (a *app) mediaRow(title, meta, poster string, open func()) {
 	card := ui.Row().Style(rowStyle, s.Padding(8), s.Radius(16), s.Background(s.Palette.Surface))
 	if open != nil {

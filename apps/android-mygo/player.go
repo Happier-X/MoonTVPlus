@@ -38,6 +38,7 @@ type videoPlayer interface {
 	Play()
 	Pause()
 	Seek(ms int64)
+	SetRate(float64)
 	Close()
 	OnState(func(videoState))
 }
@@ -73,9 +74,10 @@ func (p *pluginPlayer) State() videoState {
 	}
 }
 
-func (p *pluginPlayer) Play()  { p.inner.Play() }
-func (p *pluginPlayer) Pause() { p.inner.Pause() }
-func (p *pluginPlayer) Close() { p.inner.Destroy() }
+func (p *pluginPlayer) Play()                { p.inner.Play() }
+func (p *pluginPlayer) Pause()               { p.inner.Pause() }
+func (p *pluginPlayer) Close()               { p.inner.Destroy() }
+func (p *pluginPlayer) SetRate(rate float64) { p.inner.SetRate(rate) }
 
 func (p *pluginPlayer) Seek(ms int64) {
 	p.inner.Seek(time.Duration(ms) * time.Millisecond)

@@ -31,6 +31,9 @@ jobs:
           go mod tidy -diff
           go mod verify
           go test ./...
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
       - name: Build and verify APK
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
@@ -40,7 +43,7 @@ jobs:
           go tool mygo build -platform android
           apk=$(find build/android -maxdepth 1 -name '*.apk' -print -quit)
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
-          unzip -Z1 "$apk" | tee "$RUNNER_TEMP/mygo-apk-files.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/mygo-apk-files.txt"
           for abi in arm64-v8a x86_64; do
             grep -q "^lib/$abi/" "$RUNNER_TEMP/mygo-apk-files.txt"
           done

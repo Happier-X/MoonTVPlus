@@ -109,6 +109,11 @@ func (a *app) bindSession(client *apiClient) {
 
 // view 是窗口的根视图：一个 Router，页面与控件都在 main.go 里。
 func (a *app) view() {
+	light := ui.LightTheme().WithAccent(s.Hex("#197743"))
+	dark := ui.DarkTheme().WithAccent(s.Hex("#52c77a"))
+	light.Background = s.Hex("#f8f9fa")
+	dark.Background = s.Hex("#121212")
+	ui.Current().SetThemes(light, dark)
 	// 手机上交给系统导航栈：顶部标题栏、Android 返回键都由系统处理。
 	a.router.SystemStack = true
 
@@ -305,6 +310,7 @@ func (a *app) detailBody(detail *searchResult) {
 					ui.Text(desc)
 				}
 				a.favoriteButton(detail)
+				a.sourceChoices(detail)
 				ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
 				for index := range detail.Episodes {
 					a.episodeRow(detail, index)
@@ -407,6 +413,12 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 		ui.Text("正在缓冲…").Style(mutedStyle)
 	})
 	player.Mount().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(160))
+	ui.Show(func() bool { return state.Get().DurationMS > 0 }, func() {
+		ui.ProgressBar(func() float64 {
+			current := state.Get()
+			return float64(current.PositionMS) / float64(max(1, current.DurationMS))
+		}).Style(s.Width(s.Fill))
+	})
 	ui.Row().Style(rowStyle, s.Justify(s.Center)).Children(func() {
 		ui.Button("−10 秒").Style(touchStyle).OnClick(func() {
 			player.Seek(max(0, player.State().PositionMS-10000))
@@ -430,6 +442,16 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 			}
 		})
 	})
+	rates := []float64{1, 1.25, 1.5, 2, 0.75}
+	rateIndex := ui.NewSignal(0)
+	ui.Button(func() string { return fmt.Sprintf("%g×", rates[rateIndex.Get()]) }).
+		Style(touchStyle, s.AlignSelf(s.Start)).
+		Disabled(func() bool { return !state.Get().Ready }).
+		OnClick(func() {
+			next := (rateIndex.Get() + 1) % len(rates)
+			rateIndex.Set(next)
+			player.SetRate(rates[next])
+		})
 	ui.Text(func() string {
 		current := state.Get()
 		if current.DurationMS <= 0 {
