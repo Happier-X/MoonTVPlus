@@ -12,8 +12,8 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const previewVersion = "0.2.2"
-const previewBuild = 202
+const previewVersion = "0.2.3"
+const previewBuild = 203
 const previewPackage = "com.moontvplus.mygo.preview"
 
 var playbackRates = []float64{1, 1.25, 1.5, 2, 0.75}

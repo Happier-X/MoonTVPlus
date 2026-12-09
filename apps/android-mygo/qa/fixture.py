@@ -35,7 +35,7 @@ def generate_media(directory):
     )
 
 
-def make_handler(directory, reject_media_once):
+def make_handler(directory, reject_media_once, fixture_password=FIXTURE_PASSWORD):
     records, favorites, history = {}, {}, []
     auth = {"mediaRejected": False, "mediaRefreshed": False}
 
@@ -76,7 +76,7 @@ def make_handler(directory, reject_media_once):
             cookie = self.headers.get("Cookie")
 
             if path == "/api/login" and self.command == "POST":
-                if not hmac.compare_digest(str(body.get("password", "")), FIXTURE_PASSWORD):
+                if not hmac.compare_digest(str(body.get("password", "")), fixture_password):
                     self.reply({"error": "验收账号密码错误"}, 401)
                     return
                 auth.update(mediaRejected=False, mediaRefreshed=False)
@@ -187,6 +187,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18787)
     parser.add_argument("--media-401", action="store_true", help="reject protected segments until session refresh")
+    parser.add_argument("--empty-password", action="store_true", help="allow blank password in this loopback fixture")
     parser.add_argument("--cert", help="optional TLS certificate already trusted by the emulator")
     parser.add_argument("--key")
     args = parser.parse_args()
@@ -195,7 +196,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="mygo-fixture-") as folder:
         directory = Path(folder)
         generate_media(directory)
-        with ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(directory, args.media_401)) as server:
+        password = "" if args.empty_password else FIXTURE_PASSWORD
+        handler = make_handler(directory, args.media_401, password)
+        with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
             scheme = "http"
             if args.cert:
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

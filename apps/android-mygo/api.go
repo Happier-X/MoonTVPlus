@@ -97,11 +97,12 @@ func isUnauthorized(err error) bool {
 }
 
 type apiClient struct {
-	base      string
-	http      *http.Client
-	mu        sync.RWMutex
-	token     string
-	refreshMu sync.Mutex
+	base        string
+	http        *http.Client
+	mu          sync.RWMutex
+	token       string
+	refreshMu   sync.Mutex
+	historyTail chan struct{} // reserved on the UI thread
 	// onRenew 在续期拿到新 token 后调用，用来把新会话写回本地存储；可为 nil。
 	onRenew func(string)
 }

@@ -41,9 +41,10 @@ type app struct {
 	notice   *ui.Signal[string]
 	busy     *ui.Signal[bool]
 
-	query    *ui.Signal[string]
-	results  *ui.Signal[[]searchResult]
-	searched *ui.Signal[bool]
+	query           *ui.Signal[string]
+	results         *ui.Signal[[]searchResult]
+	searched        *ui.Signal[bool]
+	historyRevision *ui.Signal[int]
 }
 
 func main() {
@@ -77,19 +78,20 @@ func newApp() *app {
 	}
 
 	a := &app{
-		router:   ui.NewRouter("/"),
-		store:    store,
-		prefs:    saved,
-		api:      newAPIClient(site, token),
-		siteURL:  ui.NewSignal(site),
-		username: ui.NewSignal(saved.Username),
-		password: ui.NewSignal(""),
-		signedIn: ui.NewSignal(token != "" && siteErr == nil),
-		notice:   ui.NewSignal(startNotice),
-		busy:     ui.NewSignal(false),
-		query:    ui.NewSignal(saved.LastQuery),
-		results:  ui.NewSignalFunc[[]searchResult](nil, nil),
-		searched: ui.NewSignal(false),
+		router:          ui.NewRouter("/"),
+		store:           store,
+		prefs:           saved,
+		api:             newAPIClient(site, token),
+		siteURL:         ui.NewSignal(site),
+		username:        ui.NewSignal(saved.Username),
+		password:        ui.NewSignal(""),
+		signedIn:        ui.NewSignal(token != "" && siteErr == nil),
+		notice:          ui.NewSignal(startNotice),
+		busy:            ui.NewSignal(false),
+		query:           ui.NewSignal(saved.LastQuery),
+		results:         ui.NewSignalFunc[[]searchResult](nil, nil),
+		searched:        ui.NewSignal(false),
+		historyRevision: ui.NewSignal(0),
 	}
 	a.bindSession(a.api)
 	return a
@@ -146,12 +148,20 @@ func (a *app) view() {
 			case r.Match("/search"):
 				r.Title("搜索")
 				a.searchPage()
-			case r.Match("/detail/{id}"):
+			case r.Match("/detail/{source}/{id}"):
 				r.Title("详情")
-				a.detailPage(r.Param("id"), r.Query("source"))
-			case r.Match("/play/{id}/{index}"):
+				a.detailPage(r.Param("id"), r.Param("source"))
+			case r.Match("/play/{source}/{id}/{index}"):
 				r.Title("播放")
-				a.playPage(r.Param("id"), r.Query("source"), r.Param("index"), r.Query("position"))
+				source, id, index := r.Param("source"), r.Param("id"), r.Param("index")
+				// Router history keeps hidden pages alive. Unmount the player on departure.
+				page, _, _ := strings.Cut(playPath(source, id, atoi(index), 0), "?")
+				ui.Show(func() bool {
+					location, _, _ := strings.Cut(a.router.Location(), "?")
+					return location == page
+				}, func() {
+					ui.Dynamic(func() { a.playPage(id, source, index, r.Query("position")) })
+				})
 			case r.Match("/direct"):
 				r.Title("直链播放")
 				a.directPage()
@@ -573,14 +583,38 @@ func (a *app) saveProgress(detail *searchResult, index int, current videoState) 
 
 	client := a.api
 	source, id := detail.Source, detail.ID
-	go func() {
+	write := a.historyMutation(client, func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := client.savePlayRecord(ctx, source, id, record); err != nil {
-			// 只记录失败类别与状态，不打印 token。
+		return client.savePlayRecord(ctx, source, id, record)
+	})
+	go func() {
+		if err := write(); err != nil {
 			log.Printf("保存播放进度失败：%v", err)
 		}
 	}()
+}
+
+// Reserve mutations on the UI thread so a late save cannot recreate a deleted record.
+func (a *app) historyMutation(client *apiClient, mutate func() error) func() error {
+	previous := client.historyTail
+	done := make(chan struct{})
+	client.historyTail = done
+	return func() error {
+		if previous != nil {
+			<-previous
+		}
+		defer close(done)
+		err := mutate()
+		if err == nil {
+			a.win.Update(func() {
+				if a.api == client {
+					a.historyRevision.Set(a.historyRevision.Get() + 1)
+				}
+			})
+		}
+		return err
+	}
 }
 
 func (a *app) signIn() {

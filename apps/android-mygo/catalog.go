@@ -168,8 +168,8 @@ func (c *apiClient) setFavorite(ctx context.Context, detail *searchResult, remov
 }
 
 func playPath(source, id string, index int, position int64) string {
-	return fmt.Sprintf("/play/%s/%d?source=%s&position=%d",
-		url.PathEscape(id), index, url.QueryEscape(source), position)
+	return fmt.Sprintf("/play/%s/%s/%d?position=%d",
+		url.PathEscape(source), url.PathEscape(id), index, position)
 }
 
 func (c *apiClient) vodURL(detail *searchResult, index int) string {

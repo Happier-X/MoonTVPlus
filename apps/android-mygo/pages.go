@@ -42,8 +42,12 @@ func (a *app) backButton() {
 	}
 }
 
+func detailPath(source, id string) string {
+	return "/detail/" + url.PathEscape(source) + "/" + url.PathEscape(id)
+}
+
 func (a *app) openDetail(source, id string) {
-	a.router.Push("/detail/" + url.PathEscape(id) + "?source=" + url.QueryEscape(source))
+	a.router.Push(detailPath(source, id))
 }
 
 func (a *app) openPlayback(source, id string, index int, position int64) {
@@ -60,7 +64,7 @@ func (a *app) sourceChoices(detail *searchResult) {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			for _, item := range choices.Get() {
 				ui.Button(item.SourceName).Style(touchStyle).OnClick(func() {
-					a.router.Replace("/detail/" + url.PathEscape(item.ID) + "?source=" + url.QueryEscape(item.Source))
+					a.router.Replace(detailPath(item.Source, item.ID))
 				})
 			}
 		})
@@ -145,23 +149,29 @@ func (a *app) homePage() {
 }
 
 func (a *app) latestPlayback() {
-	entry := ui.NewSignal(libraryEntry{})
-	a.load(func(ctx context.Context, client *apiClient) func() {
-		items, _ := readLibrary(ctx, client, "/api/playrecords")
-		return func() {
-			if len(items) > 0 {
-				entry.Set(items[0])
-			}
-		}
-	})
 	ui.Dynamic(func() {
-		latest := entry.Get()
-		if latest.Index > 0 {
-			ui.Button(fmt.Sprintf("继续观看 · %s · 第 %d 集", latest.Title, latest.Index)).
-				Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
-				a.openPlayback(latest.Source, latest.ID, latest.Index-1, latest.PlayTime)
-			})
+		if a.router.Location() != "/" {
+			return
 		}
+		a.historyRevision.Get()
+		entry := ui.NewSignal(libraryEntry{})
+		a.load(func(ctx context.Context, client *apiClient) func() {
+			items, _ := readLibrary(ctx, client, "/api/playrecords")
+			return func() {
+				if len(items) > 0 {
+					entry.Set(items[0])
+				}
+			}
+		})
+		ui.Dynamic(func() {
+			latest := entry.Get()
+			if latest.Index > 0 {
+				ui.Button(fmt.Sprintf("继续观看 · %s · 第 %d 集", latest.Title, latest.Index)).
+					Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
+					a.openPlayback(latest.Source, latest.ID, latest.Index-1, latest.PlayTime)
+				})
+			}
+		})
 	})
 }
 
@@ -242,8 +252,16 @@ func (a *app) libraryPage(favorite bool) {
 	remove := func(target string) {
 		busy.Set(true)
 		request, cancel := context.WithTimeout(ctx, 20*time.Second)
-		a.runRequest(request, cancel, func(ctx context.Context, client *apiClient) func() {
-			_, err := client.do(ctx, http.MethodDelete, target, nil)
+		client := a.api
+		remove := func() error {
+			_, err := client.do(request, http.MethodDelete, target, nil)
+			return err
+		}
+		if !favorite {
+			remove = a.historyMutation(client, remove)
+		}
+		a.runRequest(request, cancel, func(context.Context, *apiClient) func() {
+			err := remove()
 			return func() {
 				busy.Set(false)
 				problem.Set(humanError(err))
