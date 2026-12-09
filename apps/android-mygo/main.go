@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	// Register the native library whose manifest supplies Android's transport policy.
+	_ "github.com/Happier-X/MoonTVPlus/apps/android-mygo/modules/networkpolicy"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -67,14 +69,11 @@ func newApp() *app {
 		log.Printf("读取登录会话失败：%v", err)
 	}
 
-	// 站点地址按 HTTPS-only 复核：早先版本可能存过 http:// 站点，现在按"未配置"处理，
-	// 但把原文回填到输入框，用户能直接改成 https 后重新登录。
 	site, siteErr := normalizeSiteURL(saved.SiteURL)
 	startNotice := ""
 	if siteErr != nil && strings.TrimSpace(saved.SiteURL) != "" {
 		site = strings.TrimSpace(saved.SiteURL)
 		startNotice = siteErr.Error()
-		log.Printf("已保存的站点地址不符合 HTTPS-only 规则，需要重新填写：%v", siteErr)
 	}
 
 	a := &app{
@@ -190,7 +189,7 @@ func (a *app) accountPage() {
 				})
 			}, func() {
 				ui.Text("登录你的站点").Style(titleStyle)
-				ui.TextInput(a.siteURL).Placeholder("https://你的站点").Autocorrect(false).
+				ui.TextInput(a.siteURL).Placeholder("https:// 或 http:// 站点").Autocorrect(false).
 					Label("站点地址").Style(s.Width(s.Fill), s.MinHeight(48))
 				ui.TextInput(a.username).
 					Placeholder("用户名（站点单密码模式可留空）").
@@ -348,6 +347,7 @@ func (a *app) detailBody(detail *searchResult) {
 					ui.Text(desc)
 				}
 				a.favoriteButton(detail)
+				a.detailExtras(detail)
 				a.sourceChoices(detail)
 				ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
 				for index := range detail.Episodes {
@@ -455,7 +455,7 @@ func (a *app) mountVideo(episode string, position int64, save func(videoState), 
 		ui.Text(problem).Style(dangerStyle)
 		return
 	}
-	player, err := newVideoPlayer(a.win, a.api, episode, position)
+	player, err := newVideoPlayer(a.win, a.api, episode, position, a.prefs)
 	if err != nil {
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
 		ui.Text(err.Error()).Style(mutedStyle)
@@ -492,8 +492,8 @@ func (a *app) mountVideo(episode string, position int64, save func(videoState), 
 		})
 	})
 	ui.Row().Style(rowStyle, s.Justify(s.Center)).Children(func() {
-		ui.Button("−10 秒").Style(touchStyle).OnClick(func() {
-			player.SeekTo(max(0, player.State().PositionMS-10000))
+		ui.Button(fmt.Sprintf("−%d 秒", a.prefs.seekSeconds())).Style(touchStyle).OnClick(func() {
+			player.SeekTo(max(0, player.State().PositionMS-a.prefs.seekSeconds()*1000))
 		})
 		ui.PrimaryButton(func() string {
 			if state.Get().Playing {
@@ -507,10 +507,10 @@ func (a *app) mountVideo(episode string, position int64, save func(videoState), 
 				player.Play()
 			}
 		})
-		ui.Button("+10 秒").Style(touchStyle).OnClick(func() {
+		ui.Button(fmt.Sprintf("+%d 秒", a.prefs.seekSeconds())).Style(touchStyle).OnClick(func() {
 			current := player.State()
 			if current.DurationMS > 0 {
-				player.SeekTo(min(current.DurationMS, current.PositionMS+10000))
+				player.SeekTo(min(current.DurationMS, current.PositionMS+a.prefs.seekSeconds()*1000))
 			}
 		})
 	})
@@ -538,8 +538,8 @@ func (a *app) mountVideo(episode string, position int64, save func(videoState), 
 			player.SetFullscreen(fullscreen.Get())
 		})
 	})
-	rates := []float64{1, 1.25, 1.5, 2, 0.75}
-	rateIndex := ui.NewSignal(0)
+	rates := playbackRates
+	rateIndex := ui.NewSignal(a.prefs.speedIndex())
 	ui.Button(func() string { return fmt.Sprintf("%g×", rates[rateIndex.Get()]) }).
 		Style(touchStyle, s.AlignSelf(s.Start)).
 		Disabled(func() bool { return !state.Get().Ready }).
@@ -720,8 +720,7 @@ func humanError(err error) string {
 		return "站点响应超时，请检查站点地址与网络"
 	case errors.Is(err, errSessionExpired):
 		return "登录会话已过期，请返回首页重新登录"
-	case errors.Is(err, errBaseNotHTTPS), errors.Is(err, errRedirectPlain):
-		// HTTPS-only 的两道防线，直接用中文原文。
+	case errors.Is(err, errRedirectPlain):
 		return err.Error()
 	case isUnauthorized(err):
 		return "站点判定未登录（401），请返回首页重新登录"
@@ -733,8 +732,6 @@ func humanError(err error) string {
 	}
 	return "请求失败：" + truncateRunes(err.Error(), 160)
 }
-
-// 站点地址与播放直链的校验在 urlcheck.go（HTTPS-only，纯函数，带用例）。
 
 func episodeLabel(detail *searchResult, index int) string {
 	if index >= 0 && index < len(detail.EpisodeTitles) {

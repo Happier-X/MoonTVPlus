@@ -22,12 +22,19 @@ import androidx.core.view.WindowInsetsControllerCompat
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import org.json.JSONObject
+import java.io.IOException
 
 @UnstableApi
 private class MoonPlayer(context: Context, private val id: Long, args: JSONObject) {
     private val site = args.optString("site").toHttpUrlOrNull()
+    private val secureMedia = args.getString("source").toHttpUrlOrNull()?.isHttps == true
     private val token = args.optString("token")
-    private val http = OkHttpClient.Builder().addNetworkInterceptor { chain ->
+    private val http = OkHttpClient.Builder().addInterceptor { chain ->
+        if (secureMedia && !chain.request().url.isHttps) {
+            throw IOException("HTTPS playback requires HTTPS media segments")
+        }
+        chain.proceed(chain.request())
+    }.addNetworkInterceptor { chain ->
         val request = chain.request()
         val target = request.url
         val headers = request.newBuilder().removeHeader("Authorization").removeHeader("Cookie")
@@ -37,11 +44,17 @@ private class MoonPlayer(context: Context, private val id: Long, args: JSONObjec
         }
         chain.proceed(headers.build())
     }.followSslRedirects(false).build()
+    private val introMs = args.optLong("introMs").coerceAtLeast(0)
+    private val outroMs = args.optLong("outroMs").coerceAtLeast(0)
+    private var introHandled = false
+    private var outroHandled = false
     val player = ExoPlayer.Builder(context)
+        .setSeekBackIncrementMs(args.optLong("seekMs", 10000))
+        .setSeekForwardIncrementMs(args.optLong("seekMs", 10000))
         .setMediaSourceFactory(DefaultMediaSourceFactory(OkHttpDataSource.Factory(http)))
         .build()
     val view = PlayerView(context).apply {
-        useController = false
+        useController = true
         player = this@MoonPlayer.player
     }
     private var ready = false
@@ -50,6 +63,7 @@ private class MoonPlayer(context: Context, private val id: Long, args: JSONObjec
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
+            skipBoundaries()
             send()
             handler.postDelayed(this, 500)
         }
@@ -65,7 +79,9 @@ private class MoonPlayer(context: Context, private val id: Long, args: JSONObjec
             override fun onPlayerError(failure: PlaybackException) {
                 unauthorized = generateSequence(failure.cause) { it.cause }
                     .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
-                    .any { it.responseCode == 401 }
+                    .any { it.responseCode == 401 && it.dataSpec.uri.toString().toHttpUrlOrNull()?.let { url ->
+                        site != null && url.scheme == site.scheme && url.host == site.host && url.port == site.port
+                    } == true }
                 error = if (unauthorized) "播放会话已失效" else failure.errorCodeName
                 send()
             }
@@ -73,9 +89,27 @@ private class MoonPlayer(context: Context, private val id: Long, args: JSONObjec
         val item = MediaItem.Builder().setUri(args.getString("source"))
         if (args.optBoolean("hls")) item.setMimeType(MimeTypes.APPLICATION_M3U8)
         player.setMediaItem(item.build(), args.optLong("positionMs").coerceAtLeast(0))
+        player.playbackParameters = PlaybackParameters(args.optDouble("rate", 1.0).toFloat())
         player.playWhenReady = true
         player.prepare()
         handler.post(ticker)
+    }
+
+    private fun skipBoundaries() {
+        val duration = player.duration
+        if (!player.isPlaying || player.isCurrentMediaItemLive || duration <= 0) return
+        val position = player.currentPosition
+        if (!introHandled) {
+            introHandled = true
+            if (introMs in 1 until duration && position < introMs) {
+                player.seekTo(introMs)
+                return
+            }
+        }
+        if (!outroHandled && outroMs in 1 until duration && position >= duration - outroMs) {
+            outroHandled = true
+            player.seekTo(duration)
+        }
     }
 
     fun send() {

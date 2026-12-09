@@ -344,7 +344,7 @@ func (a *app) directPage() {
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		ui.Text("直链播放").Style(titleStyle)
-		ui.TextInput(address).Placeholder("https://…").Autocorrect(false).
+		ui.TextInput(address).Placeholder("https:// 或 http:// 视频地址").Autocorrect(false).
 			Label("视频地址").Style(s.Width(s.Fill), s.MinHeight(48))
 		ui.PrimaryButton("播放").Style(primaryStyle).OnClick(func() {
 			playing.Set(strings.TrimSpace(address.Get()))

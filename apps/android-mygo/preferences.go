@@ -47,7 +47,9 @@ func (a *app) settingsPage() {
 			ui.Button(func() string { return settingLabel("首页继续观看", continueWatching.Get()) }).
 				Style(touchStyle).OnClick(func() { continueWatching.Set(!continueWatching.Get()); save() })
 			a.cloudPreferences(exact, aggregate, continueWatching, save)
-			ui.Text("MoonTVPlus MyGo 0.2.1 · 预览包").Style(mutedStyle)
+			a.playbackPreferences()
+			ui.Text("MoonTVPlus MyGo " + previewVersion + " · 预览包").Style(mutedStyle)
+			a.updateCheck()
 			ui.Text(problem).Style(dangerStyle)
 		})
 	})

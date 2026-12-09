@@ -31,6 +31,10 @@ type settings struct {
 	ExactSearch     bool   `json:"exact_search"`
 	AggregateSearch bool   `json:"aggregate_search"`
 	HideContinue    bool   `json:"hide_continue"`
+	PlaybackSpeed   int    `json:"playback_speed"`
+	SeekSeconds     int64  `json:"seek_seconds"`
+	IntroSeconds    int64  `json:"intro_seconds"`
+	OutroSeconds    int64  `json:"outro_seconds"`
 }
 
 // sessionStore 是会话存储的平台边界：换 Keychain / keystore / 加密文件只改实现。

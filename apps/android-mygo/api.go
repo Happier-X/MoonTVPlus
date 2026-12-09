@@ -27,13 +27,12 @@ import (
 )
 
 const (
-	appUserAgent = "MoonTVPlus APP/MyGo-0.2 (Android; preview)"
+	appUserAgent = "MoonTVPlus APP/MyGo-0.2.2 (Android; preview)"
 	maxAPIRead   = 8 << 20 // 8 MiB，防止异常响应占满内存
 )
 
 var (
-	errBaseNotHTTPS  = errors.New("站点地址不是 HTTPS：预览版只支持 https:// 站点，不会发出请求（见 ACCEPTANCE.md）")
-	errRedirectPlain = errors.New("站点把请求重定向到了非 HTTPS 地址，预览版拒绝跟随")
+	errRedirectPlain = errors.New("站点尝试从 HTTPS 重定向到明文 HTTP")
 )
 
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
@@ -50,6 +49,7 @@ type searchResult struct {
 	SourceName    string   `json:"source_name"`
 	Episodes      []string `json:"episodes"`
 	EpisodeTitles []string `json:"episodes_titles"`
+	DoubanID      int64    `json:"douban_id"`
 	ProxyMode     bool     `json:"proxyMode"`
 }
 
@@ -110,40 +110,37 @@ func newAPIClient(base, token string) *apiClient {
 	return &apiClient{
 		base:  strings.TrimRight(strings.TrimSpace(base), "/"),
 		token: token,
-		http:  newHTTPSClient(),
+		http:  newSiteHTTPClient(),
 	}
 }
 
-// newHTTPSClient 建一个只走 HTTPS 的客户端：站点 302 到 http 时直接失败，
-// 避免把 Bearer token / auth cookie 发到明文链路（HTTPS-only 的防线之一）。
-func newHTTPSClient() *http.Client {
+func newSiteHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" {
+			previous := via[len(via)-1].URL
+			if previous.Scheme == "https" && req.URL.Scheme == "http" {
 				return errRedirectPlain
 			}
-			origin := via[0].URL
-			if !strings.EqualFold(origin.Host, req.URL.Host) {
+			if !webScheme(req.URL.Scheme) || req.URL.User != nil || len(via) >= 10 {
+				return errors.New("站点重定向地址无效")
+			}
+			if !sameOrigin(via[0].URL, req.URL) {
 				req.Header.Del("Authorization")
 				req.Header.Del("Cookie")
-			}
-			if len(via) >= 10 {
-				return errors.New("重定向次数过多")
+				if via[0].Method != http.MethodGet && via[0].Method != http.MethodHead {
+					return errors.New("站点认证或写入请求重定向到了不同来源")
+				}
 			}
 			return nil
 		},
 	}
 }
 
-// checkBase 在发请求前再确认一次站点地址，是与 normalizeSiteURL 对称的防线：
-// 即使调用方绕过了地址规整，http 站点也不会收到任何请求。
 func (c *apiClient) checkBase() error {
-	if c.base == "" {
-		return errors.New("还没有配置站点地址")
-	}
-	if !strings.HasPrefix(strings.ToLower(c.base), "https://") {
-		return errBaseNotHTTPS
+	base, err := url.Parse(c.base)
+	if err != nil || base.Hostname() == "" || base.User != nil || !webScheme(base.Scheme) {
+		return errors.New("请配置有效的 HTTP 或 HTTPS 站点")
 	}
 	return nil
 }

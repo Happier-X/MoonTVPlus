@@ -46,7 +46,7 @@ type pluginPlayer struct {
 
 const playerPlugin = "moonplayer"
 
-func newVideoPlayer(win *mygo.Window, client *apiClient, source string, position int64) (videoPlayer, error) {
+func newVideoPlayer(win *mygo.Window, client *apiClient, source string, position int64, prefs settings) (videoPlayer, error) {
 	if win == nil {
 		return nil, errors.New("窗口尚未就绪")
 	}
@@ -59,6 +59,8 @@ func newVideoPlayer(win *mygo.Window, client *apiClient, source string, position
 	view, err := mygo.NewPluginView(win, playerPlugin, map[string]any{
 		"source": source, "positionMs": max(0, position) * 1000, "hls": hls,
 		"site": client.base, "token": client.currentToken(),
+		"rate": playbackRates[prefs.speedIndex()], "seekMs": prefs.seekSeconds() * 1000,
+		"introMs": prefs.IntroSeconds * 1000, "outroMs": prefs.OutroSeconds * 1000,
 	})
 	if err != nil {
 		return nil, err

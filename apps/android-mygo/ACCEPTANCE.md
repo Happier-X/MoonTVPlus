@@ -1,3 +1,5 @@
+> 本页是早期预览验收记录。0.2.2 使用 [回环验收步骤](qa/README.md) 和 [功能状态表](README.md)。
+
 # MoonTVPlus · MyGo 预览客户端 首轮验收说明（ACCEPTANCE）
 
 适用范围：`apps/android-mygo` 的首轮预览候选（源码提交 `6f73cf3` + 本文件所在提交）。
