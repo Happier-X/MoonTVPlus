@@ -26,13 +26,13 @@ var explicitScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*:`)
 // 提示文案集中在这里，方便验收时逐字核对界面文本。
 const (
 	noticeSiteURLMissing  = "请先填写站点地址"
-	noticeSiteURLHTTP     = "预览版只支持 HTTPS 站点：请把地址改成 https:// 开头，或先为站点启用 HTTPS。http:// 地址不会被自动改写，也不会发出任何请求。"
-	noticeSiteURLScheme   = "预览版只支持 HTTPS 站点：站点地址必须是 https:// 开头（当前填写的是其它协议）。"
+	noticeSiteURLHTTP     = "站点地址必须以 https:// 开头，请先确认你的站点已启用 HTTPS。"
+	noticeSiteURLScheme   = "请输入以 https:// 开头的站点地址。"
 	noticeSiteURLInvalid  = "站点地址无效：请填写完整域名，例如 https://tv.example.com"
 	noticeSiteURLUserInfo = "站点地址不要带用户名或密码：请只填站点根地址，账号在下面的用户名/密码里填。"
 
 	noticePlayMissing = "这一集没有播放地址"
-	noticePlayHTTP    = "预览版只支持 HTTPS 播放地址：该分集返回的是 http:// 直链，请站点启用 HTTPS 或改用 https 片源。首版不会尝试播放，也不会把地址降级成 http。"
+	noticePlayHTTP    = "该分集返回了 HTTP 播放地址，请改用 HTTPS 片源。"
 	noticePlayScheme  = "该分集的播放地址既不是 https:// 直链，也不是首版支持的格式（例如站内相对地址）。"
 )
 
