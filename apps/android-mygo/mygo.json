@@ -10,6 +10,7 @@
     "identifier": "com.moontvplus.phone",
     "versionCode": 57,
     "minSdk": 26,
+    "permissions": ["android.permission.REQUEST_INSTALL_PACKAGES"],
     "abis": ["arm64", "amd64"]
   }
 }

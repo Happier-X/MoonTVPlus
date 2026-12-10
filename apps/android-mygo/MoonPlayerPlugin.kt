@@ -230,6 +230,10 @@ class MoonPlayerPlugin : MyGoPlugin {
 
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         when (method) {
+            "releaseUpdateDevice", "releaseUpdateValidate", "releaseUpdateInstall" -> {
+                callMoonUpdate(method, args, reply)
+                return
+            }
             "calendarWeekday" -> {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
                 return

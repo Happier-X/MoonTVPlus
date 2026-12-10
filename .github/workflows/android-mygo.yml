@@ -82,6 +82,12 @@ jobs:
           "$tools/apksigner" verify --verbose --print-certs "dist/$name" | tee dist/APK-SIGNATURE.txt
           grep -Fx 'Signer #1 certificate SHA-256 digest: 31cd64c73b826f4cd7be5f9dcec12f9e331aadb4f94841626430d8010b2e7e8d' dist/APK-SIGNATURE.txt
           (cd dist && sha256sum -- "$name" | tee SHA256SUMS)
+          size=$(stat -c %s "dist/$name")
+          sha256=$(cut -d ' ' -f 1 dist/SHA256SUMS)
+          prefix_sha256=$(head -c 262144 "dist/$name" | sha256sum | cut -d ' ' -f 1)
+          jq -n --arg Version "$version" --argjson VersionCode "$version_code" \
+            --argjson Size "$size" --arg SHA256 "$sha256" --arg PrefixSHA256 "$prefix_sha256" \
+            '{ $Version, $VersionCode, $Size, $SHA256, $PrefixSHA256 }' > "dist/$name.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MoonTVPlus-MyGo-Release-APK

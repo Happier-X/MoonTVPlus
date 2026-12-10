@@ -35,6 +35,7 @@ type app struct {
 	router         *ui.Router
 	store          sessionStore
 	api            *apiClient
+	update         releaseUpdateUI
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
@@ -94,6 +95,7 @@ func newApp() *app {
 
 	a := &app{
 		router:     ui.NewRouter("/"),
+		update:     newReleaseUpdateUI(),
 		fullscreen: ui.NewSignal(false),
 		store:      store,
 		api:        newAPIClient(site, token),
@@ -241,6 +243,9 @@ func (a *app) accountPage() {
 				})
 			})
 
+			if runtime.GOOS == "android" && previewLANHTTP != "1" {
+				a.releaseUpdateControls()
+			}
 			a.noticeLine()
 			ui.Show(a.busy, func() {
 				ui.Text("请求中…").Style(mutedStyle)
