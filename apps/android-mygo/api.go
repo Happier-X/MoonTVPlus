@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -68,16 +69,16 @@ type loginResult struct {
 // playRecord 是 PlayRecord 的首版子集，字段来源 src/lib/types.ts:4-22；
 // key 由 source + "+" + id 组成，来源 src/lib/db.client.ts:657-659。
 type playRecord struct {
-	Title         string `json:"title"`
-	SourceName    string `json:"source_name"`
-	Cover         string `json:"cover"`
-	Year          string `json:"year"`
-	Index         int    `json:"index"`
-	TotalEpisodes int    `json:"total_episodes"`
-	PlayTime      int64  `json:"play_time"`
-	TotalTime     int64  `json:"total_time"`
-	SaveTime      int64  `json:"save_time"`
-	SearchTitle   string `json:"search_title"`
+	Title         string  `json:"title"`
+	SourceName    string  `json:"source_name"`
+	Cover         string  `json:"cover"`
+	Year          string  `json:"year"`
+	Index         int     `json:"index"`
+	TotalEpisodes int     `json:"total_episodes"`
+	PlayTime      float64 `json:"play_time"`
+	TotalTime     float64 `json:"total_time"`
+	SaveTime      int64   `json:"save_time"`
+	SearchTitle   string  `json:"search_title"`
 }
 
 type apiError struct {
@@ -94,6 +95,10 @@ var errSessionExpired = errors.New("登录会话已过期，请重新登录")
 func isUnauthorized(err error) bool {
 	var target *apiError
 	return errors.As(err, &target) && target.Status == http.StatusUnauthorized
+}
+
+func isSessionFailure(err error) bool {
+	return errors.Is(err, errSessionExpired) || isUnauthorized(err)
 }
 
 type apiClient struct {
@@ -122,6 +127,20 @@ func (c *apiClient) queueHistoryMutation(mutate func() error) func() error {
 		}
 		return mutate()
 	}
+}
+
+func (c *apiClient) waitHistoryMutations(ctx context.Context) error {
+	c.historyMu.Lock()
+	tail := c.historyTail
+	c.historyMu.Unlock()
+	if tail != nil {
+		select {
+		case <-tail:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 func newAPIClient(base, token string) *apiClient {
@@ -208,6 +227,9 @@ func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, e
 // detail 取详情；fresh 为真时走播放页专用的 /api/source-detail 并带 fresh=1，
 // 与网页一致，通过 fresh 参数绕过分集缓存。
 func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (searchResult, error) {
+	if source == "directplay" {
+		return directPlaybackDetail(id)
+	}
 	path := "/api/detail?source=" + url.QueryEscape(source) + "&id=" + url.QueryEscape(id)
 	if fresh {
 		path = "/api/source-detail?source=" + url.QueryEscape(source) +
@@ -227,12 +249,37 @@ func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (
 	return out, nil
 }
 
+// Web history stores a direct link as a Base58-encoded URL in the record ID.
+func directPlaybackDetail(id string) (searchResult, error) {
+	const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+	const maxEncodedURL = 16 * 1024
+	if id == "" || len(id) > maxEncodedURL {
+		return searchResult{}, errors.New("直链地址格式无效")
+	}
+	var decoded, digit big.Int
+	base := big.NewInt(58)
+	for _, char := range id {
+		index := strings.IndexRune(alphabet, char)
+		if index < 0 {
+			return searchResult{}, errors.New("直链地址格式无效")
+		}
+		decoded.Mul(&decoded, base)
+		decoded.Add(&decoded, digit.SetInt64(int64(index)))
+	}
+	// URL strings cannot start with a NUL byte (encoded as a leading 1).
+	address := string(decoded.Bytes())
+	if strings.HasPrefix(id, "1") || !isAllowedPlaybackURL(address) {
+		return searchResult{}, errors.New("直链地址不符合播放要求")
+	}
+	return searchResult{ID: id, Source: "directplay", SourceName: "直链", Title: "直链播放", Episodes: []string{address}}, nil
+}
+
 func (c *apiClient) savePlayRecord(ctx context.Context, source, id string, record playRecord) error {
 	body := map[string]any{
 		"key":    source + "+" + id,
 		"record": record,
 	}
-	_, err := c.do(ctx, http.MethodPost, "/api/playrecords", body)
+	_, err := c.do(ctx, http.MethodPost, playRecordsPath, body)
 	return err
 }
 

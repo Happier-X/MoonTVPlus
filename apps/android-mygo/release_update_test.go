@@ -96,6 +96,27 @@ func TestCheckReleaseSources(t *testing.T) {
 	}
 }
 
+func TestUpdateLooksPastInstalledRelease(t *testing.T) {
+	client := &http.Client{Transport: updateRoundTrip(func(req *http.Request) (*http.Response, error) {
+		version, build := "1.9.47", 59
+		page := req.URL.Query().Get("page")
+		if page == "1" {
+			version, build = "1.9.46", 58
+		}
+		body := fmt.Sprintf(`[{"tag_name":"client-v%s","draft":false,"prerelease":false,"body":"versionCode %d","assets":[{"name":"moontvplus-phone-%s-release-signed.apk","size":33667257,"digest":"sha256:%s"}]}]`,
+			version, build, version, updateTestHash)
+		res := updateResponse(http.StatusOK, body)
+		if page == "1" {
+			res.Header.Set("Link", `<https://api.github.com/repositories/123/releases?page=2>; rel="next"`)
+		}
+		return res, nil
+	})}
+	got, err := githubAPIUpdate(t.Context(), client, 58)
+	if err != nil || got.VersionCode != 59 {
+		t.Fatalf("unexpected update: %+v, %v", got, err)
+	}
+}
+
 func TestWebsiteDownloadChecksFullDigest(t *testing.T) {
 	apk := bytes.Repeat([]byte{'a'}, probeBytes+1)
 	m := releaseManifest{Version: "1.9.46", VersionCode: 58, Size: int64(len(apk)), SHA256: fmt.Sprintf("%x", sha256.Sum256(apk)), fromWebsite: true}

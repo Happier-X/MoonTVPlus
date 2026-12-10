@@ -198,36 +198,69 @@ func (a *app) recommendationSection(category browseCategory) {
 }
 
 func (a *app) continueRow() {
-	entries := ui.NewSignalFunc[[]libraryEntry](nil, nil)
+	reload := ui.NewSignal(0)
+	result := ui.NewSignal[*pageResult[libraryEntry]](nil)
 	ui.Dynamic(func() {
+		reload.Get()
 		a.historyRevision.Get()
+		result.Set(nil)
 		a.load(func(ctx context.Context, client *apiClient) func() {
-			values, err := readLibrary(ctx, client, "/api/playrecords")
-			return func() {
-				if err == nil {
-					entries.Set(values[:min(len(values), 3)])
-				}
-			}
+			items, err := readLibrary(ctx, client, playRecordsPath)
+			return func() { result.Set(&pageResult[libraryEntry]{items, err}) }
 		})
 	})
-	ui.Dynamic(func() {
-		items := entries.Get()
-		if len(items) == 0 {
-			return
-		}
+	a.continueSection(result, func() { reload.Set(reload.Get() + 1) })
+}
+
+func (a *app) continueSection(result *ui.Signal[*pageResult[libraryEntry]], retry func()) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("继续观看").Style(titleStyle)
+			ui.Text("继续观看").Style(titleStyle, s.Grow(1), s.MinWidth(0))
 			ui.Button("观看历史").Style(touchStyle).OnClick(func() { a.router.Push("/history") })
 		})
-		for _, entry := range items {
-			a.mediaRow(entry.Title, fmt.Sprintf("第 %d 集 · %s", entry.Index, clock(entry.PlayTime*1000)), entry.Cover, func() {
-				a.openPlayback(entry.Source, entry.ID, max(0, entry.Index-1), entry.PlayTime)
-			})
-			if entry.TotalTime > 0 {
-				ui.ProgressBar(min(1, float64(entry.PlayTime)/float64(entry.TotalTime))).Style(s.Width(s.Fill))
+		ui.Dynamic(func() {
+			data := result.Get()
+			switch {
+			case data == nil:
+				ui.Text("正在读取观看记录…").Style(mutedStyle)
+			case data.err != nil:
+				ui.Text("观看记录加载失败 · " + humanError(data.err)).Style(dangerStyle)
+				if isSessionFailure(data.err) {
+					ui.Button("前往账号").Style(touchStyle, s.AlignSelf(s.Start)).OnClick(func() { a.router.Push("/account") })
+				} else {
+					ui.Button("重试").Style(touchStyle, s.AlignSelf(s.Start)).OnClick(retry)
+				}
+			case len(data.items) == 0:
+				ui.Text("暂无观看记录").Style(mutedStyle)
+			default:
+				a.continueCards(data.items)
 			}
+		})
+	})
+}
+
+func (a *app) continueCards(items []libraryEntry) {
+	const recentLimit = 10
+	ui.Row().Role(ui.RoleScroll).Style(rowStyle, s.Overflow(s.ScrollX), s.Align(s.Start)).Children(func() {
+		for _, entry := range items[:min(recentLimit, len(items))] {
+			ui.Column().Style(s.Width(180), s.Shrink(0), s.Gap(4)).Children(func() {
+				mediaPosterCard(entry.Title, entry.watchLabel(), entry.Cover, 3.0/2.0, func() {
+					a.openHistoryEntry(entry)
+				})
+				if entry.TotalTime > 0 {
+					ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
+				}
+			})
 		}
 	})
+}
+
+func (a *app) openHistoryEntry(entry libraryEntry) {
+	if entry.Index <= 0 && entry.Source != "directplay" {
+		a.openDetail(entry.Source, entry.ID)
+		return
+	}
+	a.openPlayback(entry.Source, entry.ID, max(0, entry.Index-1), entry.resumeSeconds())
 }
 
 func (a *app) homeNav() {
@@ -351,7 +384,7 @@ func (a *app) animeCatalog() {
 }
 
 func (a *app) libraryPage(favorite bool) {
-	path, title := "/api/playrecords", "观看历史"
+	path, title := playRecordsPath, "观看历史"
 	if favorite {
 		path, title = "/api/favorites", "我的收藏"
 	}
@@ -365,6 +398,9 @@ func (a *app) libraryPage(favorite bool) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Dynamic(func() {
 					reload.Get()
+					if !favorite {
+						a.historyRevision.Get()
+					}
 					listPage(a, func(ctx context.Context, client *apiClient) ([]libraryEntry, error) {
 						return readLibrary(ctx, client, path)
 					}, func() { reload.Set(reload.Get() + 1) }, func(entries []libraryEntry) {
@@ -376,18 +412,21 @@ func (a *app) libraryPage(favorite bool) {
 						for _, entry := range entries {
 							ui.Column().Style(sectionStyle).Children(func() {
 								meta := entry.SourceName
-								if !favorite && entry.Index > 0 {
-									meta += fmt.Sprintf(" · 第 %d 集 · %s", entry.Index, clock(entry.PlayTime*1000))
+								if !favorite {
+									meta = entry.watchLabel()
+									if entry.SourceName != "" {
+										meta = entry.SourceName + " · " + meta
+									}
 								}
 								a.mediaRow(entry.Title, meta, entry.Cover, func() {
-									if favorite || entry.Index <= 0 {
+									if favorite {
 										a.openDetail(entry.Source, entry.ID)
 									} else {
-										a.openPlayback(entry.Source, entry.ID, entry.Index-1, entry.PlayTime)
+										a.openHistoryEntry(entry)
 									}
 								})
 								if !favorite && entry.TotalTime > 0 {
-									ui.ProgressBar(min(1, max(0, float64(entry.PlayTime)/float64(entry.TotalTime)))).Style(s.Width(s.Fill))
+									ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
 								}
 								a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
 							})
@@ -411,9 +450,13 @@ func (a *app) removeLibraryEntries(label, message string, keys []string, path st
 		ui.AlertButton{Label: label, Destructive: true, OnClick: func() {
 			busy.Set(true)
 			problem.Set("")
-			request, cancel := context.WithTimeout(ctx, 15*time.Second)
 			client := a.api
 			remove := func() error {
+				request, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				if client.currentToken() == "" {
+					return errSessionExpired
+				}
 				deletePath := path
 				var body any = map[string][]string{"keys": keys}
 				if len(keys) == 1 {
@@ -423,24 +466,32 @@ func (a *app) removeLibraryEntries(label, message string, keys []string, path st
 				_, err := client.do(request, http.MethodDelete, deletePath, body)
 				return err
 			}
-			history := path == "/api/playrecords"
+			history := path == playRecordsPath
 			if history {
 				remove = client.queueHistoryMutation(remove)
 			}
-			a.runRequest(request, cancel, func(context.Context, *apiClient) func() {
+			go func() {
 				err := remove()
-				return func() {
+				a.win.Update(func() {
+					if a.api != client {
+						return
+					}
+					if history && err == nil {
+						a.historyRevision.Set(a.historyRevision.Get() + 1)
+					}
+					if ctx.Err() != nil {
+						return
+					}
 					busy.Set(false)
 					if err == nil {
-						if history {
-							a.historyRevision.Set(a.historyRevision.Get() + 1)
+						if !history {
+							reload.Set(reload.Get() + 1)
 						}
-						reload.Set(reload.Get() + 1)
 						return
 					}
 					problem.Set(humanError(err))
-				}
-			})
+				})
+			}()
 		}})
 	ui.Show(func() bool { return problem.Get() != "" }, func() { ui.Text(problem).Style(dangerStyle) })
 }

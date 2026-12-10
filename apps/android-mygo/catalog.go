@@ -137,17 +137,51 @@ type libraryEntry struct {
 	Origin string `json:"origin"`
 }
 
+const playRecordsPath = "/api/playrecords"
+
+func (entry libraryEntry) resumeSeconds() int64 {
+	seconds := max(0, entry.PlayTime)
+	if entry.TotalTime > 0 {
+		seconds = min(seconds, entry.TotalTime)
+	}
+	return int64(seconds)
+}
+
+func (entry libraryEntry) watchProgress() float64 {
+	if entry.TotalTime <= 0 {
+		return 0
+	}
+	return min(1, max(0, entry.PlayTime/entry.TotalTime))
+}
+
+func (entry libraryEntry) watchLabel() string {
+	position := clock(entry.resumeSeconds() * 1000)
+	if entry.Index <= 0 {
+		return position
+	}
+	episode := fmt.Sprintf("第 %d 集", entry.Index)
+	if entry.TotalEpisodes >= entry.Index {
+		episode += fmt.Sprintf(" / %d 集", entry.TotalEpisodes)
+	}
+	return episode + " · " + position
+}
+
 func readLibrary(ctx context.Context, client *apiClient, path string) ([]libraryEntry, error) {
-	records, err := requestJSON[map[string]libraryEntry](ctx, client, path)
+	if path == playRecordsPath {
+		if err := client.waitHistoryMutations(ctx); err != nil {
+			return nil, err
+		}
+	}
+	records, err := requestJSON[map[string]*libraryEntry](ctx, client, path)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]libraryEntry, 0, len(records))
 	for key, entry := range records {
 		source, id, ok := strings.Cut(key, "+")
-		if ok && source != "" && id != "" && entry.Origin != "live" {
+		if ok && source != "" && id != "" && entry != nil && entry.Origin != "live" {
 			entry.Source, entry.ID = source, id
-			entries = append(entries, entry)
+			entries = append(entries, *entry)
 		}
 	}
 	slices.SortFunc(entries, func(a, b libraryEntry) int {
@@ -180,7 +214,7 @@ func (c *apiClient) setFavorite(ctx context.Context, detail *searchResult, remov
 	body := map[string]any{
 		"key": key,
 		"favorite": map[string]any{
-			"title": detail.Title, "source_name": detail.SourceName, "year": detail.Year,
+			"title": detail.Title, "source_name": firstNonempty(detail.SourceName, detail.Source), "year": detail.Year,
 			"cover": detail.Poster, "total_episodes": len(detail.Episodes),
 			"save_time": time.Now().UnixMilli(), "search_title": detail.Title,
 			"vod_remarks": detail.Remarks,
@@ -202,7 +236,7 @@ func (c *apiClient) vodURL(detail *searchResult, index int) string {
 	if err != nil || siteErr != nil || raw == "" {
 		return raw
 	}
-	if !parsed.IsAbs() && parsed.Host == "" {
+	if !parsed.IsAbs() {
 		parsed = site.ResolveReference(parsed)
 		raw = parsed.String()
 	}

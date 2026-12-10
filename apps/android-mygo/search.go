@@ -52,6 +52,7 @@ func (c *apiClient) streamSearch(ctx context.Context, query string, onSource fun
 func readSearchStream(body io.Reader, onSource func([]searchResult)) error {
 	scanner := bufio.NewScanner(io.LimitReader(body, maxAPIRead))
 	scanner.Buffer(make([]byte, 32<<10), 2<<20)
+	succeeded, failed := false, false
 	for scanner.Scan() {
 		payload, ok := strings.CutPrefix(scanner.Text(), "data:")
 		if !ok {
@@ -66,10 +67,16 @@ func readSearchStream(body io.Reader, onSource func([]searchResult)) error {
 		}
 		switch event.Type {
 		case "source_result":
+			succeeded = true
 			if len(event.Results) > 0 {
 				onSource(event.Results)
 			}
+		case "source_error":
+			failed = true
 		case "complete":
+			if failed && !succeeded {
+				return errors.New("所有片源搜索失败，请稍后重试")
+			}
 			return nil
 		}
 	}

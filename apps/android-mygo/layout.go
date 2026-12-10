@@ -29,10 +29,14 @@ func mediaGrid[T any](items []T, card func(T)) {
 }
 
 func posterCard(title, meta, poster string, open func()) {
+	mediaPosterCard(title, meta, poster, 2.0/3.0, open)
+}
+
+func mediaPosterCard(title, meta, poster string, aspectRatio float64, open func()) {
 	ui.ButtonBase().Label(title).Style(s.Width(s.Fill), s.Radius(8)).
 		OnClick(open).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			ui.Box().Style(s.Width(s.Fill), s.AspectRatio(2.0/3.0), s.Radius(8), s.Background(s.Palette.Border)).Children(func() {
+			ui.Box().Style(s.Width(s.Fill), s.AspectRatio(aspectRatio), s.Radius(8), s.Background(s.Palette.Border)).Children(func() {
 				if isAllowedPlaybackURL(poster) {
 					netimage.Image(poster, netimage.Options{MaxSide: 360}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(8))
 				}

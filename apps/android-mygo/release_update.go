@@ -287,6 +287,7 @@ func githubAPIUpdate(ctx context.Context, client *http.Client, installed int64) 
 	// Repository-wide Latest can be a server release or an older client.
 	// Look further when a page contains no usable Android release. Build the
 	// next URL locally so the Link header cannot change the request host.
+	var best releaseManifest
 	for page := 1; page <= 4; page++ {
 		address := fmt.Sprintf("%s?per_page=20&page=%d", releaseAPI, page)
 		data, _, headers, err := releaseMetadataWithHeaders(ctx, client, address, 4<<20)
@@ -297,7 +298,6 @@ func githubAPIUpdate(ctx context.Context, client *http.Client, installed int64) 
 		if json.Unmarshal(data, &releases) != nil {
 			return releaseManifest{}, errUpdateManifest
 		}
-		var best releaseManifest
 		for _, release := range releases {
 			m, err := apiReleaseManifest(ctx, client, release, best.VersionCode)
 			if err != nil {
@@ -307,12 +307,15 @@ func githubAPIUpdate(ctx context.Context, client *http.Client, installed int64) 
 				best = m
 			}
 		}
-		if best.VersionCode >= installed {
+		if best.VersionCode > installed {
 			return newerRelease(best, installed)
 		}
 		if !strings.Contains(strings.Join(headers.Values("Link"), ","), `rel="next"`) {
 			return newerRelease(best, installed)
 		}
+	}
+	if best.VersionCode == installed {
+		return newerRelease(best, installed)
 	}
 	return releaseManifest{}, errUpdateManifest
 }
