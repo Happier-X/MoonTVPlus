@@ -74,7 +74,7 @@ func calendarWeekday(ctx context.Context) (time.Weekday, error) {
 		return time.Now().Weekday(), nil
 	}
 	var weekday time.Weekday
-	if err := mygo.Native("moonplayer").Call(ctx, "calendarWeekday", nil, &weekday); err != nil {
+	if err := mygo.Native(moonAndroidPlugin).Call(ctx, "calendarWeekday", nil, &weekday); err != nil {
 		return 0, err
 	}
 	if weekday < time.Sunday || weekday > time.Saturday {

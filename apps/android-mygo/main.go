@@ -32,6 +32,7 @@ type app struct {
 	win            *mygo.Window
 	fullscreen     *ui.Signal[bool]
 	exitFullscreen func()
+	fullscreenCall <-chan struct{}
 	overlay        *ui.Signal[bool]
 	router         *ui.Router
 	store          sessionStore
@@ -601,104 +602,6 @@ func (a *app) playVideo(episode string, live bool) {
 	a.playVideoWithSettings(episode, 0, prefs, live, nil, func(videoState) {})
 }
 
-func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), save func(videoState)) {
-	episode = strings.TrimSpace(episode)
-	if problem := playbackURLProblem(episode); problem != "" {
-		ui.Text(problem).Style(dangerStyle)
-		return
-	}
-	state := ui.NewSignal(videoState{})
-	token := a.api.currentToken()
-	var setFullscreen func(bool)
-	player, err := newVideoPlayer(a.win, a.api, token, episode, position, prefs, live, openPicker != nil, func(current videoState) {
-		state.Set(current)
-		save(current)
-	}, func(action string) {
-		switch action {
-		case "fullscreen":
-			setFullscreen(!a.fullscreen.Get())
-		case "episodes":
-			if openPicker != nil {
-				setFullscreen(false)
-				openPicker()
-			}
-		}
-	})
-	if err != nil {
-		ui.Text("内嵌播放不可用").Style(dangerStyle)
-		return
-	}
-	lifetime, cancelPlayback := context.WithCancel(context.Background())
-	retrying := ui.NewSignal(false)
-	retryProblem := ui.NewSignal("")
-	retry := func() {
-		retryProblem.Set("")
-		if !player.state.Unauthorized {
-			player.call("retry", nil)
-			return
-		}
-		retrying.Set(true)
-		ctx, cancel := context.WithTimeout(lifetime, 15*time.Second)
-		previous := token
-		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			err := client.refreshIfCurrent(ctx, previous)
-			renewed := client.currentToken()
-			return func() {
-				retrying.Set(false)
-				if err != nil {
-					retryProblem.Set(humanError(err))
-					return
-				}
-				token = renewed
-				player.call("retry", map[string]any{"token": token})
-			}
-		})
-	}
-	setFullscreen = func(enabled bool) {
-		if enabled {
-			a.exitFullscreen = func() {
-				a.exitFullscreen = nil
-				a.fullscreen.Set(false)
-				player.call("fullscreen", map[string]any{"enabled": false})
-			}
-		} else {
-			a.exitFullscreen = nil
-		}
-		a.fullscreen.Set(enabled)
-		player.call("fullscreen", map[string]any{"enabled": enabled})
-	}
-	ui.OnCleanup(func() {
-		cancelPlayback()
-		if a.exitFullscreen != nil {
-			a.exitFullscreen()
-		}
-		current := player.state
-		current.Checkpoint = true
-		save(current)
-		player.Close()
-	})
-	player.Mount().Style(s.Width(s.Fill), s.Dynamic(func() s.Attr {
-		if a.fullscreen.Get() {
-			return s.Of(s.Grow(1), s.MinHeight(0))
-		}
-		return s.Of(s.AspectRatio(1.2), s.MaxHeight(360), s.Shrink(1))
-	}))
-	ui.Show(func() bool { return state.Get().Error != "" }, func() {
-		ui.Row().Style(rowStyle, s.Wrap(true), s.Padding(8)).Children(func() {
-			ui.Text(func() string { return "播放失败 · " + state.Get().Error }).Style(dangerStyle)
-			ui.Button(func() string {
-				if retrying.Get() {
-					return "正在恢复会话…"
-				}
-				return "重试播放"
-			}).Style(touchStyle).Disabled(retrying).OnClick(retry)
-		})
-		ui.Show(func() bool { return retryProblem.Get() != "" }, func() {
-			ui.Text(retryProblem).Style(dangerStyle)
-		})
-	})
-}
-
 func (a *app) saveProgress(client *apiClient, detail *searchResult, index int, current videoState) {
 	record := playRecord{
 		Title:         detail.Title,
@@ -989,7 +892,7 @@ func (a *app) playPageStyle() s.Attr {
 }
 
 func (a *app) bindAndroidBack() {
-	bridge := mygo.Native("moonplayer")
+	bridge := mygo.Native(moonAndroidPlugin)
 	invoke := func(method string) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

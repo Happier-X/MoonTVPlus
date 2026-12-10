@@ -42,7 +42,7 @@ func (a *app) releaseUpdateControls() {
 			defer cancel()
 			var device updateDevice
 			deviceCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-			deviceErr := mygo.Native("moonplayer").Call(deviceCtx, "releaseUpdateDevice", nil, &device)
+			deviceErr := mygo.Native(moonAndroidPlugin).Call(deviceCtx, "releaseUpdateDevice", nil, &device)
 			stop()
 			var release releaseManifest
 			var err error
@@ -106,7 +106,7 @@ func (a *app) releaseUpdateControls() {
 				ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 				defer cancel()
 				var started bool
-				err := mygo.Native("moonplayer").Call(ctx, "releaseUpdateInstall", args, &started)
+				err := mygo.Native(moonAndroidPlugin).Call(ctx, "releaseUpdateInstall", args, &started)
 				return func() {
 					switch {
 					case err != nil:
@@ -153,7 +153,7 @@ func (a *app) downloadRelease(release releaseManifest) (string, error) {
 	deviceCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var device updateDevice
-	native := mygo.Native("moonplayer")
+	native := mygo.Native(moonAndroidPlugin)
 	if err := native.Call(deviceCtx, "releaseUpdateDevice", nil, &device); err != nil {
 		return "", err
 	}

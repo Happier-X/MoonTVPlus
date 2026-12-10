@@ -2,115 +2,350 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/videoplayer"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
+const moonAndroidPlugin = "moonandroid"
+
 type videoState struct {
-	Checkpoint   bool
-	Ready        bool
-	Live         bool
-	Ended        bool
-	PositionMS   int64
-	DurationMS   int64
-	Error        string
-	Unauthorized bool
+	Checkpoint bool
+	Ready      bool
+	Live       bool
+	Ended      bool
+	PositionMS int64
+	DurationMS int64
 }
 
-type playerCommand struct {
-	name string
-	args map[string]any
+func mediaURLProblem(raw, site string) string {
+	raw = strings.TrimSpace(raw)
+	if problem := playbackURLProblem(raw); problem != "" {
+		return problem
+	}
+	target, _ := url.Parse(raw)
+	if target.Scheme != "https" {
+		return "官方播放器仅支持 HTTPS 媒体地址，请选择 HTTPS 片源。"
+	}
+	base, _ := url.Parse(site)
+	if base != nil && strings.EqualFold(target.Host, base.Host) &&
+		(strings.HasPrefix(target.Path, "/api/proxy/vod/") ||
+			strings.HasPrefix(target.Path, base.Path+"/api/proxy/vod/")) {
+		return "官方播放器无法为站点 VOD 代理附加登录凭据或 Referer，请换用可直接访问的 HTTPS 片源。"
+	}
+	return ""
 }
 
-type pluginPlayer struct {
-	view     *mygo.PluginView
-	state    videoState
-	off      func()
-	commands chan playerCommand
-}
-
-func newVideoPlayer(win *mygo.Window, client *apiClient, token, source string, position int64, prefs settings,
-	live, hasEpisodes bool, onState func(videoState), onAction func(string)) (*pluginPlayer, error) {
-	if win == nil {
-		return nil, errors.New("窗口尚未就绪")
+func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), save func(videoState)) {
+	episode = strings.TrimSpace(episode)
+	if problem := mediaURLProblem(episode, a.api.base); problem != "" {
+		ui.Text(problem).Style(dangerStyle)
+		return
 	}
-	target, err := url.Parse(source)
-	if err != nil {
-		return nil, err
+	attempt := ui.NewSignal(0)
+	rate := ui.NewSignal(prefs.speedIndex())
+	if live {
+		rate.Set(0)
 	}
-	path := strings.ToLower(target.Path)
-	hls := strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, "/m3u8") ||
-		strings.HasSuffix(path, "/proxy-m3u8")
-	plainHost := ""
-	if target.Scheme == "http" && allowLANHTTP(target.Hostname()) {
-		plainHost = target.Hostname()
-	}
-	view, err := mygo.NewPluginView(win, "moonplayer", map[string]any{
-		"source": source, "site": client.base, "token": token,
-		"positionMS": position * 1000, "hls": hls, "plainHost": plainHost,
-		"rate":  playbackRates[prefs.speedIndex()],
-		"rates": playbackRates, "jumpSeconds": prefs.seekSeconds(), "live": live, "hasEpisodes": hasEpisodes,
-		"introMs": prefs.IntroSeconds * 1000, "outroMs": prefs.OutroSeconds * 1000,
-	})
-	if err != nil {
-		return nil, err
-	}
-	p := &pluginPlayer{view: view, commands: make(chan playerCommand, 32)}
-	bridge := mygo.Native("moonplayer")
-	offState := bridge.On("state", func(data []byte) {
-		var event struct {
-			ID int
-			videoState
+	resume := max(0, position)
+	ui.OnCleanup(func() {
+		if a.exitFullscreen != nil {
+			a.exitFullscreen()
 		}
-		if json.Unmarshal(data, &event) != nil || event.ID != view.ID {
+	})
+	ui.Dynamic(func() {
+		attempt.Get()
+		a.mountVideo(episode, resume, prefs, live, rate, openPicker, func() {
+			attempt.Set(attempt.Peek() + 1)
+		}, func(current videoState) {
+			if current.Ready && !current.Live && current.DurationMS > 0 {
+				resume = current.PositionMS / 1000
+			}
+			save(current)
+		})
+	})
+}
+
+func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool, rate *ui.Signal[int], openPicker, retry func(), save func(videoState)) {
+	player, err := videoplayer.New(a.win, episode, videoplayer.Options{})
+	if err != nil {
+		ui.Text("内嵌播放不可用").Style(dangerStyle)
+		ui.Button("重试播放").Style(touchStyle).OnClick(retry)
+		return
+	}
+	state := ui.NewSignal(videoplayer.State{})
+	problem := ui.NewSignal("")
+	progress := ui.NewSignal(0.0)
+	wantPlay := ui.NewSignal(true)
+	active := mygo.App.IsActive()
+	closed := false
+	var last videoState
+	var seekTimer *time.Timer
+	var seekTarget time.Duration
+	var seekDeadline time.Time
+	var seekRevision int
+	var rateDirty = rate.Peek() != 0
+	firstPlay, outroHandled := true, false
+	outro := time.Duration(prefs.OutroSeconds) * time.Second
+
+	checkpoint := func() {
+		last.Checkpoint = true
+		save(last)
+	}
+	applyPlay := func() {
+		current := state.Peek()
+		if current.Ready && problem.Peek() == "" {
+			if active && wantPlay.Peek() {
+				player.Play()
+			} else if current.Playing {
+				player.Pause()
+			}
+		}
+	}
+	offActive := mygo.App.OnDidBecomeActive(func() {
+		active = true
+		applyPlay()
+	})
+	offInactive := mygo.App.OnDidResignActive(func() {
+		active = false
+		applyPlay()
+		checkpoint()
+	})
+	seek := func(to time.Duration) {
+		seekTarget = to
+		seekDeadline = time.Now().Add(8 * time.Second)
+		player.Seek(to)
+	}
+	// beta.8 can fail setDataSource before it emits any state.
+	startup := time.AfterFunc(25*time.Second, func() {
+		a.win.Update(func() {
+			if !closed && !state.Peek().Ready && problem.Peek() == "" {
+				problem.Set("等待媒体就绪超时，请重试或换源。")
+			}
+		})
+	})
+	player.OnState(func(current videoplayer.State) {
+		if closed || problem.Peek() != "" {
 			return
 		}
-		p.state = event.videoState
-		onState(p.state)
-	})
-	offAction := bridge.On("action", func(data []byte) {
-		var event struct {
-			ID   int
-			Name string
+		previous := state.Peek()
+		state.Set(current)
+		if current.Error != "" {
+			startup.Stop()
+			checkpoint()
+			problem.Set("媒体加载或解码失败，请重试，或选择无需额外请求头的 HTTPS 片源。")
+			return
 		}
-		if json.Unmarshal(data, &event) == nil && event.ID == view.ID {
-			onAction(event.Name)
+		if !current.Ready {
+			return
+		}
+		if !previous.Ready {
+			startup.Stop()
+			applyPlay()
+		}
+		if current.Ended {
+			wantPlay.Set(false)
+		}
+		if current.Playing && (!active || !wantPlay.Peek()) {
+			player.Pause()
+		}
+		if current.Playing && active && wantPlay.Peek() {
+			if rateDirty {
+				player.SetRate(playbackRates[rate.Peek()])
+				rateDirty = false
+			}
+			if firstPlay {
+				firstPlay = false
+				if !live && current.Duration > 0 {
+					intro := time.Duration(prefs.IntroSeconds) * time.Second
+					to := time.Duration(min(resume, int64(current.Duration/time.Second))) * time.Second
+					if intro > to && intro < current.Duration {
+						to = intro
+					}
+					if to > 0 && to < current.Duration {
+						progress.Set(float64(to) / float64(current.Duration))
+						seek(to)
+						return
+					}
+				}
+			}
+		}
+		if firstPlay {
+			return
+		}
+
+		seekComplete := false
+		if !seekDeadline.IsZero() {
+			// Android reports no seek-complete event through the plugin. Wait
+			// for playback ticks before replacing the last confirmed position.
+			delta := current.Position - seekTarget
+			seekComplete = delta >= -time.Second && delta <= 2*time.Second
+			if !seekComplete && !current.Ended && (!current.Playing || time.Now().Before(seekDeadline)) {
+				return
+			}
+			seekDeadline = time.Time{}
+		}
+		if !live && current.Duration > 0 && seekTimer == nil {
+			progress.Set(float64(clampVideoPosition(current.Position, current.Duration)) / float64(current.Duration))
+		}
+		last = videoState{
+			Ready: true, Live: live, Ended: current.Ended,
+			PositionMS: current.Position.Milliseconds(), DurationMS: current.Duration.Milliseconds(),
+			Checkpoint: seekComplete || current.Ended,
+		}
+		save(last)
+		if !live && current.Playing && !outroHandled && outro > 0 && outro < current.Duration &&
+			current.Position >= current.Duration-outro && seekTimer == nil {
+			outroHandled = true
+			seek(current.Duration)
 		}
 	})
-	p.off = func() {
-		offAction()
-		offState()
+	ui.OnCleanup(func() {
+		closed = true
+		startup.Stop()
+		if seekTimer != nil {
+			seekTimer.Stop()
+		}
+		offActive()
+		offInactive()
+		checkpoint()
+		player.Destroy()
+	})
+
+	ui.WebView(player).Style(s.Width(s.Fill), s.Dynamic(func() s.Attr {
+		if a.fullscreen.Get() {
+			return s.Of(s.Grow(1), s.MinHeight(0))
+		}
+		return s.Of(s.AspectRatio(1.2), s.MaxHeight(360), s.Shrink(1))
+	}))
+	seekable := func() bool { return !live && state.Get().Duration > 0 && problem.Get() == "" }
+	ui.Show(seekable, func() {
+		ui.Row().Style(rowStyle, s.Padding(4)).Children(func() {
+			ui.Slider(progress, 0, 1).Label("播放进度").Style(s.Grow(1), s.MinWidth(80)).OnChange(func() {
+				if seekTimer != nil {
+					seekTimer.Stop()
+				}
+				seekRevision++
+				revision := seekRevision
+				to := time.Duration(progress.Peek() * float64(state.Peek().Duration))
+				seekTimer = time.AfterFunc(180*time.Millisecond, func() {
+					a.win.Update(func() {
+						if !closed && revision == seekRevision {
+							seekTimer = nil
+							if problem.Peek() == "" {
+								seek(to)
+							}
+						}
+					})
+				})
+			})
+			ui.Text(func() string {
+				duration := state.Get().Duration
+				return clock(int64(progress.Get()*float64(duration)/float64(time.Millisecond))) + " / " + clock(duration.Milliseconds())
+			})
+		})
+	})
+	ui.Row().Style(rowStyle, s.Wrap(true), s.Padding(4)).Children(func() {
+		ui.Show(func() bool { return state.Get().Ready && problem.Get() == "" }, func() {
+			ui.Button(func() string {
+				if state.Get().Ended {
+					return "重播"
+				}
+				if wantPlay.Get() {
+					return "暂停"
+				}
+				return "播放"
+			}).Style(touchStyle).OnClick(func() {
+				wantPlay.Set(state.Peek().Ended || !wantPlay.Peek())
+				applyPlay()
+				if !wantPlay.Peek() {
+					checkpoint()
+				}
+			})
+			if !live {
+				ui.Button(func() string { return fmt.Sprintf("%g×", playbackRates[rate.Get()]) }).
+					Label("切换播放倍速").Style(touchStyle).OnClick(func() {
+					next := (rate.Peek() + 1) % len(playbackRates)
+					rate.Set(next)
+					rateDirty = true
+					if state.Peek().Playing && wantPlay.Peek() && active {
+						player.SetRate(playbackRates[next])
+						rateDirty = false
+					}
+				})
+			}
+		})
+		ui.Show(seekable, func() {
+			step := prefs.seekSeconds()
+			for _, jump := range []int64{-step, step} {
+				ui.Button(fmt.Sprintf("%+d 秒", jump)).Style(touchStyle).OnClick(func() {
+					if seekTimer != nil {
+						seekTimer.Stop()
+						seekTimer = nil
+						seekRevision++
+					}
+					duration := state.Peek().Duration
+					to := clampVideoPosition(time.Duration(progress.Peek()*float64(duration))+time.Duration(jump)*time.Second, duration)
+					progress.Set(float64(to) / float64(duration))
+					seek(to)
+				})
+			}
+		})
+		ui.Button(func() string {
+			if a.fullscreen.Get() {
+				return "退出全屏"
+			}
+			return "全屏"
+		}).Style(touchStyle).OnClick(func() { a.setVideoFullscreen(!a.fullscreen.Peek()) })
+		if openPicker != nil {
+			ui.Show(a.fullscreen, func() {
+				ui.Button("选集 / 换源").Style(touchStyle).OnClick(func() {
+					a.setVideoFullscreen(false)
+					openPicker()
+				})
+			})
+		}
+	})
+	ui.Show(func() bool { return !state.Get().Ready && problem.Get() == "" }, func() {
+		ui.Text("正在打开媒体…").Style(mutedStyle)
+	})
+	ui.Show(func() bool { return problem.Get() != "" }, func() {
+		ui.Text(problem).Style(dangerStyle)
+		ui.Button("重试播放").Style(touchStyle).OnClick(retry)
+	})
+}
+
+func clampVideoPosition(position, duration time.Duration) time.Duration {
+	return min(max(0, position), duration)
+}
+
+func (a *app) setVideoFullscreen(enabled bool) {
+	if a.fullscreen.Peek() == enabled {
+		return
 	}
+	a.exitFullscreen = nil
+	if enabled {
+		a.exitFullscreen = func() { a.setVideoFullscreen(false) }
+	}
+	a.fullscreen.Set(enabled)
+
+	// Keep orientation changes in the same order as the app's fullscreen state.
+	previous := a.fullscreenCall
+	done := make(chan struct{})
+	a.fullscreenCall = done
 	go func() {
-		for command := range p.commands {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = mygo.Native("moonplayer").Call(ctx, command.name, command.args, nil)
-			cancel()
+		defer close(done)
+		if previous != nil {
+			<-previous
 		}
-		win.Update(view.Destroy)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = mygo.Native(moonAndroidPlugin).Call(ctx, "fullscreen", map[string]any{"enabled": enabled}, nil)
 	}()
-	return p, nil
-}
-
-// MyGo beta.8 mounts phone plugin surfaces with its surface adapter.
-// The Android plugin creates a TextureView for Media3.
-func (p *pluginPlayer) Mount() ui.Element { return ui.WebView(p.view) }
-
-func (p *pluginPlayer) call(name string, args map[string]any) {
-	if args == nil {
-		args = make(map[string]any)
-	}
-	args["id"] = p.view.ID
-	p.commands <- playerCommand{name, args}
-}
-func (p *pluginPlayer) Close() {
-	p.off()
-	p.call("dispose", nil)
-	close(p.commands)
 }

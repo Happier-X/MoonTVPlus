@@ -1,17 +1,17 @@
 # MoonTVPlus Android · MyGo
 
-正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.47（versionCode 59）及既有发布证书。已安装 NSH 的用户首次启动 MyGo 时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
+正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.48（versionCode 60）及既有发布证书。已安装 NSH 的用户首次启动 MyGo 时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
 
 `release/android-mygo-*` 分支上的 GitHub Actions 使用正式密钥构建，核验包名、版本、ABI 和证书并上传构建产物。以下预览构建使用独立包名和调试签名。
 
-使用 MyGo v1.0.0-beta.8 的原生组件绘制界面。Android 播放插件在 TextureView 上使用 Media3 1.4.1，字幕由 Android SubtitleView 绘制。MyGo beta.8 的播放器挂载入口名为 `ui.WebView`，在这里接收 `NewPluginView` 提供的 Android 原生表面。
+Android 播放入口使用 MyGo v1.0.0-beta.8 官方 `github.com/egoist/mygo/plugins/videoplayer`。官方插件用 Android MediaPlayer 解码，并通过 `ui.WebView(player)` 挂载原生 TextureView。
 
 ## 预览功能
 
 - HTTPS 与显式确认的局域网 IP 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与正式版并装。
 - 首页继续观看和分区推荐，独立电影、剧集、动漫、综艺目录。支持短剧和高级推荐，以及带来源、年份、类型和排序筛选的流式影视搜索。
 - 播放中可以选集和换源。同集换源尝试保留播放位置。详情支持按观看记录续播，收藏与观看历史支持确认后单条移除或清空当前列表。
-- HTTPS HLS 和 MP4、站内相对媒体地址、VOD 代理、直播、暂停、拖动、倍速、上一集和下一集、续播、横屏全屏和内嵌字幕/音轨选择。代理媒体请求仅向已配置站点的同源地址附加鉴权。
+- 播放可直接访问的 HTTPS HLS、MP4 和直播。点播支持播放和暂停、进度拖动、快进快退、倍速、片头片尾跳过、续播和自动连播。横屏全屏、播放出错后重试、选集和换源由应用控制。
 - 跟随系统、浅色和深色外观，首页继续观看开关。支持 D1 站点启用部分写入时手动读取和写入首页开关。
 
 局域网 HTTP 需要输入私有 IP 并在登录页二次确认。继续观看、片名过滤与同名同年合并支持 D1 部分设置同步，支持已启用站点的 TVBox 订阅。网络直播、弹幕、外部字幕、画中画、投屏、离线、观影室、通知、扩展登录仍有差异。预览包使用调试签名。
@@ -22,7 +22,7 @@
 - 高级推荐展示站点已启用的推荐脚本，支持切换来源与分页。影片卡片使用站内详情，可用片单取决于站点脚本。
 - 首页「今日新番放送」和「动漫」目录从站点的 Bangumi 日历读取设备当地日期的放送，并使用中文标题、海报和评分。点击条目后以片名搜索站内片源。
 
-主按钮用较深的绿色，首页、搜索和推荐目录使用海报卡片网格。Android 预览包通过 manifest 全局允许明文流量，站点的局域网 IP 与媒体同源鉴权限制由 Go 和 Media3 执行。系统密钥库无法存储的超长令牌会以明文写入应用私有文件，读取时该文件优先。首页继续观看按首页挂载独立读取，各推荐区独立加载和重试。
+主按钮用较深的绿色，首页、搜索和推荐目录使用海报卡片网格。预览版 Go 站点客户端仍支持经确认的局域网 IP HTTP 登录和 API。正式和预览的 Android 媒体入口均使用 HTTPS。系统密钥库无法存储的超长令牌会以明文写入应用私有文件，读取时该文件优先。首页继续观看按首页挂载独立读取，各推荐区独立加载和重试。
 
 ## 应用更新
 
@@ -45,7 +45,7 @@ Windows 脚本构建 0.3.3 预览 APK，临时切换构建配置并启用局域�
 
 ## 原型历史记录
 
-以下章节描述早期原型，供追溯方案和接口；当前行为以上文为准。
+下文保留早期原型的设计和验收记录。当前播放功能与兼容性见本页开头及 1.3 节。
 
 ## 1. 方案决策
 
@@ -72,41 +72,15 @@ Windows 脚本构建 0.3.3 预览 APK，临时切换构建配置并启用局域�
 | DRM（Widevine） | 需要平台 DRM + 受保护 surface | `MediaPlayer`/Media3 是否提供，MyGo 插件是否暴露 |
 | 复杂弹幕轨道 | 网页端现成的弹幕渲染管线 | 原生 UI 能否按 `State().Position` 节流绘制并在播放视图之上合成（MyGo 文档说内容可以画在插件视图之上） |
 
-除此之外，**不要把播放塞回 WebView**：`ui.WebView` 的 HTML `<video>` 在 Android 上同样受系统媒体栈限制，且拿不到 `plugins/videoplayer` 的 `State()`（进度/缓冲/错误），反而更难保证播放质量。
+除此之外，**不要把播放塞回 WebView**：`ui.WebView` 的 HTML `<video>` 在 Android 上同样受系统媒体栈限制，且拿不到 `plugins/videoplayer` 的 `State()`（进度和错误），反而更难保证播放质量。
 
-### 1.3 播放器：用官方 `plugins/videoplayer`（Android = MediaPlayer），首版不做 Media3 桥接
+### 1.3 官方 Android 播放器
 
-**结论：首版用 `github.com/egoist/mygo/plugins/videoplayer`，它能播 HLS。** 依据是该插件 v1.0.0-beta.8 的源码包注释：
-
-> "Package videoplayer plays videos and their sound in a window's native UI, on phones and tablets, with the system's decoders: AVPlayer on iOS, MediaPlayer on Android, from a file or a URL they can read, **HLS among them**."
->
-> — `plugins/videoplayer/videoplayer.go`（tag `v1.0.0-beta.8`），用法 `ui.WebView(p)`
-
-它在 Android 上是 Kotlin 原生模块（`plugins/videoplayer/android/VideoPlayerPlugin.kt`），Go 侧 API 已核对：`New(win, source, Options{AutoPlay, Loop, Muted})`、`State()`（`Ready/Playing/Ended/Position/Duration/Width/Height/Error`）、`Play/Pause/Seek/SetVolume/SetRate/Destroy`、`OnState(func(State))`。
-
-**为什么不用 `ui/video`**：`ui/video`（系统视频框架）在 v1.0.0-beta.8 只有 macOS（`avf_darwin.go`）、Linux（`gst_linux.go`）、Windows（`mf_windows.go`）和浏览器（`element_js.go`）实现，仓库里**没有 Android 实现**；官方格式表也只列 macOS/iOS 模拟器/Windows/Linux。所以 Android 原生 UI 的播放必须走 `plugins/videoplayer`。
-
-**隔离方式**（见 `player.go`）：界面只认识 `videoPlayer` 接口：
-
-```go
-type videoPlayer interface {
-    Element() ui.NativeWebView   // 交给 ui.WebView 显示
-    State() videoState           // Ready/Playing/Ended/Position/Duration/Error
-    Play(); Pause(); Seek(ms int64); Close()
-    OnState(func(videoState))
-}
-```
-
-`pluginPlayer` 是首版唯一实现。以后换 Media3/ExoPlayer，只改 `newVideoPlayer` 与这个实现，界面层不动。
-
-**Media3 桥接的成本与边界**（本轮不实现，写清以便复审）：
-
-- 形态：一个 Kotlin 原生模块（`mygo native new -lang kotlin`，官方文档标注为 **Experimental**，API 可能破坏性变更），依赖 `androidx.media3:media3-exoplayer-hls`，用 `PluginHost.registerView` 注册原生视图，Go 侧通过 `mygo.NewPluginView` 嵌入原生 UI。
-- 需要额外做：播放器实例生命周期、`State` 序列化回 Go（进度/缓冲/错误/码率）、网络请求头（Cookie/Referer，代理模式必需）、字幕轨道、DRM。
-- 价值：代理模式 `/api/proxy/vod/m3u8` 需要带 `auth` cookie 的请求头，`MediaPlayer` 的 header 设置要么插件没暴露、要么不可靠；Media3 能明确控制请求头与缓冲策略。
-- 风险：native module API 在 beta 阶段可能变；Gradle/NDK 依赖会增加 QA 构建面。
-
-**能力边界（首版）**：能播 `http(s)` 直链 HLS（`episodes[]` 里的 `.m3u8`）；不保证所有片源的编码/封装都能播（`MediaPlayer` 的解码能力取决于设备，`State().Error` 是唯一错误通道）；不处理 `proxyMode` 改写（见第 6 节）。
+- `videoplayer.New` 接收媒体 URL 和 `AutoPlay`、`Loop`、`Muted`。官方公开 API 提供播放、暂停、跳转、音量、倍速和销毁，以及就绪、播放、结束、位置、时长、视频尺寸和错误状态。界面只能提示初次打开媒体，插件没有提供缓冲百分比或重新缓冲状态。
+- MediaPlayer 负责重定向、HLS 分片和解码。片源及其依赖资源须可经 HTTPS 访问。实际格式兼容性取决于设备，建议分别验收 HLS 和 MP4。
+- 官方 API 没有媒体请求头、运行中音轨、画质和字幕选择。依赖 Cookie、Authorization 或自定义 Referer 的源可能无法播放。站点自己的 `/api/proxy/vod/` 会提示换源，应用不会把登录凭据交给播放器或拼进媒体 URL。
+- 应用在进入后台时请求暂停并记录进度，在回到前台后恢复仍处于播放意图的媒体。离开页面或重试会销毁旧播放器。Android 安装更新、当地日历、返回键和全屏系统栏由 `moonandroid` 处理。
+- MyGo 构建工具从 Go 导入依赖中发现官方插件，并生成 Kotlin 源码和注册表。应用自身的插件清单只声明 `moonandroid`。
 
 ### 1.4 包名
 
