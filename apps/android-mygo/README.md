@@ -8,8 +8,9 @@
 
 ## 预览功能
 
-- HTTPS 与显式确认的局域网 IP 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与 NSH 正式版并装。
-- 站点推荐、短剧和高级推荐、首页继续观看、流式分源搜索、搜索建议与历史、详情、选集、换源、收藏与观看历史读写。
+- HTTPS 与显式确认的局域网 IP 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与正式版并装。
+- 首页继续观看和分区推荐，独立电影、剧集、动漫、综艺目录。支持短剧和高级推荐，以及带来源、年份、类型和排序筛选的流式影视搜索。
+- 播放中可以选集和换源。同集换源尝试保留播放位置。详情支持按观看记录续播，收藏与观看历史支持确认后单条移除或清空当前列表。
 - HTTPS HLS 和 MP4、站内相对媒体地址、VOD 代理、直播、暂停、拖动、倍速、上一集和下一集、续播、横屏全屏和内嵌字幕/音轨选择。代理媒体请求仅向已配置站点的同源地址附加鉴权。
 - 跟随系统、浅色和深色外观，首页继续观看开关。支持 D1 站点启用部分写入时手动读取和写入首页开关。
 
@@ -19,9 +20,9 @@
 
 - 短剧按站点提供的片源和分类浏览并翻页。进入片源时优先选中服务端默认分类，随后按分类读取片单。没有有效分类时显示空状态。影片卡片使用站内详情；短剧页仅提供分类浏览。
 - 高级推荐展示站点已启用的推荐脚本，支持切换来源与分页。影片卡片使用站内详情，可用片单取决于站点脚本。
-- 首页「动漫」从站点的 Bangumi 日历读取设备当地日期的放送，并使用中文标题、海报和评分。点击条目后以片名搜索站内片源。
+- 首页「今日新番放送」和「动漫」目录从站点的 Bangumi 日历读取设备当地日期的放送，并使用中文标题、海报和评分。点击条目后以片名搜索站内片源。
 
-主按钮用较深的绿色，海报按手机触控行卡排列。Android 预览包通过 manifest 全局允许明文流量，站点的局域网 IP 与媒体同源鉴权限制由 Go 和 Media3 执行。系统密钥库无法存储的超长令牌会以明文写入应用私有文件，读取时该文件优先。首页继续观看按首页挂载独立读取，推荐重试与分类切换不会触发额外历史读取。
+主按钮用较深的绿色，首页、搜索和推荐目录使用海报卡片网格。Android 预览包通过 manifest 全局允许明文流量，站点的局域网 IP 与媒体同源鉴权限制由 Go 和 Media3 执行。系统密钥库无法存储的超长令牌会以明文写入应用私有文件，读取时该文件优先。首页继续观看按首页挂载独立读取，各推荐区独立加载和重试。
 
 ## 应用更新
 
@@ -114,7 +115,7 @@ type videoPlayer interface {
 | Android | `com.moontvplus.mygo.preview` | 独立预览线；`mygo dev` 的开发版会再加 `.dev` 后缀 |
 | iOS（同工程，不发布） | `com.moontvplus.mygo.preview` | 本仓库只关心 Android |
 
-与 NSH 正式线 `com.moontvplus.phone`（`apps/nsh-rust/nsh.json:3`、`apps/nsh-phone/android-host/app/build.gradle.kts:16`）不冲突，可同机安装。
+与正式版 `com.moontvplus.phone` 可同机安装。
 
 ---
 
@@ -123,10 +124,10 @@ type videoPlayer interface {
 | 用途 | 接口 | 关键事实 | 来源 |
 | --- | --- | --- | --- |
 | 登录 | `POST /api/login` | 单密码模式只读 `password`；数据库模式读 `username`+`password`；成功返回 `{ok:true, token, auth:{username, role, ...}}`，`token` 就是 `auth` cookie 的值 | `src/app/api/login/route.ts:184`（POST）、`:223`（单密码）、`:264`（数据库模式）、`:31-46`（响应含 token） |
-| 会话载体 | `Authorization` / `Cookie: auth=` | 服务端优先读 `Authorization`（支持 `Bearer <token>`），否则读 `auth` cookie；App 现成做法是 **两者都带** | `src/lib/auth.ts:16-33`、`:64-82`；`apps/nsh-phone/src/lib.rs:313-314` |
+| 会话载体 | `Authorization` / `Cookie: auth=` | 服务端优先读 `Authorization`（支持 `Bearer <token>`），否则读 `auth` cookie；App 现成做法是 **两者都带** | `src/lib/auth.ts:16-33`、`:64-82` |
 | 搜索 | `GET /api/search?q=` | 必须登录；返回 `{results: SearchResult[]}`，按权重排序 | `src/app/api/search/route.ts:19`、`:26`、`:152` |
 | 详情 | `GET /api/detail?source=&id=` | 必须登录；返回 `SearchResult`，附带 `proxyMode` | `src/app/api/detail/route.ts:15`、`:22-23`、`:87-90` |
-| 播放取集 | `GET /api/source-detail?source=&id=&fresh=1` | 必须登录；`fresh=1` 只是绕缓存；响应带 `private, no-store` 头 | `src/app/api/source-detail/route.ts:94`、`:101-102`；`src/lib/episode-freshness.ts:8-12`；`apps/nsh-rust/src/episodes.rs:1-10` |
+| 播放取集 | `GET /api/source-detail?source=&id=&fresh=1` | 必须登录；`fresh=1` 只是绕缓存；响应带 `private, no-store` 头 | `src/app/api/source-detail/route.ts:94`、`:101-102`；`src/lib/episode-freshness.ts:8-12` |
 | 分集字段 | `SearchResult.episodes` / `episodes_titles` | 服务端已把 `vod_play_url` 拆成 m3u8 数组，两数组按下标对应 | `src/lib/types.ts:228-258`；`src/lib/downstream.ts:65-90` |
 | 续期 | `POST /api/auth/refresh` | 带 `Authorization: Bearer`；单密码模式还要求请求带 `auth` cookie，否则 401 | `src/app/api/auth/refresh/route.ts:34`、`:44-60` |
 | 播放记录 | `POST /api/playrecords` | 体为 `{key, record}`，`key = source + "+" + id` | `src/app/api/playrecords/route.ts:59`、`:79`；`src/lib/db.client.ts:657-659` |
@@ -314,7 +315,7 @@ go tool mygo build -platform android/amd64
 5. `ui.Show` 的分支在详情/播放页只构建一次，如果将来加"重试"按钮，需要换成可重建的结构（当前重试方式是返回再进）。
 6. `Router.SystemStack = true` 在 Android 上的标题栏/返回行为按文档实现，未实测。
 7. 首版没有 `go.sum`，QA 需按 `DEPENDENCIES.md` §3 生成；离线 CI 需要预热 module 缓存（`GOMODCACHE`）。
-8. `auth` cookie 的值直接用登录返回的 token 原串（与 `apps/nsh-phone/src/lib.rs:314` 一致）；若某个站点/代理层会把 cookie 值做 `encodeURIComponent`，这里需要跟着编码，尚未实测。
+8. `auth` cookie 的值直接用登录返回的 token 原串；若某个站点/代理层会把 cookie 值做 `encodeURIComponent`，这里需要跟着编码，尚未实测。
 
 ---
 
@@ -323,6 +324,6 @@ go tool mygo build -platform android/amd64
 做了：方案决策、`apps/android-mygo/` 源码候选（4 个 Go 文件 + `mygo.json` + `go.mod` + `.gitignore`）、站点 API 客户端、会话存储边界、播放器平台边界、本 README。
 第二轮（HTTPS-only 候选）做了：`urlcheck.go`（HTTPS-only 纯函数）+ `urlcheck_test.go`（用例，本轮不执行）、`api.go` 的两道请求前防线与重定向策略、`main.go` 的提示文案与旧地址复核、`ACCEPTANCE.md`、`DEPENDENCIES.md`、`go.mod` 的 `go` 行改为 1.27.3。
 
-没做：编译、`mygo build/dev/doctor`、出包、安装/启动模拟器或设备、截图、浏览器、任何常驻进程；没有新增依赖或工具链；没有触碰 `apps/nsh-rust`、`apps/nsh-phone`、`apps/android-tv`、`src/`、`migrations/`、服务端与 NSH 发行线；没有混入 `d8c2b46` 的自适应候选。
+没做：编译、`mygo build/dev/doctor`、出包、安装/启动模拟器或设备、截图、浏览器、任何常驻进程；没有新增依赖或工具链；没有触碰当时的 NSH 客户端、电视端或服务端；没有混入 `d8c2b46` 的自适应候选。
 
 **未实测即未声称已验证**：本候选的一切运行结论都以 QA 构建 + 负责人验收为准。

@@ -35,26 +35,37 @@ func requestJSON[T any](ctx context.Context, client *apiClient, path string) (T,
 
 func (c *apiClient) recommendations(ctx context.Context, kind string) ([]recommendation, error) {
 	if kind == "anime" {
-		days, err := requestJSON[[]bangumiDay](ctx, c, "/api/bangumi/calendar")
-		if err != nil {
-			return nil, err
-		}
 		weekday, err := calendarWeekday(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return bangumiRecommendations(days, weekday), nil
+		return c.animeSchedule(ctx, weekday)
 	}
-	params := url.Values{"kind": {"movie"}, "category": {"热门"}, "type": {"全部"}, "limit": {"24"}}
-	if kind != "movie" {
-		params.Set("kind", "tv")
-		params.Set("category", kind)
-		params.Set("type", kind)
+	if kind == "movie" {
+		return c.doubanRecommendations(ctx, kind, "热门", "全部", 0)
+	}
+	return c.doubanRecommendations(ctx, "tv", kind, kind, 0)
+}
+
+const recommendationPageSize = 24
+
+func (c *apiClient) doubanRecommendations(ctx context.Context, kind, category, region string, offset int) ([]recommendation, error) {
+	params := url.Values{
+		"kind": {kind}, "category": {category}, "type": {region},
+		"limit": {strconv.Itoa(recommendationPageSize)}, "start": {strconv.Itoa(offset)},
 	}
 	result, err := requestJSON[struct {
 		List []recommendation `json:"list"`
 	}](ctx, c, "/api/douban/categories?"+params.Encode())
 	return result.List, err
+}
+
+func (c *apiClient) animeSchedule(ctx context.Context, weekday time.Weekday) ([]recommendation, error) {
+	days, err := requestJSON[[]bangumiDay](ctx, c, "/api/bangumi/calendar")
+	if err != nil {
+		return nil, err
+	}
+	return bangumiRecommendations(days, weekday), nil
 }
 
 // Go on Android defaults to UTC. Use the Activity platform's civil date.

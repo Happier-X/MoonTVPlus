@@ -31,7 +31,7 @@ func (p settings) seekSeconds() int64 {
 }
 
 func (a *app) playbackPreferences() {
-	ui.Text("播放").Style(titleStyle)
+	ui.Text("播放设置").Style(titleStyle)
 	prefs := a.store.loadSettings()
 	problem := ui.NewSignal("")
 	save := func(change func(*settings)) bool {

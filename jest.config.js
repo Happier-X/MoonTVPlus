@@ -16,7 +16,7 @@ const customJestConfig = {
 
   testEnvironment: 'jest-environment-jsdom',
 
-  // NSH 应用的测试由 nsh test 运行，不进入 Jest。
+  // Jest 仅运行网页及服务端测试。
   testPathIgnorePatterns: ['/node_modules/', '/apps/'],
 
   /**

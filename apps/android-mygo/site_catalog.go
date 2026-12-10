@@ -56,7 +56,7 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		ui.Text(title).Style(titleStyle)
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Dynamic(func() {
 					reload.Get()
@@ -177,9 +177,7 @@ func (a *app) catalogVideos(endpoint, source, category string, shortDrama bool) 
 				if len(data.Results) == 0 {
 					ui.Text("暂无内容").Style(mutedStyle)
 				}
-				for _, item := range data.Results {
-					a.resultRow(item)
-				}
+				mediaGrid(data.Results, a.resultCard)
 				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 					if index > 1 {
 						ui.Button("上一页").Style(touchStyle).OnClick(func() { page.Set(index - 1) })

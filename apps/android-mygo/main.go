@@ -25,13 +25,14 @@ var (
 	rowStyle     = s.Of(s.Width(s.Fill), s.Gap(10), s.Align(s.Center))
 	touchStyle   = s.Of(s.MinHeight(48), s.Radius(24))
 	brandStyle   = s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.TextColor(s.Hex("#27ae60")))
-	primaryStyle = s.Of(touchStyle, s.Radius(8), s.Width(s.Fill), s.Background(s.Hex("#197743")), s.TextColor(s.Hex("#ffffff")))
+	primaryStyle = s.Of(touchStyle, s.Radius(8), s.Width(s.Fill), s.Background(s.Hex("#15803d")), s.TextColor(s.Hex("#ffffff")))
 )
 
 type app struct {
 	win            *mygo.Window
 	fullscreen     *ui.Signal[bool]
 	exitFullscreen func()
+	overlay        *ui.Signal[bool]
 	router         *ui.Router
 	store          sessionStore
 	api            *apiClient
@@ -49,7 +50,7 @@ type app struct {
 	busy             *ui.Signal[bool]
 
 	exactSearch, aggregateSearch *ui.Signal[bool]
-	query                        *ui.Signal[string]
+	query, submittedQuery        *ui.Signal[string]
 	results                      *ui.Signal[[]searchResult]
 	searched                     *ui.Signal[bool]
 }
@@ -94,20 +95,21 @@ func newApp() *app {
 	}
 
 	a := &app{
-		router:     ui.NewRouter("/"),
-		update:     newReleaseUpdateUI(),
-		fullscreen: ui.NewSignal(false),
-		store:      store,
-		api:        newAPIClient(site, token),
-		siteURL:    ui.NewSignal(site),
-		username:   ui.NewSignal(saved.Username),
-		password:   ui.NewSignal(""),
-		signedIn:   ui.NewSignal(token != "" && siteErr == nil),
-		notice:     ui.NewSignal(startNotice),
-		busy:       ui.NewSignal(false),
-		query:      ui.NewSignal(saved.LastQuery),
-		results:    ui.NewSignalFunc[[]searchResult](nil, nil),
-		searched:   ui.NewSignal(false),
+		router:         ui.NewRouter("/"),
+		update:         newReleaseUpdateUI(),
+		fullscreen:     ui.NewSignal(false),
+		store:          store,
+		api:            newAPIClient(site, token),
+		siteURL:        ui.NewSignal(site),
+		username:       ui.NewSignal(saved.Username),
+		password:       ui.NewSignal(""),
+		signedIn:       ui.NewSignal(token != "" && siteErr == nil),
+		notice:         ui.NewSignal(startNotice),
+		busy:           ui.NewSignal(false),
+		query:          ui.NewSignal(saved.LastQuery),
+		submittedQuery: ui.NewSignal(""),
+		results:        ui.NewSignalFunc[[]searchResult](nil, nil),
+		searched:       ui.NewSignal(false),
 	}
 	a.exactSearch = ui.NewSignal(saved.ExactSearch)
 	a.aggregateSearch = ui.NewSignal(saved.AggregateSearch)
@@ -137,13 +139,15 @@ func (a *app) bindSession(client *apiClient) {
 
 // view 是窗口的根视图：一个 Router，页面与控件都在 main.go 里。
 func (a *app) view() {
-	light := ui.LightTheme().WithAccent(s.Hex("#197743"))
-	dark := ui.DarkTheme().WithAccent(s.Hex("#52c77a"))
-	light.Background = s.Hex("#f8f9fa")
-	light.Text = s.Hex("#2c3e50")
-	dark.Background = s.Hex("#121212")
+	light := ui.LightTheme().WithAccent(s.Hex("#15803d"))
+	dark := ui.DarkTheme().WithAccent(s.Hex("#4ade80"))
+	light.Background = s.Hex("#f9fafb")
+	light.Text = s.Hex("#111827")
+	light.Surface = s.Hex("#ffffff")
+	dark.Background = s.Hex("#030712")
+	dark.Surface = s.Hex("#111827")
 	view := ui.Current()
-	fullscreenTheme := ui.DarkTheme().WithAccent(s.Hex("#52c77a"))
+	fullscreenTheme := ui.DarkTheme().WithAccent(s.Hex("#4ade80"))
 	fullscreenTheme.Background = s.Hex("#000000")
 	ui.Effect(func() {
 		if a.fullscreen.Get() {
@@ -161,75 +165,79 @@ func (a *app) view() {
 	})
 
 	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
-		a.router.View(func(r *ui.Route) {
-			switch {
-			case r.Match("/"):
-				r.Title("MoonTVPlus")
-				ui.Show(a.signedIn, a.homePage, a.accountPage)
-			case r.Match("/account"):
-				r.Title("我的")
-				a.accountPage()
-			case r.Match("/favorites"):
-				r.Title("收藏")
-				a.libraryPage(true)
-			case r.Match("/history"):
-				r.Title("观看历史")
-				a.libraryPage(false)
-			case r.Match("/search"):
-				r.Title("搜索")
-				a.searchPage()
-			case r.Match("/detail/{source}/{id}"):
-				r.Title("详情")
-				a.detailPage(r.Param("id"), r.Param("source"))
-			case r.Match("/play/{source}/{id}/{index}"):
-				r.Title("播放")
-				a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position"))
-			case r.Match("/tvbox"):
-				a.tvboxPage()
-			case r.Match("/advanced"):
-				a.siteCatalog("高级推荐", "/api/advanced-recommendation", false)
-			case r.Match("/shorts"):
-				a.siteCatalog("短剧", "/api/duanju", true)
-			case r.Match("/direct"):
-				r.Title("直链播放")
-				a.directPage()
-			case r.Match("/live"):
-				r.Title("电视直播")
-				a.livePage("")
-			case r.Match("/live/channels"):
-				r.Title("频道")
-				a.livePage(r.Query("source"))
-			default:
-				ui.Text("页面不存在").Style(mutedStyle)
-			}
-		}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0))
+		ui.Show(a.signedIn, a.signedInRoutes, a.accountPage)
 	})
+}
+
+func (a *app) signedInRoutes() {
+	a.router.View(func(r *ui.Route) {
+		switch {
+		case r.Match("/"):
+			r.Title("MoonTVPlus")
+			a.homePage()
+		case r.Match("/browse/{kind}"):
+			a.browsePage(r.Param("kind"))
+		case r.Match("/account"):
+			r.Title("我的")
+			a.accountPage()
+		case r.Match("/favorites"):
+			r.Title("收藏")
+			a.libraryPage(true)
+		case r.Match("/history"):
+			r.Title("观看历史")
+			a.libraryPage(false)
+		case r.Match("/search"):
+			r.Title("搜索")
+			a.searchPage()
+		case r.Match("/detail/{source}/{id}"):
+			r.Title("详情")
+			a.detailPage(r.Param("id"), r.Param("source"))
+		case r.Match("/play/{source}/{id}/{index}"):
+			r.Title("播放")
+			a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position"))
+		case r.Match("/tvbox"):
+			a.tvboxPage()
+		case r.Match("/advanced"):
+			a.siteCatalog("高级推荐", "/api/advanced-recommendation", false)
+		case r.Match("/shorts"):
+			a.siteCatalog("短剧", "/api/duanju", true)
+		case r.Match("/direct"):
+			r.Title("直链播放")
+			a.directPage()
+		case r.Match("/live"):
+			r.Title("电视直播")
+			a.livePage("")
+		case r.Match("/live/channels"):
+			r.Title("频道")
+			a.livePage(r.Query("source"))
+		default:
+			ui.Text("页面不存在").Style(mutedStyle)
+		}
+	}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Grow(1), s.MinHeight(0))
 }
 
 // accountPage 是站点地址配置与登录页。
 func (a *app) accountPage() {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Column().Style(pageStyle).Children(func() {
-			a.backButton()
-			ui.Text("MoonTVPlus").Style(brandStyle)
-
 			ui.Show(a.signedIn, func() {
-				ui.Text(a.api.base).Style(mutedStyle)
-				a.homeNav()
-				a.preferences()
-				a.syncPreferences()
-				a.tvboxEntry()
-				ui.Text(func() string {
-					if name := strings.TrimSpace(a.username.Get()); name != "" {
-						return "账号：" + name
-					}
-					return "账号：站点单密码模式"
-				}).Style(mutedStyle)
-				ui.Button("退出登录").Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
-					a.signOut()
+				a.backButton()
+				ui.Column().Style(sectionStyle).Children(func() {
+					ui.Text(func() string { return firstNonempty(a.username.Get(), "站点单密码模式") }).Style(titleStyle)
+					ui.Text(a.api.base).Style(mutedStyle)
+					a.homeNav()
+					a.tvboxEntry()
 				})
+				ui.Text("本地设置").Style(titleStyle)
+				ui.Column().Style(sectionStyle).Children(a.preferences)
+				ui.Column().Style(sectionStyle).Children(func() {
+					ui.Text("通用与首页设置").Style(titleStyle)
+					a.syncPreferences()
+				})
+				ui.Button("退出登录").Style(touchStyle, s.Width(s.Fill)).OnClick(a.signOut)
 			}, func() {
-				ui.Text("登录你的站点").Style(titleStyle)
+				ui.Text("MoonTVPlus").Style(brandStyle)
+				ui.Text("登录").Style(titleStyle)
 				ui.TextInput(a.siteURL).Placeholder("https://站点或 http://局域网 IP").Autocorrect(false).
 					Label("站点地址").Style(s.Width(s.Fill), s.MinHeight(48), s.Radius(8))
 				ui.TextInput(a.username).
@@ -261,43 +269,37 @@ func (a *app) searchPage() {
 		ui.Text("搜索").Style(titleStyle)
 		ui.Row().Style(rowStyle).Children(func() {
 			ui.TextInput(a.query).
-				Placeholder("输入片名").
+				Placeholder("搜索电影、电视剧…").
 				Autocorrect(false).
 				OnSubmit(func() {
 					a.searchNow()
 				}).
 				OnChange(func() { onEdit() }).Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
+			ui.Show(func() bool { return a.query.Get() != "" }, func() {
+				ui.Button("清除").Style(touchStyle).Disabled(a.busy).OnClick(func() {
+					a.query.Set("")
+					a.submittedQuery.Set("")
+					a.results.Set(nil)
+					a.searched.Set(false)
+					a.notice.Set("")
+					onEdit()
+				})
+			})
 			ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
 				a.searchNow()
 			})
 		})
 
 		a.searchHints(&onEdit)
-		ui.Show(a.busy, func() { ui.Text("正在搜索…").Style(mutedStyle) })
-		ui.Show(a.searched, func() {
-			ui.Text(func() string {
-				if count := len(a.visibleSearchResults()); count > 0 {
-					return fmt.Sprintf("%d 条结果", count)
-				}
-				return "没有搜索到结果"
-			}).Style(mutedStyle)
-		})
 		a.noticeLine()
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				ui.Dynamic(func() {
-					for _, item := range a.visibleSearchResults() {
-						a.resultRow(item)
-					}
-				})
-			})
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(a.searchResultsView)
 		})
-
 	})
 }
 
-func (a *app) resultRow(item searchResult) {
+func (a *app) resultCard(item searchResult) {
 	meta := make([]string, 0, 3)
 	if item.SourceName != "" {
 		meta = append(meta, item.SourceName)
@@ -308,7 +310,7 @@ func (a *app) resultRow(item searchResult) {
 	if item.Remarks != "" {
 		meta = append(meta, item.Remarks)
 	}
-	a.mediaRow(item.Title, strings.Join(meta, " · "), item.Poster, func() {
+	posterCard(item.Title, strings.Join(meta, " · "), item.Poster, func() {
 		a.openDetail(item.Source, item.ID)
 	})
 }
@@ -359,19 +361,50 @@ func (a *app) detailBody(detail *searchResult) {
 	if detail.TypeName != "" {
 		meta = append(meta, detail.TypeName)
 	}
+	resume := ui.NewSignal(libraryEntry{})
+	a.load(func(ctx context.Context, client *apiClient) func() {
+		entries, err := readLibrary(ctx, client, "/api/playrecords")
+		return func() {
+			if err == nil {
+				for _, entry := range entries {
+					if entry.Source == detail.Source && entry.ID == detail.ID && entry.Index > 0 && entry.Index <= len(detail.Episodes) {
+						resume.Set(entry)
+						return
+					}
+				}
+			}
+		}
+	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(10)).Children(func() {
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 				a.mediaRow(detail.Title, strings.Join(meta, " · "), detail.Poster, nil)
+				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+					if len(detail.Episodes) > 0 {
+						ui.PrimaryButton(func() string {
+							if resume.Get().Index > 0 {
+								return "继续播放"
+							}
+							return "立即播放"
+						}).Style(touchStyle).OnClick(func() {
+							record := resume.Get()
+							a.openPlayback(detail.Source, detail.ID, max(0, record.Index-1), record.PlayTime)
+						})
+					}
+					a.favoriteButton(detail)
+				})
+				a.sourceChoices(detail, func(item searchResult) {
+					a.router.Replace(detailPath(item.Source, item.ID))
+				})
+				a.episodeGrid(detail, -1, func(index int) {
+					a.openPlayback(detail.Source, detail.ID, index, 0)
+				})
 				if desc := plainDescription(detail.Desc); desc != "" {
-					ui.Text(desc)
-				}
-				a.favoriteButton(detail)
-				a.sourceChoices(detail)
-				ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
-				for index := range detail.Episodes {
-					a.episodeRow(detail, index)
+					ui.Column().Style(sectionStyle).Children(func() {
+						ui.Text("简介").Style(titleStyle)
+						ui.Text(desc)
+					})
 				}
 				a.detailExtras(detail)
 			})
@@ -379,10 +412,17 @@ func (a *app) detailBody(detail *searchResult) {
 	})
 }
 
-func (a *app) episodeRow(detail *searchResult, index int) {
-	label := episodeLabel(detail, index)
-	ui.Button(label).Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
-		a.openPlayback(detail.Source, detail.ID, index, 0)
+func (a *app) episodeGrid(detail *searchResult, current int, open func(int)) {
+	ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
+	if len(detail.Episodes) == 0 {
+		ui.Text("暂无可播放剧集").Style(mutedStyle)
+		return
+	}
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		for index := range detail.Episodes {
+			ui.Button(episodeLabel(detail, index)).Style(touchStyle, s.MaxWidth(s.Fill)).
+				Disabled(index == current).OnClick(func() { open(index) })
+		}
 	})
 }
 
@@ -423,12 +463,18 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 	}
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Text(detail.Title + " · " + episodeLabel(detail, index)).Style(titleStyle) })
 	lastSaved := max(0, position) * 1000
+	lastPosition := max(0, position)
+	picking := ui.NewSignal(false)
+	a.trackOverlay(picking)
 	prefs := a.store.loadSettings()
 	next := func() { a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0)) }
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
 	ui.OnCleanup(closePage)
 	a.playVideoWithSettings(a.api.vodURL(detail, index), position, prefs, func(current videoState) {
+		if current.Ready {
+			lastPosition = max(0, current.PositionMS/1000)
+		}
 		if current.PositionMS >= 5000 && current.DurationMS > 0 &&
 			(absMilliseconds(current.PositionMS-lastSaved) >= 5000 || (current.Checkpoint && current.PositionMS/1000 != lastSaved/1000)) {
 			lastSaved = current.PositionMS
@@ -451,8 +497,32 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 			if index+1 < len(detail.Episodes) {
 				ui.Button("下一集").Style(touchStyle).OnClick(next)
 			}
-			ui.Button("选集 / 换源").Style(touchStyle).OnClick(func() {
-				a.router.Replace(detailPath(detail.Source, detail.ID))
+			ui.Button("选集 / 换源").Style(touchStyle).OnClick(func() { a.openOverlay(picking) })
+			ui.Dialog(picking, func(panel ui.Element) {
+				panel.Children(func() {
+					ui.Button("关闭").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { picking.Set(false) })
+					ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(340)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+							a.sourceChoices(detail, func(item searchResult) {
+								picking.Set(false)
+								target := min(index, len(item.Episodes)-1)
+								if target < 0 {
+									a.router.Replace(detailPath(item.Source, item.ID))
+									return
+								}
+								resumeAt := int64(0)
+								if target == index {
+									resumeAt = lastPosition
+								}
+								a.router.Replace(playPath(item.Source, item.ID, target, resumeAt))
+							})
+							a.episodeGrid(detail, index, func(target int) {
+								picking.Set(false)
+								a.router.Replace(playPath(detail.Source, detail.ID, target, 0))
+							})
+						})
+					})
+				})
 			})
 		})
 	})
@@ -756,12 +826,13 @@ func (a *app) signOut() {
 		log.Printf("清除登录会话失败：%v", err)
 	}
 	a.api = newAPIClient(a.siteURL.Get(), "")
+	a.router = ui.NewRouter("/")
 	a.signedIn.Set(false)
 	a.query.Set("")
+	a.submittedQuery.Set("")
 	a.results.Set(nil)
 	a.searched.Set(false)
 	a.busy.Set(false)
-	a.router.Back()
 	a.notice.Set("")
 }
 
@@ -777,6 +848,7 @@ func (a *app) searchNow() {
 
 	a.notice.Set("")
 	a.searched.Set(false)
+	a.submittedQuery.Set(query)
 	a.busy.Set(true)
 	a.results.Set(nil)
 
@@ -946,6 +1018,8 @@ func (a *app) bindAndroidBack() {
 	bridge.On("back", func([]byte) {
 		if a.exitFullscreen != nil {
 			a.exitFullscreen()
+		} else if a.overlay != nil && a.overlay.Get() {
+			a.overlay.Set(false)
 		} else if a.router.CanGoBack() {
 			a.router.Back()
 		} else {
@@ -954,4 +1028,17 @@ func (a *app) bindAndroidBack() {
 	})
 	mygo.App.OnDidBecomeActive(func() { invoke("attachNavigation") })
 	invoke("attachNavigation")
+}
+
+func (a *app) trackOverlay(open *ui.Signal[bool]) {
+	ui.OnCleanup(func() {
+		if a.overlay == open {
+			a.overlay = nil
+		}
+	})
+}
+
+func (a *app) openOverlay(open *ui.Signal[bool]) {
+	a.overlay = open
+	open.Set(true)
 }

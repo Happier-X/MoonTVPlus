@@ -206,7 +206,7 @@ func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, e
 }
 
 // detail 取详情；fresh 为真时走播放页专用的 /api/source-detail 并带 fresh=1，
-// 与网页和 nsh 的取集口径一致（apps/nsh-rust/src/episodes.rs:1-10）。
+// 与网页一致，通过 fresh 参数绕过分集缓存。
 func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (searchResult, error) {
 	path := "/api/detail?source=" + url.QueryEscape(source) + "&id=" + url.QueryEscape(id)
 	if fresh {
@@ -236,8 +236,7 @@ func (c *apiClient) savePlayRecord(ctx context.Context, source, id string, recor
 	return err
 }
 
-// do 发一次请求；遇到 401 且本地有 token 时，按 nsh 的做法先续期再重试一次
-// （apps/nsh-rust/src/lib.rs:273、286-305）。
+// do 发一次请求；遇到 401 且本地有 token 时，先续期再重试一次。
 func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte, error) {
 	before := c.currentToken()
 	data, err := c.doOnce(ctx, method, path, in)
@@ -293,7 +292,7 @@ func (c *apiClient) open(ctx context.Context, method, path, accept string, in an
 	}
 	if token := c.currentToken(); token != "" {
 		// 站点以 auth cookie 为主要会话载体（src/lib/auth.ts:64-72），
-		// 现有 App 客户端同样带 Cookie（apps/nsh-phone/src/lib.rs:314）；
+		// 同时提供 Cookie，兼容使用该载体的站点；
 		// Authorization 是站点同时支持的另一种写法（src/lib/auth.ts:16-30）。
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Cookie", "auth="+token)

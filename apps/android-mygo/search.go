@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -166,16 +168,122 @@ func (a *app) searchHints(onEdit *func()) {
 	})
 }
 
-func (a *app) visibleSearchResults() []searchResult {
-	items := a.results.Get()
-	exact, aggregate := a.exactSearch.Get(), a.aggregateSearch.Get()
-	if !exact && !aggregate {
-		return items
+const (
+	allSources   = "全部来源"
+	allYears     = "全部年份"
+	allTypes     = "全部类型"
+	defaultOrder = "默认排序"
+	newestFirst  = "年份从新到旧"
+	oldestFirst  = "年份从旧到新"
+)
+
+func (a *app) searchResultsView() {
+	source, year, kind := ui.NewSignal(allSources), ui.NewSignal(allYears), ui.NewSignal(allTypes)
+	order, showFilters := ui.NewSignal(defaultOrder), ui.NewSignal(false)
+	ui.Effect(func() {
+		a.submittedQuery.Get()
+		source.Set(allSources)
+		year.Set(allYears)
+		kind.Set(allTypes)
+		order.Set(defaultOrder)
+	})
+
+	ui.Show(func() bool { return a.submittedQuery.Get() != "" }, func() {
+		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+			ui.Text("搜索结果").Style(titleStyle, s.Grow(1))
+			ui.Button(func() string {
+				if showFilters.Get() {
+					return "收起筛选"
+				}
+				return "筛选"
+			}).Style(touchStyle).OnClick(func() { showFilters.Set(!showFilters.Get()) })
+		})
+		ui.Show(showFilters, func() {
+			ui.Column().Style(sectionStyle).Children(func() {
+				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+					a.searchToggle("聚合", a.aggregateSearch, func(p *settings, value bool) { p.AggregateSearch = value })
+					a.searchToggle("按片名过滤", a.exactSearch, func(p *settings, value bool) { p.ExactSearch = value })
+				})
+				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+					values := []struct {
+						label, all string
+						target     *ui.Signal[string]
+						value      func(searchResult) string
+					}{
+						{"来源", allSources, source, searchSource},
+						{"年份", allYears, year, func(item searchResult) string { return item.Year }},
+						{"类型", allTypes, kind, func(item searchResult) string { return item.TypeName }},
+					}
+					for _, option := range values {
+						ui.Select(option.target, func() []string {
+							return searchOptions(a.results.Get(), option.all, option.value)
+						}).Label(option.label).Style(touchStyle, s.MaxWidth(s.Fill))
+					}
+					ui.Select(order, []string{defaultOrder, newestFirst, oldestFirst}).Label("排序").Style(touchStyle, s.MaxWidth(s.Fill))
+				})
+			})
+		})
+		ui.Dynamic(func() {
+			items := a.results.Get()
+			matches := filterSearchResults(items, a.submittedQuery.Get(), source.Get(), year.Get(), kind.Get(),
+				order.Get(), a.exactSearch.Get(), a.aggregateSearch.Get())
+			if a.busy.Get() {
+				ui.Text("正在搜索…").Style(mutedStyle)
+			} else if a.searched.Get() && len(matches) == 0 {
+				ui.Text("未找到相关结果").Style(mutedStyle)
+			}
+			if len(matches) > 0 {
+				ui.Text(fmt.Sprintf("%d 条结果 / 筛选前 %d 条", len(matches), len(items))).Style(mutedStyle)
+				mediaGrid(matches, a.resultCard)
+			}
+		})
+	})
+}
+
+func (a *app) searchToggle(label string, value *ui.Signal[bool], write func(*settings, bool)) {
+	ui.Button(func() string {
+		if value.Get() {
+			return label + " · 开"
+		}
+		return label + " · 关"
+	}).Style(touchStyle).OnClick(func() {
+		next := !value.Get()
+		saved := a.store.loadSettings()
+		write(&saved, next)
+		if err := a.store.saveSettings(saved); err != nil {
+			a.notice.Set(humanError(err))
+			return
+		}
+		value.Set(next)
+	})
+}
+
+func searchSource(item searchResult) string { return firstNonempty(item.SourceName, item.Source) }
+
+func searchOptions(items []searchResult, all string, value func(searchResult) string) []string {
+	seen := map[string]bool{all: true, "": true, "unknown": true}
+	options := []string{all}
+	for _, item := range items {
+		name := value(item)
+		if !seen[name] {
+			options = append(options, name)
+			seen[name] = true
+		}
 	}
-	query := strings.ToLower(strings.TrimSpace(a.query.Get()))
+	slices.Sort(options[1:])
+	return options
+}
+
+func filterSearchResults(items []searchResult, query, source, year, kind, order string, exact, aggregate bool) []searchResult {
+	query = strings.ToLower(strings.TrimSpace(query))
 	seen := make(map[[2]string]bool)
 	visible := make([]searchResult, 0, len(items))
 	for _, item := range items {
+		if (source != allSources && searchSource(item) != source) ||
+			(year != allYears && item.Year != year) ||
+			(kind != allTypes && item.TypeName != kind) {
+			continue
+		}
 		title := strings.ToLower(strings.TrimSpace(item.Title))
 		if exact && !strings.Contains(title, query) {
 			continue
@@ -188,6 +296,23 @@ func (a *app) visibleSearchResults() []searchResult {
 			seen[key] = true
 		}
 		visible = append(visible, item)
+	}
+	if order != defaultOrder {
+		slices.SortStableFunc(visible, func(a, b searchResult) int {
+			if a.Year == "" || a.Year == "unknown" {
+				if b.Year == "" || b.Year == "unknown" {
+					return 0
+				}
+				return 1
+			}
+			if b.Year == "" || b.Year == "unknown" {
+				return -1
+			}
+			if order == oldestFirst {
+				return strings.Compare(a.Year, b.Year)
+			}
+			return strings.Compare(b.Year, a.Year)
+		})
 	}
 	return visible
 }

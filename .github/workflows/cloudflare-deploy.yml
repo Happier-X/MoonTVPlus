@@ -180,7 +180,7 @@ jobs:
               esac
             done
           fi
-          
+
           echo "Updated wrangler.toml:"
           cat wrangler.toml
 
@@ -212,12 +212,19 @@ jobs:
             exit 1
           fi
           BODY=$(gh release view "$TAG" -R Happier-X/MoonTVPlus --json body --jq .body)
-          VERSION_CODE=$(VERSION="$VERSION" node -e "const j=require('./apps/nsh-phone/embed/nsh.json'); if (j.version === process.env.VERSION) process.stdout.write(String(j.build))")
-          if [ -z "$VERSION_CODE" ]; then
-            VERSION_CODE=$(printf '%s' "$BODY" | grep -oE 'versionCode[[:space:]]+[0-9]+' | head -1 | grep -oE '[0-9]+')
+          MANIFEST="$ASSET.json"
+          if gh release view "$TAG" -R Happier-X/MoonTVPlus --json assets --jq '.assets[].name' | grep -Fx "$MANIFEST" >/dev/null; then
+            gh release download "$TAG" -R Happier-X/MoonTVPlus --pattern "$MANIFEST" --output "$RUNNER_TEMP/android-update.json"
+            VERSION_CODE=$(jq -er --arg version "$VERSION" --arg sha "$SHA" --argjson size "$SIZE" '
+              select(.Version == $version and .SHA256 == $sha and .Size == $size)
+              | .VersionCode | select(type == "number" and . > 0 and . == floor)
+            ' "$RUNNER_TEMP/android-update.json")
+          else
+            # 历史正式发行只有 APK，仍可从发行说明解析构建号。
+            VERSION_CODE=$(printf '%s' "$BODY" | sed -nE 's/.*versionCode[[:space:]:=]+([0-9]+).*/\1/p' | sed -n '1p')
           fi
           if [ -z "$VERSION_CODE" ]; then
-            echo "::error::cannot determine versionCode for $TAG (nsh.json version mismatch and release notes have no versionCode)"
+            echo "::error::cannot determine versionCode for $TAG"
             exit 1
           fi
           echo "versionCode=$VERSION_CODE"
