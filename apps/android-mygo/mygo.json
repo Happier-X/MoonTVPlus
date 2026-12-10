@@ -3,6 +3,7 @@
   "slug": "moontvplus-phone",
   "identifier": "com.moontvplus.mygo.preview",
   "version": "1.9.44",
+  "icon": "resources/icon.png",
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },
   "android": {

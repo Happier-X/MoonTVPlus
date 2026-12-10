@@ -1,14 +1,5 @@
 package main
 
-// urlcheck.go 的用例。本轮只写不执行（本机没有 Go 工具链，也没有 go.sum），
-// 由 QA/审核侧在装好 Go 1.27.x 的机器上跑 `go test ./...`。
-//
-// 覆盖点：
-//  1. 站点地址：https 放行；http 与其它 scheme 拒绝且不改写；空值/非法输入有提示；
-//     带 userinfo（地址里写了账号）的地址拒绝；没写 scheme 时补 https。
-//  2. 播放直链：只放行 https；http 直链给明确提示；相对地址/其它 scheme 拒绝。
-//  3. 不发请求：API 客户端对 http 站点在拨号前就返回错误（httptest 服务器一次都收不到）。
-
 import (
 	"context"
 	"net/http"
@@ -18,12 +9,22 @@ import (
 	"testing"
 )
 
+func enablePreviewLANHTTP(t *testing.T) {
+	t.Helper()
+	previous := previewLANHTTP
+	previewLANHTTP = "1"
+	t.Cleanup(func() { previewLANHTTP = previous })
+}
+
 func TestNormalizeSiteURL(t *testing.T) {
+	enablePreviewLANHTTP(t)
 	ok := []struct {
 		name string
 		in   string
 		want string
 	}{
+		{"http 局域网", "http://192.168.1.7:3000/", "http://192.168.1.7:3000"},
+		{"http IPv6 局域网", "http://[fd00::1]:3000/", "http://[fd00::1]:3000"},
 		{"https 根地址", "https://tv.example.com", "https://tv.example.com"},
 		{"https 末尾斜杠", "https://tv.example.com/", "https://tv.example.com"},
 		{"https 带端口", "https://tv.example.com:8443/", "https://tv.example.com:8443"},
@@ -52,7 +53,7 @@ func TestNormalizeSiteURL(t *testing.T) {
 		wantText string
 	}{
 		{"http 站点拒绝", "http://tv.example.com", noticeSiteURLHTTP},
-		{"http 带端口拒绝", "http://192.168.1.7:3000", noticeSiteURLHTTP},
+		{"http 公网 IP 拒绝", "http://1.1.1.1:3000", noticeSiteURLHTTP},
 		{"大写 HTTP 拒绝", "HTTP://tv.example.com", noticeSiteURLHTTP},
 		{"ftp 拒绝", "ftp://tv.example.com", noticeSiteURLScheme},
 		{"javascript 拒绝", "javascript:alert(1)", noticeSiteURLScheme},
@@ -82,7 +83,9 @@ func TestNormalizeSiteURL(t *testing.T) {
 }
 
 func TestPlaybackURLProblem(t *testing.T) {
+	enablePreviewLANHTTP(t)
 	allowed := []string{
+		"http://10.0.2.2:38443/a.m3u8",
 		"https://cdn.example.com/a.m3u8",
 		"https://cdn.example.com/a.m3u8?sign=abc&t=1",
 		"https://cdn.example.com/video/sample.mp4",
@@ -123,9 +126,7 @@ func TestPlaybackURLProblem(t *testing.T) {
 	}
 }
 
-// TestAPIClientRefusesPlainHTTP 直接证明「http 站点不发任何请求」：
-// httptest 服务器是 http://127.0.0.1:port，客户端必须在拨号前返回错误。
-func TestAPIClientRefusesPlainHTTP(t *testing.T) {
+func TestAPIClientLANHTTPByChannel(t *testing.T) {
 	var hits int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
@@ -135,13 +136,17 @@ func TestAPIClientRefusesPlainHTTP(t *testing.T) {
 	defer server.Close()
 
 	client := newAPIClient(server.URL, "test-token")
-	if _, err := client.search(context.Background(), "测试"); err == nil {
-		t.Fatal("http 站点应当被拒绝，实际发出了请求")
-	} else if !strings.Contains(err.Error(), "HTTPS") {
-		t.Fatalf("拒绝提示应说明 HTTPS，实际：%v", err)
+	if _, err := client.search(context.Background(), "测试"); err == nil || atomic.LoadInt32(&hits) != 0 {
+		t.Fatal("正式版请求了明文站点")
 	}
-
-	if got := atomic.LoadInt32(&hits); got != 0 {
-		t.Fatalf("http 站点不应收到请求，实际收到 %d 次", got)
+	if isAllowedPlaybackURL(server.URL + "/video.mp4") {
+		t.Fatal("正式版接受了明文播放地址")
+	}
+	enablePreviewLANHTTP(t)
+	if _, err := client.search(context.Background(), "测试"); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("请求次数 = %d，期望 1", got)
 	}
 }

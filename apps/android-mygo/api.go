@@ -26,13 +26,13 @@ import (
 )
 
 const (
-	appUserAgent = "MoonTVPlus-MyGo/0.1 (Android; preview)"
+	appUserAgent = "MoonTVPlus App/0.3.1 (Android; MyGo)"
 	maxAPIRead   = 8 << 20 // 8 MiB，防止异常响应占满内存
 )
 
 var (
-	errBaseNotHTTPS  = errors.New("站点必须使用 HTTPS，地址应以 https:// 开头")
-	errRedirectPlain = errors.New("站点重定向到了非 HTTPS 地址，请检查站点配置")
+	errBaseNotHTTPS  = errors.New("站点地址无效，请使用 HTTPS 或局域网 HTTP。")
+	errRedirectPlain = errors.New("站点重定向到了未经授权的明文地址。")
 )
 
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
@@ -96,12 +96,31 @@ func isUnauthorized(err error) bool {
 }
 
 type apiClient struct {
-	base  string
-	http  *http.Client
-	mu    sync.RWMutex
-	token string
+	base        string
+	http        *http.Client
+	mu          sync.RWMutex
+	token       string
+	renewMu     sync.Mutex
+	historyMu   sync.Mutex
+	historyTail chan struct{}
 	// onRenew 在续期拿到新 token 后调用，用来把新会话写回本地存储；可为 nil。
 	onRenew func(string)
+}
+
+// Reserve mutation order before starting background work.
+func (c *apiClient) queueHistoryMutation(mutate func() error) func() error {
+	c.historyMu.Lock()
+	previous := c.historyTail
+	done := make(chan struct{})
+	c.historyTail = done
+	c.historyMu.Unlock()
+	return func() error {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		return mutate()
+	}
 }
 
 func newAPIClient(base, token string) *apiClient {
@@ -112,14 +131,16 @@ func newAPIClient(base, token string) *apiClient {
 	}
 }
 
-// newHTTPSClient 建一个只走 HTTPS 的客户端：站点 302 到 http 时直接失败，
-// 避免把 Bearer token / auth cookie 发到明文链路（HTTPS-only 的防线之一）。
+// Keep redirects on the configured host and prevent HTTPS downgrades.
 func newHTTPSClient() *http.Client {
 	return &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" {
+			if req.URL.Scheme != "https" && (len(via) == 0 || via[0].URL.Scheme != "http" || !allowLANHTTP(req.URL.Hostname())) {
 				return errRedirectPlain
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				return errors.New("站点重定向到了其他域名")
 			}
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")
@@ -130,12 +151,12 @@ func newHTTPSClient() *http.Client {
 }
 
 // checkBase 在发请求前再确认一次站点地址，是与 normalizeSiteURL 对称的防线：
-// 即使调用方绕过了地址规整，http 站点也不会收到任何请求。
+// Apply the same channel policy even when a caller bypasses login validation.
 func (c *apiClient) checkBase() error {
 	if c.base == "" {
 		return errors.New("还没有配置站点地址")
 	}
-	if !strings.HasPrefix(strings.ToLower(c.base), "https://") {
+	if base, err := normalizeSiteURL(c.base); err != nil || base != c.base {
 		return errBaseNotHTTPS
 	}
 	return nil
@@ -217,6 +238,7 @@ func (c *apiClient) savePlayRecord(ctx context.Context, source, id string, recor
 // do 发一次请求；遇到 401 且本地有 token 时，按 nsh 的做法先续期再重试一次
 // （apps/nsh-rust/src/lib.rs:273、286-305）。
 func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte, error) {
+	before := c.currentToken()
 	data, err := c.doOnce(ctx, method, path, in)
 	if err == nil {
 		return data, nil
@@ -224,13 +246,30 @@ func (c *apiClient) do(ctx context.Context, method, path string, in any) ([]byte
 	if !isUnauthorized(err) || c.currentToken() == "" || strings.HasPrefix(path, "/api/login") {
 		return nil, err
 	}
-	if refreshErr := c.refresh(ctx); refreshErr != nil {
+	if refreshErr := c.refreshIfCurrent(ctx, before); refreshErr != nil {
 		return nil, refreshErr
 	}
 	return c.doOnce(ctx, method, path, in)
 }
 
 func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]byte, error) {
+	resp, err := c.open(ctx, method, path, "*/*", in)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIRead))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &apiError{Status: resp.StatusCode, Message: serverMessage(data)}
+	}
+	return data, nil
+}
+
+func (c *apiClient) open(ctx context.Context, method, path, accept string, in any) (*http.Response, error) {
 	if err := c.checkBase(); err != nil {
 		return nil, err
 	}
@@ -246,7 +285,7 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", appUserAgent)
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -259,20 +298,20 @@ func (c *apiClient) doOnce(ctx context.Context, method, path string, in any) ([]
 		req.Header.Set("Cookie", "auth="+token)
 	}
 
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	return c.http.Do(req)
+}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIRead))
-	if err != nil {
-		return nil, err
+func (c *apiClient) refreshIfCurrent(ctx context.Context, previous string) error {
+	c.renewMu.Lock()
+	defer c.renewMu.Unlock()
+	token := c.currentToken()
+	if token == "" {
+		return errSessionExpired
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &apiError{Status: resp.StatusCode, Message: serverMessage(data)}
+	if token != previous {
+		return nil
 	}
-	return data, nil
+	return c.refresh(ctx)
 }
 
 func (c *apiClient) refresh(ctx context.Context) error {
@@ -315,7 +354,13 @@ func (c *apiClient) refresh(ctx context.Context) error {
 	if out.Token == "" {
 		return errSessionExpired
 	}
-	c.setToken(out.Token)
+	c.mu.Lock()
+	if c.token != token {
+		c.mu.Unlock()
+		return errSessionExpired
+	}
+	c.token = out.Token
+	c.mu.Unlock()
 	if c.onRenew != nil {
 		c.onRenew(out.Token)
 	}

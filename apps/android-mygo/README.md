@@ -1,17 +1,44 @@
 # MoonTVPlus Android · MyGo
 
-这是 MoonTVPlus 的 MyGo Android 客户端，使用 [MyGo](https://mygo.run) v1.0.0-beta.8 原生 Go UI。正式版沿用 `com.moontvplus.phone` 和既有发布证书，可从 NSH 1.9.43 覆盖安装。首次启动读取旧版站点、用户名、最近搜索和适用的 HTTPS 登录会话。
+正式 Android 构建沿用 `com.moontvplus.phone`、版本 1.9.44（versionCode 56）及既有发布证书。NSH 1.9.43 可覆盖安装，首次启动会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
 
-- 使用 MoonTVPlus HTTPS 站点登录。首页读取站点推荐，支持搜索、详情、选集、收藏、观看历史和续播。
-- 播放使用 Android MediaPlayer，支持兼容的 HTTPS HLS 和 MP4，提供暂停、快进快退、切集及站点配置的 VOD 代理。
-- 从有权限的站点读取电视直播源和频道。也可手动打开 HTTPS 视频直链。
-- 当前覆盖范围之外包括弹幕、字幕、画质选择、投屏、下载、观影室、进阶片库、网络直播、账号管理、OIDC 与 Telegram 登录。
+`release/android-mygo-*` 分支上的 GitHub Actions 使用正式密钥构建，核验包名、版本、ABI 和证书并上传构建产物。以下预览构建使用独立包名和调试签名。
 
-在本目录使用 Go 1.27.5 运行 `go test -mod=readonly ./...`。安装 JDK 17、Android SDK 36 与 NDK 29 后用 `go tool mygo build -platform android` 构建，APK 位于 `build/android/`。GitHub Actions 在 `release/android-mygo-*` 分支上使用仓库的 Android 发布密钥构建，核验客户端包名、版本、arm64-v8a 和 x86_64 及正式证书后上传 `MoonTVPlus-MyGo-Release-APK`。
+使用 MyGo v1.0.0-beta.8 的原生组件绘制界面。Android 播放插件在 TextureView 上使用 Media3 1.4.1，字幕由 Android SubtitleView 绘制。MyGo beta.8 的播放器挂载入口名为 `ui.WebView`，在这里接收 `NewPluginView` 提供的 Android 原生表面。
 
-以下章节与同目录的 `ACCEPTANCE.md`、`DEPENDENCIES.md` 保留首轮原型设计记录。现行构建与功能范围以上述说明为准。
+## 预览功能
 
----
+- HTTPS 与显式确认的局域网 IP 站点配置、密码登录、会话续期和退出。Android 包名为 `com.moontvplus.mygo.preview`，可与 NSH 正式版并装。
+- 站点推荐、短剧和高级推荐、首页继续观看、流式分源搜索、搜索建议与历史、详情、选集、换源、收藏与观看历史读写。
+- HTTPS HLS 和 MP4、站内相对媒体地址、VOD 代理、直播、暂停、拖动、倍速、上一集和下一集、续播、横屏全屏和内嵌字幕/音轨选择。代理媒体请求仅向已配置站点的同源地址附加鉴权。
+- 跟随系统、浅色和深色外观，首页继续观看开关。支持 D1 站点启用部分写入时手动读取和写入首页开关。
+
+局域网 HTTP 需要输入私有 IP 并在登录页二次确认。继续观看、片名过滤与同名同年合并支持 D1 部分设置同步，支持已启用站点的 TVBox 订阅。网络直播、弹幕、外部字幕、画中画、投屏、离线、观影室、通知、应用内更新及扩展登录仍有差异。预览包使用调试签名。
+
+### 目录和动漫
+
+- 短剧按站点提供的片源和分类浏览并翻页。进入片源时优先选中服务端默认分类，随后按分类读取片单。没有有效分类时显示空状态。影片卡片使用站内详情；短剧页仅提供分类浏览。
+- 高级推荐展示站点已启用的推荐脚本，支持切换来源与分页。影片卡片使用站内详情，可用片单取决于站点脚本。
+- 首页「动漫」从站点的 Bangumi 日历读取设备当地日期的放送，并使用中文标题、海报和评分。点击条目后以片名搜索站内片源。
+
+主按钮用较深的绿色，海报按手机触控行卡排列。Android 预览包通过 manifest 全局允许明文流量，站点的局域网 IP 与媒体同源鉴权限制由 Go 和 Media3 执行。系统密钥库无法存储的超长令牌会以明文写入应用私有文件，读取时该文件优先。首页继续观看按首页挂载独立读取，推荐重试与分类切换不会触发额外历史读取。
+
+## 构建
+
+在本目录运行：
+
+```sh
+go mod verify
+go mod tidy -diff
+go test ./...
+./build-android.ps1
+```
+
+Windows 脚本构建 0.3.3 预览 APK，临时切换构建配置并启用局域网 HTTP。直接运行 `go tool mygo build -platform android` 使用正式包的 HTTPS 配置，带正式签名的 APK 由发布 CI 构建。Go 最低 1.27.3，Android SDK 36，NDK 29.0.13846066。预览 APK 位于 `build/preview/android/`，包括 arm64-v8a 和 x86_64。`ACCEPTANCE.md` 和 `DEPENDENCIES.md` 保留初始原型的验收与依赖背景。
+
+## 原型历史记录
+
+以下章节描述早期原型，供追溯方案和接口；当前行为以上文为准。
 
 ## 1. 方案决策
 
