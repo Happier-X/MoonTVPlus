@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -40,24 +41,42 @@ func (a *app) releaseUpdateControls() {
 			ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 			defer cancel()
 			var device updateDevice
-			err := mygo.Native("moonplayer").Call(ctx, "releaseUpdateDevice", nil, &device)
+			deviceCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			deviceErr := mygo.Native("moonplayer").Call(deviceCtx, "releaseUpdateDevice", nil, &device)
+			stop()
 			var release releaseManifest
-			if err == nil {
+			var err error
+			if deviceErr == nil && device.Build > 0 {
 				release, err = checkReleaseUpdate(ctx, device.Build)
 			}
 			return func() {
+				if deviceErr != nil || device.Build <= 0 {
+					state.status.Set("无法读取安装版本，请确认当前使用的是官方正式包")
+					return
+				}
 				if err != nil {
-					state.status.Set("检查更新失败，请稍后重试")
-					log.Printf("检查应用更新失败: %v", err)
+					state.release.Set(releaseManifest{})
+					state.file.Set("")
+					switch {
+					case errors.Is(err, errUpdateStale):
+						state.status.Set("更新渠道版本低于当前安装版本，请稍后重试")
+					case errors.Is(err, errUpdateManifest):
+						state.status.Set("暂时无法验证更新清单，请稍后重试")
+					default:
+						state.status.Set("无法连接 GitHub 或官网更新服务，请检查网络后重试")
+					}
 					return
 				}
 				if state.release.Get() != release {
 					state.file.Set("")
 				}
 				state.release.Set(release)
-				if release.Version == "" {
+				switch {
+				case release.Version == "" && release.fromWebsite:
+					state.status.Set("已安装官网当前发布的版本")
+				case release.Version == "":
 					state.status.Set("已是最新版本")
-				} else {
+				default:
 					state.status.Set("发现新版本 " + release.Version)
 				}
 			}
@@ -141,8 +160,15 @@ func (a *app) downloadRelease(release releaseManifest) (string, error) {
 	if err := os.MkdirAll(device.Directory, 0700); err != nil {
 		return "", err
 	}
-	client := updateClient(false)
-	for _, source := range rankReleaseSources(context.Background(), client, release) {
+	mirror := updateClient(nil)
+	for _, source := range rankReleaseSources(context.Background(), mirror, release) {
+		client := mirror
+		switch {
+		case source.address == websiteAPKURL:
+			client = updateClient(websiteDownloadHost)
+		case source.index == 0:
+			client = updateClient(githubUpdateHost)
+		}
 		file, err := os.CreateTemp(device.Directory, "download-*.apk")
 		if err != nil {
 			return "", err
@@ -171,7 +197,7 @@ func (a *app) downloadRelease(release releaseManifest) (string, error) {
 			}
 		}
 		os.Remove(file.Name())
-		log.Printf("更新来源 #%d 校验或传输失败: %v", source.index+1, err)
+		log.Printf("更新来源 #%d 校验或传输失败", source.index+1)
 	}
 	return "", fmt.Errorf("没有成功下载并通过校验的来源")
 }

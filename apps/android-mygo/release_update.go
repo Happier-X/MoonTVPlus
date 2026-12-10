@@ -23,11 +23,15 @@ import (
 )
 
 const (
-	releaseRepo = "/Happier-X/MoonTVPlus"
-	releaseWeb  = "https://github.com" + releaseRepo + "/releases"
-	releaseAPI  = "https://api.github.com/repos" + releaseRepo + "/releases"
-	probeBytes  = 256 * 1024
-	maxAPKSize  = 256 * 1024 * 1024
+	releaseRepo        = "/Happier-X/MoonTVPlus"
+	releaseWeb         = "https://github.com" + releaseRepo + "/releases"
+	releaseAPI         = "https://api.github.com/repos" + releaseRepo + "/releases"
+	updateHost         = "tv.370125.xyz"
+	websiteManifestURL = "https://" + updateHost + "/downloads/latest.json"
+	websiteAPKName     = "moontvplus-phone-latest.apk"
+	websiteAPKURL      = "https://" + updateHost + "/downloads/" + websiteAPKName
+	probeBytes         = 256 * 1024
+	maxAPKSize         = 256 * 1024 * 1024
 )
 
 // The empty entry is GitHub direct. Each mirror prepends its base URL (with
@@ -48,6 +52,7 @@ type releaseManifest struct {
 	Size         int64
 	SHA256       string
 	PrefixSHA256 string
+	fromWebsite  bool
 }
 
 func (m releaseManifest) apkName() string {
@@ -105,7 +110,7 @@ func githubUpdateHost(host string) bool {
 	}
 }
 
-func updateClient(trusted bool) *http.Client {
+func updateClient(allowHost func(string) bool) *http.Client {
 	dialer := &net.Dialer{Timeout: 8 * time.Second}
 	transport := &http.Transport{
 		DisableCompression:    true,
@@ -143,7 +148,7 @@ func updateClient(trusted bool) *http.Client {
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) > 3 || !updateURLAllowed(req.URL) || strings.Contains(req.Response.Header.Get("Location"), "#") ||
-				(trusted && !githubUpdateHost(req.URL.Hostname())) {
+				(allowHost != nil && !allowHost(req.URL.Hostname())) {
 				return errors.New("更新地址跳转被拒绝")
 			}
 			return nil
@@ -161,6 +166,9 @@ func updateGET(ctx context.Context, client *http.Client, address, requestRange s
 	}
 	req.Header.Set("User-Agent", "MoonTVPlus Android Updater")
 	req.Header.Set("Accept-Encoding", "identity")
+	if req.URL.Hostname() == "api.github.com" {
+		req.Header.Set("Accept", "application/vnd.github+json")
+	}
 	if requestRange != "" {
 		req.Header.Set("Range", requestRange)
 	}
@@ -168,19 +176,24 @@ func updateGET(ctx context.Context, client *http.Client, address, requestRange s
 }
 
 func releaseMetadata(ctx context.Context, client *http.Client, address string, limit int64) ([]byte, int, error) {
+	data, status, _, err := releaseMetadataWithHeaders(ctx, client, address, limit)
+	return data, status, err
+}
+
+func releaseMetadataWithHeaders(ctx context.Context, client *http.Client, address string, limit int64) ([]byte, int, http.Header, error) {
 	res, err := updateGET(ctx, client, address, "")
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, res.StatusCode, fmt.Errorf("发行信息请求失败（HTTP %d）", res.StatusCode)
+		return nil, res.StatusCode, res.Header, fmt.Errorf("发行信息请求失败（HTTP %d）", res.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if int64(len(data)) > limit {
-		return nil, res.StatusCode, errors.New("发行信息过大")
+		return nil, res.StatusCode, res.Header, errors.New("发行信息过大")
 	}
-	return data, res.StatusCode, err
+	return data, res.StatusCode, res.Header, err
 }
 
 type githubRelease struct {
@@ -211,26 +224,40 @@ func loadReleaseSidecar(ctx context.Context, client *http.Client, version string
 	}
 	var m releaseManifest
 	if json.Unmarshal(data, &m) != nil || m.Version != version || !m.valid() || m.PrefixSHA256 == "" {
-		return releaseManifest{}, status, errors.New("发行校验清单无效")
+		return releaseManifest{}, status, errUpdateManifest
 	}
 	return m, status, nil
 }
 
-func apiReleaseManifest(ctx context.Context, client *http.Client, release githubRelease) (releaseManifest, error) {
+func apiReleaseManifest(ctx context.Context, client *http.Client, release githubRelease, best int64) (releaseManifest, error) {
 	match := clientTag.FindStringSubmatch(release.Tag)
 	if match == nil || release.Draft == nil || *release.Draft || release.Prerelease == nil || *release.Prerelease {
 		return releaseManifest{}, nil
 	}
 	m := releaseManifest{Version: match[1], VersionCode: buildCode(release.Body)}
+	if m.VersionCode > 0 && m.VersionCode <= best {
+		return releaseManifest{}, nil
+	}
+	var hasSidecar bool
 	for _, asset := range release.Assets {
 		switch asset.Name {
 		case m.apkName() + ".json":
-			manifest, _, err := loadReleaseSidecar(ctx, client, m.Version)
-			return manifest, err
+			hasSidecar = true
 		case m.apkName():
 			m.Size = asset.Size
 			m.SHA256, _ = strings.CutPrefix(asset.Digest, "sha256:")
 		}
+	}
+	if hasSidecar {
+		sidecar, _, err := loadReleaseSidecar(ctx, client, m.Version)
+		if err != nil {
+			return releaseManifest{}, err
+		}
+		if sidecar.Size != m.Size || (m.SHA256 != "" && sidecar.SHA256 != m.SHA256) ||
+			(m.VersionCode != 0 && sidecar.VersionCode != m.VersionCode) {
+			return releaseManifest{}, errUpdateManifest
+		}
+		return sidecar, nil
 	}
 	if !m.valid() {
 		return releaseManifest{}, nil
@@ -238,33 +265,82 @@ func apiReleaseManifest(ctx context.Context, client *http.Client, release github
 	return m, nil
 }
 
+var (
+	errUpdateManifest = errors.New("更新清单无效")
+	errUpdateStale    = errors.New("发行渠道尚未同步到已安装版本")
+)
+
+func newerRelease(m releaseManifest, installed int64) (releaseManifest, error) {
+	switch {
+	case !m.valid():
+		return releaseManifest{}, errUpdateManifest
+	case m.VersionCode < installed:
+		return releaseManifest{}, errUpdateStale
+	case m.VersionCode == installed:
+		return releaseManifest{fromWebsite: m.fromWebsite}, nil
+	default:
+		return m, nil
+	}
+}
+
 func githubAPIUpdate(ctx context.Context, client *http.Client, installed int64) (releaseManifest, error) {
-	var latest githubRelease
-	data, _, err := releaseMetadata(ctx, client, releaseAPI+"/latest", 2<<20)
+	// Repository-wide Latest can be a server release or an older client.
+	// Look further when a page contains no usable Android release. Build the
+	// next URL locally so the Link header cannot change the request host.
+	for page := 1; page <= 4; page++ {
+		address := fmt.Sprintf("%s?per_page=20&page=%d", releaseAPI, page)
+		data, _, headers, err := releaseMetadataWithHeaders(ctx, client, address, 4<<20)
+		if err != nil {
+			return releaseManifest{}, err
+		}
+		var releases []githubRelease
+		if json.Unmarshal(data, &releases) != nil {
+			return releaseManifest{}, errUpdateManifest
+		}
+		var best releaseManifest
+		for _, release := range releases {
+			m, err := apiReleaseManifest(ctx, client, release, best.VersionCode)
+			if err != nil {
+				return releaseManifest{}, err
+			}
+			if m.VersionCode > best.VersionCode {
+				best = m
+			}
+		}
+		if best.VersionCode >= installed {
+			return newerRelease(best, installed)
+		}
+		if !strings.Contains(strings.Join(headers.Values("Link"), ","), `rel="next"`) {
+			return newerRelease(best, installed)
+		}
+	}
+	return releaseManifest{}, errUpdateManifest
+}
+
+func githubWebUpdate(ctx context.Context, client *http.Client, installed int64) (releaseManifest, error) {
+	index, _, err := releaseMetadata(ctx, client, releaseWeb, 4<<20)
 	if err != nil {
 		return releaseManifest{}, err
 	}
-	if err = json.Unmarshal(data, &latest); err != nil {
-		return releaseManifest{}, err
-	}
-	best, err := apiReleaseManifest(ctx, client, latest)
-	if err != nil {
-		return releaseManifest{}, err
-	}
-	// The repository-wide Latest badge may point at the server or an older client.
-	data, _, err = releaseMetadata(ctx, client, releaseAPI+"?per_page=20", 4<<20)
-	if err != nil {
-		return releaseManifest{}, err
-	}
-	var releases []githubRelease
-	if err = json.Unmarshal(data, &releases); err != nil {
-		return releaseManifest{}, err
-	}
-	for _, release := range releases {
-		if release.Tag == latest.Tag && best.Version != "" {
+	var best releaseManifest
+	for _, section := range releaseSection.FindAllStringSubmatch(string(index), -1) {
+		// Anonymous pages omit drafts and place the prerelease badge before the notes.
+		header, _, found := strings.Cut(section[2], "markdown-body")
+		if !found || strings.Contains(strings.ToLower(html.UnescapeString(htmlTags.ReplaceAllString(header, " "))), "pre-release") {
 			continue
 		}
-		m, err := apiReleaseManifest(ctx, client, release)
+		match := clientTag.FindStringSubmatch(section[1])
+		if match == nil {
+			continue
+		}
+		code := buildCode(html.UnescapeString(htmlTags.ReplaceAllString(section[2], " ")))
+		if code > 0 && code <= best.VersionCode {
+			continue
+		}
+		m, status, err := loadReleaseSidecar(ctx, client, match[1])
+		if status == http.StatusNotFound && code > 0 {
+			m, err = legacyWebManifest(ctx, client, match[1], code)
+		}
 		if err != nil {
 			return releaseManifest{}, err
 		}
@@ -272,75 +348,29 @@ func githubAPIUpdate(ctx context.Context, client *http.Client, installed int64) 
 			best = m
 		}
 	}
-	if best.VersionCode <= installed {
-		return releaseManifest{}, nil
-	}
-	return best, nil
+	return newerRelease(best, installed)
 }
 
-func githubWebUpdate(ctx context.Context, client *http.Client, installed int64) (releaseManifest, error) {
-	// The public Latest redirect identifies a published, non-prerelease tag.
-	latestClient := *client
-	latestClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	res, err := updateGET(ctx, &latestClient, releaseWeb+"/latest", "")
-	var latestTag string
-	if err == nil {
-		location, locErr := res.Location()
-		res.Body.Close()
-		if res.StatusCode == http.StatusFound && locErr == nil &&
-			updateURLAllowed(location) && location.Hostname() == "github.com" {
-			latestTag, _ = strings.CutPrefix(location.Path, releaseRepo+"/releases/tag/")
-		}
-	}
-	var best releaseManifest
-	if match := clientTag.FindStringSubmatch(latestTag); match != nil {
-		m, _, sidecarErr := loadReleaseSidecar(ctx, client, match[1])
-		if sidecarErr == nil && m.VersionCode > installed {
-			best = m
-		}
-	}
-	index, _, err := releaseMetadata(ctx, client, releaseWeb, 4<<20)
+func websiteUpdate(ctx context.Context, client *http.Client, installed int64) (releaseManifest, error) {
+	data, _, err := releaseMetadata(ctx, client, websiteManifestURL, 64*1024)
 	if err != nil {
-		if best.Version != "" {
-			return best, nil
-		}
 		return releaseManifest{}, err
 	}
-	for _, section := range releaseSection.FindAllStringSubmatch(string(index), -1) {
-		if section[1] == latestTag && best.Version != "" {
-			continue
-		}
-		// Drafts are absent from the anonymous index. GitHub places the
-		// Pre-release badge before the release notes (markdown-body).
-		header, _, found := strings.Cut(section[2], "markdown-body")
-		if !found || (section[1] != latestTag &&
-			strings.Contains(strings.ToLower(html.UnescapeString(htmlTags.ReplaceAllString(header, " "))), "pre-release")) {
-			continue
-		}
-		match := clientTag.FindStringSubmatch(section[1])
-		if match == nil {
-			continue
-		}
-		version := match[1]
-		m, status, err := loadReleaseSidecar(ctx, client, version)
-		if status == http.StatusNotFound {
-			code := buildCode(html.UnescapeString(htmlTags.ReplaceAllString(section[2], " ")))
-			if code <= max(installed, best.VersionCode) {
-				continue
-			}
-			m, err = legacyWebManifest(ctx, client, version, code)
-		}
-		if err != nil {
-			return releaseManifest{}, err
-		}
-		if m.VersionCode > max(installed, best.VersionCode) {
-			best = m
+	var feed struct {
+		Version     string
+		VersionCode int64
+		APK         struct {
+			Name, URL, SHA256 string
+			Size              int64
 		}
 	}
-	if best.Version == "" && !releaseSection.Match(index) {
-		return best, errors.New("无法识别公开发行列表")
+	if json.Unmarshal(data, &feed) != nil || feed.APK.Name != websiteAPKName || feed.APK.URL != websiteAPKURL {
+		return releaseManifest{}, errUpdateManifest
 	}
-	return best, nil
+	return newerRelease(releaseManifest{
+		Version: feed.Version, VersionCode: feed.VersionCode, Size: feed.APK.Size,
+		SHA256: feed.APK.SHA256, fromWebsite: true,
+	}, installed)
 }
 
 func legacyWebManifest(ctx context.Context, client *http.Client, version string, code int64) (releaseManifest, error) {
@@ -378,15 +408,38 @@ func legacyWebManifest(ctx context.Context, client *http.Client, version string,
 	return m, nil
 }
 
+func websiteDownloadHost(host string) bool {
+	return host == updateHost || githubUpdateHost(host)
+}
+
 func checkReleaseUpdate(ctx context.Context, installed int64) (releaseManifest, error) {
-	client := updateClient(true)
+	return checkReleaseSources(ctx, updateClient(githubUpdateHost), updateClient(func(host string) bool {
+		return host == updateHost
+	}), installed)
+}
+
+func checkReleaseSources(ctx context.Context, github, website *http.Client, installed int64) (releaseManifest, error) {
 	api, cancel := context.WithTimeout(ctx, 8*time.Second)
-	m, err := githubAPIUpdate(api, client, installed)
+	m, apiErr := githubAPIUpdate(api, github, installed)
 	cancel()
-	if err == nil {
+	if apiErr == nil {
 		return m, nil
 	}
-	return githubWebUpdate(ctx, client, installed)
+
+	web, cancel := context.WithTimeout(ctx, 8*time.Second)
+	m, webErr := githubWebUpdate(web, github, installed)
+	cancel()
+	if webErr == nil {
+		return m, nil
+	}
+
+	site, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	m, siteErr := websiteUpdate(site, website, installed)
+	if siteErr == nil {
+		return m, nil
+	}
+	return releaseManifest{}, errors.Join(apiErr, webErr, siteErr)
 }
 
 func probeRelease(ctx context.Context, client *http.Client, address string, size int64) (string, int64, error) {
@@ -419,7 +472,7 @@ type releaseProbe struct {
 func rankReleaseSources(ctx context.Context, client *http.Client, m releaseManifest) []releaseProbe {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	direct := updateClient(true)
+	direct := updateClient(githubUpdateHost)
 	results := make(chan releaseProbe, len(releaseSources))
 	for i, prefix := range releaseSources {
 		go func() {
@@ -451,18 +504,24 @@ collect:
 	}
 	// For older releases, GitHub direct supplies the trusted sample. Without
 	// an official sample there is no way to validate a mirror's probe.
-	if expected == "" {
+	if expected == "" && !m.fromWebsite {
 		return nil
 	}
-	ranked = slices.DeleteFunc(ranked, func(r releaseProbe) bool {
-		return r.digest != expected
-	})
+	if expected != "" {
+		ranked = slices.DeleteFunc(ranked, func(r releaseProbe) bool {
+			return r.digest != expected
+		})
+	}
 	slices.SortStableFunc(ranked, func(a, b releaseProbe) int {
 		if a.elapsed != b.elapsed {
 			return cmp.Compare(a.elapsed, b.elapsed)
 		}
 		return a.index - b.index
 	})
+	if m.fromWebsite {
+		// The website pins the complete digest, but may not support byte ranges.
+		ranked = append([]releaseProbe{{index: len(releaseSources), address: websiteAPKURL}}, ranked...)
+	}
 	return ranked
 }
 
@@ -486,7 +545,7 @@ func fetchReleaseAPK(ctx context.Context, client *http.Client, m releaseManifest
 		return err
 	}
 	sum := sha256.Sum256(head)
-	if hex.EncodeToString(sum[:]) != source.digest {
+	if source.digest != "" && hex.EncodeToString(sum[:]) != source.digest {
 		return errors.New("安装包与测速数据不一致")
 	}
 	digest := sha256.New()
