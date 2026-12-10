@@ -1,17 +1,11 @@
 package main
 
-// MoonTVPlus 的 MyGo 预览客户端（首版，最小可审查候选）。
-//
-// 界面形态：MyGo 原生 Go UI（package ui），不使用 WebView 套网页。
-// 最短路径：站点地址 + 登录 -> 搜索 -> 详情 -> HLS 播放。
-// 站点契约与字段见 api.go 顶部注释与 README。
-
 import (
 	"context"
 	"errors"
 	"fmt"
 	"log"
-	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,11 +15,14 @@ import (
 )
 
 var (
-	pageStyle   = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(12))
-	titleStyle  = s.Of(s.FontSize(20), s.FontWeight(s.Bold))
-	mutedStyle  = s.TextColor(s.Palette.TextMuted)
-	dangerStyle = s.TextColor(s.Palette.Danger)
-	rowStyle    = s.Of(s.Width(s.Fill), s.Gap(10), s.Align(s.Center))
+	pageStyle    = s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(12))
+	titleStyle   = s.Of(s.FontSize(23), s.FontWeight(s.Bold))
+	mutedStyle   = s.TextColor(s.Palette.TextMuted)
+	dangerStyle  = s.TextColor(s.Palette.Danger)
+	rowStyle     = s.Of(s.Width(s.Fill), s.Gap(10), s.Align(s.Center))
+	touchStyle   = s.Of(s.MinHeight(48), s.Radius(24))
+	brandStyle   = s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.TextColor(s.Hex("#27ae60")))
+	primaryStyle = s.Of(touchStyle, s.Width(s.Fill), s.Background(s.Hex("#197743")), s.TextColor(s.Hex("#ffffff")))
 )
 
 type app struct {
@@ -44,9 +41,6 @@ type app struct {
 	query    *ui.Signal[string]
 	results  *ui.Signal[[]searchResult]
 	searched *ui.Signal[bool]
-
-	player videoPlayer
-	saved  map[string]int64 // source+"+"+id -> 已保存的毫秒位置（只在主线程读写）
 }
 
 func main() {
@@ -66,6 +60,10 @@ func main() {
 
 func newApp() *app {
 	store := newDeviceStore()
+	if err := store.importNSHSession(); err != nil {
+		// Legacy storage contains a token. Keep read/parse errors out of logs.
+		log.Print("无法导入旧版站点或登录信息")
+	}
 	saved := store.loadSettings()
 	token, err := store.loadToken()
 	if err != nil {
@@ -93,41 +91,51 @@ func newApp() *app {
 		notice:   ui.NewSignal(startNotice),
 		busy:     ui.NewSignal(false),
 		query:    ui.NewSignal(saved.LastQuery),
-		results:  ui.NewSignal([]searchResult{}),
+		results:  ui.NewSignalFunc[[]searchResult](nil, nil),
 		searched: ui.NewSignal(false),
-		saved:    map[string]int64{},
 	}
-	a.api.onRenew = a.saveRenewedToken
+	a.bindSession(a.api)
 	return a
 }
 
 // saveRenewedToken 把 /api/auth/refresh 换到的新 token 写回本地会话。
-func (a *app) saveRenewedToken(token string) {
-	if err := a.store.saveToken(token); err != nil {
-		log.Printf("保存续期会话失败：%v", err)
+func (a *app) bindSession(client *apiClient) {
+	client.onRenew = func(token string) {
+		a.win.Update(func() {
+			if a.api == client && a.signedIn.Get() {
+				if err := a.store.saveToken(token); err != nil {
+					log.Printf("保存续期会话失败：%v", err)
+				}
+			}
+		})
 	}
 }
 
 // view 是窗口的根视图：一个 Router，页面与控件都在 main.go 里。
 func (a *app) view() {
+	light := ui.LightTheme().WithAccent(s.Hex("#197743"))
+	dark := ui.DarkTheme().WithAccent(s.Hex("#52c77a"))
+	light.Background = s.Hex("#f8f9fa")
+	dark.Background = s.Hex("#121212")
+	ui.Current().SetThemes(light, dark)
 	// 手机上交给系统导航栈：顶部标题栏、Android 返回键都由系统处理。
 	a.router.SystemStack = true
-
-	// 离开播放页就销毁播放器，避免返回后声音继续。
-	ui.Effect(func() {
-		path := a.router.Path()
-		if a.player != nil && !strings.HasPrefix(path, "/play/") {
-			a.player.Close()
-			a.player = nil
-		}
-	})
 
 	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
 		a.router.View(func(r *ui.Route) {
 			switch {
 			case r.Match("/"):
 				r.Title("MoonTVPlus")
+				ui.Show(a.signedIn, a.homePage, a.accountPage)
+			case r.Match("/account"):
+				r.Title("我的")
 				a.accountPage()
+			case r.Match("/favorites"):
+				r.Title("收藏")
+				a.libraryPage(true)
+			case r.Match("/history"):
+				r.Title("观看历史")
+				a.libraryPage(false)
 			case r.Match("/search"):
 				r.Title("搜索")
 				a.searchPage()
@@ -136,11 +144,20 @@ func (a *app) view() {
 				a.detailPage(r.Param("id"), r.Query("source"))
 			case r.Match("/play/{id}/{index}"):
 				r.Title("播放")
-				a.playPage(r.Param("id"), r.Query("source"), r.Param("index"))
+				a.playPage(r.Param("id"), r.Query("source"), r.Param("index"), r.Query("position"))
+			case r.Match("/direct"):
+				r.Title("直链播放")
+				a.directPage()
+			case r.Match("/live"):
+				r.Title("电视直播")
+				a.livePage("")
+			case r.Match("/live/channels"):
+				r.Title("频道")
+				a.livePage(r.Query("source"))
 			default:
 				ui.Text("页面不存在").Style(mutedStyle)
 			}
-		})
+		}).Style(s.Width(s.Fill), s.Grow(1))
 	})
 }
 
@@ -148,40 +165,31 @@ func (a *app) view() {
 func (a *app) accountPage() {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Column().Style(pageStyle).Children(func() {
-			ui.Text("MoonTVPlus · MyGo 预览").Style(titleStyle)
-			ui.Text("首版只接通一条路径：站点登录、搜索、详情、HLS 播放。").Style(mutedStyle)
-			ui.Text("预览版只支持 HTTPS 站点：http:// 地址会被拒绝，也不会发出请求（见 ACCEPTANCE.md）。").Style(mutedStyle)
-
-			ui.TextInput(a.siteURL).
-				Placeholder("https://你的站点").
-				Label("站点地址").
-				Autocorrect(false)
+			a.backButton()
+			ui.Text("MoonTVPlus").Style(brandStyle)
 
 			ui.Show(a.signedIn, func() {
-				ui.Text("已保存登录会话").Style(mutedStyle)
+				ui.Text(a.api.base).Style(mutedStyle)
 				ui.Text(func() string {
 					if name := strings.TrimSpace(a.username.Get()); name != "" {
 						return "账号：" + name
 					}
 					return "账号：站点单密码模式"
 				}).Style(mutedStyle)
-				ui.Button("开始搜索").Style(s.Width(s.Fill)).OnClick(func() {
-					a.notice.Set("")
-					a.router.Push("/search")
-				})
-				ui.Button("清除会话并重新登录").Style(s.Width(s.Fill)).OnClick(func() {
+				ui.Button("退出登录").Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
 					a.signOut()
 				})
 			}, func() {
+				ui.Text("登录你的站点").Style(titleStyle)
+				ui.TextInput(a.siteURL).Placeholder("https://你的站点").Autocorrect(false).
+					Label("站点地址").Style(s.Width(s.Fill), s.MinHeight(48))
 				ui.TextInput(a.username).
 					Placeholder("用户名（站点单密码模式可留空）").
-					Label("用户名").
-					Autocorrect(false)
+					Autocorrect(false).Label("用户名").Style(s.Width(s.Fill), s.MinHeight(48))
 				ui.TextInput(a.password).
 					Placeholder("密码").
-					Label("密码").
-					Password(true)
-				ui.Button("保存站点并登录").Style(s.Width(s.Fill)).OnClick(func() {
+					Password(true).OnSubmit(a.signIn).Label("密码").Style(s.Width(s.Fill), s.MinHeight(48))
+				ui.PrimaryButton("登录").Style(primaryStyle).Disabled(a.busy).OnClick(func() {
 					a.signIn()
 				})
 			})
@@ -194,29 +202,33 @@ func (a *app) accountPage() {
 	})
 }
 
-// searchPage 是首版的内容入口（只做搜索，不做首页推荐）。
 func (a *app) searchPage() {
 	ui.Column().Style(pageStyle).Children(func() {
+		a.backButton()
+		ui.Text("搜索").Style(titleStyle)
 		ui.Row().Style(rowStyle).Children(func() {
 			ui.TextInput(a.query).
 				Placeholder("输入片名").
-				Label("搜索").
 				Autocorrect(false).
 				OnSubmit(func() {
 					a.searchNow()
 				}).
-				Style(s.Grow(1))
-			ui.Button("搜索").OnClick(func() {
+				Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
+			ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
 				a.searchNow()
 			})
 		})
 
-		ui.Text(func() string {
-			return fmt.Sprintf("%d 条结果", len(a.results.Get()))
-		}).Style(mutedStyle)
-		ui.Show(func() bool { return a.searched.Get() && len(a.results.Get()) == 0 }, func() {
-			ui.Text("没有搜索到结果").Style(mutedStyle)
+		ui.Show(a.busy, func() { ui.Text("正在搜索…").Style(mutedStyle) })
+		ui.Show(a.searched, func() {
+			ui.Text(func() string {
+				if count := len(a.results.Get()); count > 0 {
+					return fmt.Sprintf("%d 条结果", count)
+				}
+				return "没有搜索到结果"
+			}).Style(mutedStyle)
 		})
+		a.noticeLine()
 
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -228,7 +240,6 @@ func (a *app) searchPage() {
 			})
 		})
 
-		a.noticeLine()
 	})
 }
 
@@ -243,13 +254,8 @@ func (a *app) resultRow(item searchResult) {
 	if item.Remarks != "" {
 		meta = append(meta, item.Remarks)
 	}
-	label := item.Title
-	if len(meta) > 0 {
-		label += "  ·  " + strings.Join(meta, " · ")
-	}
-
-	ui.Button(label).Style(s.Width(s.Fill)).OnClick(func() {
-		a.router.Push("/detail/" + url.PathEscape(item.ID) + "?source=" + url.QueryEscape(item.Source))
+	a.mediaRow(item.Title, strings.Join(meta, " · "), item.Poster, func() {
+		a.openDetail(item.Source, item.ID)
 	})
 }
 
@@ -264,6 +270,7 @@ func (a *app) detailPage(id, source string) {
 	problem := ui.NewSignal("")
 
 	ui.Column().Style(pageStyle).Children(func() {
+		a.backButton()
 		ui.Show(func() bool { return problem.Get() != "" }, func() {
 			ui.Text(problem).Style(dangerStyle)
 		})
@@ -275,19 +282,16 @@ func (a *app) detailPage(id, source string) {
 		})
 	})
 
-	go func() {
-		client := a.api
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
+	a.load(func(ctx context.Context, client *apiClient) func() {
 		res, err := client.detail(ctx, source, id, false)
-		a.win.Update(func() {
+		return func() {
 			if err != nil {
 				problem.Set(humanError(err))
 				return
 			}
 			detail.Set(&res)
-		})
-	}()
+		}
+	})
 }
 
 func (a *app) detailBody(detail *searchResult) {
@@ -303,14 +307,15 @@ func (a *app) detailBody(detail *searchResult) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(10)).Children(func() {
-		ui.Text(detail.Title).Style(titleStyle)
-		if len(meta) > 0 {
-			ui.Text(strings.Join(meta, " · ")).Style(mutedStyle)
-		}
-		ui.Textf("共 %d 集", len(detail.Episodes)).Style(mutedStyle)
-
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+				a.mediaRow(detail.Title, strings.Join(meta, " · "), detail.Poster, nil)
+				if desc := plainDescription(detail.Desc); desc != "" {
+					ui.Text(desc)
+				}
+				a.favoriteButton(detail)
+				a.sourceChoices(detail)
+				ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
 				for index := range detail.Episodes {
 					a.episodeRow(detail, index)
 				}
@@ -321,143 +326,146 @@ func (a *app) detailBody(detail *searchResult) {
 
 func (a *app) episodeRow(detail *searchResult, index int) {
 	label := episodeLabel(detail, index)
-	ui.Button(label).Style(s.Width(s.Fill)).OnClick(func() {
-		a.router.Push(fmt.Sprintf(
-			"/play/%s/%d?source=%s",
-			url.PathEscape(detail.ID), index, url.QueryEscape(detail.Source),
-		))
+	ui.Button(label).Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
+		a.openPlayback(detail.Source, detail.ID, index, 0)
 	})
 }
 
 // playPage 取一次 fresh 分集（/api/source-detail），再交给平台播放器。
-func (a *app) playPage(id, source, indexRaw string) {
-	if source == "" {
-		ui.Text("缺少 source 参数，无法播放").Style(dangerStyle)
-		return
-	}
-
+func (a *app) playPage(id, source, indexRaw, positionRaw string) {
 	index := atoi(indexRaw)
-	if index < 0 {
-		ui.Text("分集序号无效").Style(dangerStyle)
-		return
-	}
-
+	position, _ := strconv.ParseInt(positionRaw, 10, 64)
 	detail := ui.NewSignal[*searchResult](nil)
 	problem := ui.NewSignal("")
-	state := ui.NewSignal(videoState{})
-
-	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12), s.Gap(8))).Children(func() {
+	ui.Column().Style(pageStyle).Children(func() {
+		a.backButton()
 		ui.Show(func() bool { return problem.Get() != "" }, func() {
 			ui.Text(problem).Style(dangerStyle)
 		})
 		ui.Show(func() bool { return detail.Get() == nil && problem.Get() == "" }, func() {
-			ui.Text("取播放地址中…").Style(mutedStyle)
+			ui.Text("正在获取播放地址…").Style(mutedStyle)
 		})
 		ui.Show(func() bool { return detail.Get() != nil }, func() {
-			a.playBody(detail.Get(), index, state)
+			a.playBody(detail.Get(), index, position)
 		})
 	})
-
-	go func() {
-		client := a.api
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
+	a.load(func(ctx context.Context, client *apiClient) func() {
 		res, err := client.detail(ctx, source, id, true)
-		a.win.Update(func() {
+		return func() {
 			if err != nil {
 				problem.Set(humanError(err))
 				return
 			}
 			detail.Set(&res)
-		})
-	}()
+		}
+	})
 }
 
-func (a *app) playBody(detail *searchResult, index int, state *ui.Signal[videoState]) {
-	if index >= len(detail.Episodes) {
-		ui.Textf("分集序号超出范围（共 %d 集）", len(detail.Episodes)).Style(dangerStyle)
+func (a *app) playBody(detail *searchResult, index int, position int64) {
+	if index < 0 || index >= len(detail.Episodes) {
+		ui.Text("该分集已不可用").Style(dangerStyle)
 		return
 	}
+	ui.Text(detail.Title + " · " + episodeLabel(detail, index)).Style(titleStyle)
+	lastSaved := max(0, position) * 1000
+	a.playVideo(a.api.vodURL(detail, index), position, func(current videoState) {
+		if current.PositionMS >= 5000 && current.DurationMS > 0 &&
+			absMilliseconds(current.PositionMS-lastSaved) >= 5000 {
+			lastSaved = current.PositionMS
+			a.saveProgress(detail, index, current)
+		}
+	})
+	if index+1 < len(detail.Episodes) {
+		ui.Button("下一集").Style(touchStyle).OnClick(func() {
+			a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0))
+		})
+	}
+}
 
-	// HTTPS-only：http 直链、站内相对地址都在这里被拦下，不进播放器、不放行。
-	episode := strings.TrimSpace(detail.Episodes[index])
+func (a *app) playVideo(episode string, position int64, save func(videoState)) {
+	episode = strings.TrimSpace(episode)
 	if problem := playbackURLProblem(episode); problem != "" {
 		ui.Text(problem).Style(dangerStyle)
 		return
 	}
-
-	if a.player != nil {
-		a.player.Close()
-		a.player = nil
-	}
-
-	player, err := newVideoPlayer(a.win, episode, true)
+	player, err := newVideoPlayer(a.win, episode, position <= 0)
 	if err != nil {
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
 		ui.Text(err.Error()).Style(mutedStyle)
-		ui.Text("首版内嵌播放依赖 MyGo videoplayer 插件（Android 上是 MediaPlayer）；桌面开发环境没有播放器属正常。").Style(mutedStyle)
 		return
 	}
-	a.player = player
-
+	state := ui.NewSignal(videoState{})
+	resume := position > 0
 	player.OnState(func(current videoState) {
 		state.Set(current)
-		a.maybeSaveProgress(detail, index, current)
+		if resume && current.Ready {
+			resume = false
+			player.Seek(min(position*1000, max(0, current.DurationMS-1000)))
+			player.Play()
+		} else if !current.Playing {
+			save(current)
+		}
 	})
-
-	ui.Text(detail.Title + "  ·  " + episodeLabel(detail, index)).Style(s.FontSize(15), s.FontWeight(s.Bold))
-
+	ui.OnCleanup(func() {
+		save(player.State())
+		player.Close()
+	})
 	ui.Show(func() bool { return state.Get().Error != "" }, func() {
-		ui.Text(func() string { return "播放器报错：" + state.Get().Error }).Style(dangerStyle)
+		ui.Text(func() string { return "播放失败 · " + state.Get().Error }).Style(dangerStyle)
 	})
-
-	ui.WebView(player.Element()).Style(s.Width(s.Fill), s.Grow(1))
-
-	ui.Row().Style(rowStyle).Children(func() {
-		ui.Button(func() string {
+	ui.Show(func() bool { return !state.Get().Ready && state.Get().Error == "" }, func() {
+		ui.Text("正在缓冲…").Style(mutedStyle)
+	})
+	player.Mount().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(160))
+	ui.Show(func() bool { return state.Get().DurationMS > 0 }, func() {
+		ui.ProgressBar(func() float64 {
+			current := state.Get()
+			return float64(current.PositionMS) / float64(max(1, current.DurationMS))
+		}).Style(s.Width(s.Fill))
+	})
+	ui.Row().Style(rowStyle, s.Justify(s.Center)).Children(func() {
+		ui.Button("−10 秒").Style(touchStyle).OnClick(func() {
+			player.Seek(max(0, player.State().PositionMS-10000))
+		})
+		ui.PrimaryButton(func() string {
 			if state.Get().Playing {
 				return "暂停"
 			}
 			return "播放"
-		}).OnClick(func() {
+		}).Style(touchStyle).Disabled(func() bool { return !state.Get().Ready }).OnClick(func() {
 			if player.State().Playing {
 				player.Pause()
 			} else {
 				player.Play()
 			}
 		})
-		ui.Text(func() string {
-			current := state.Get()
-			if current.DurationMS <= 0 {
-				return "时长未知"
+		ui.Button("+10 秒").Style(touchStyle).OnClick(func() {
+			current := player.State()
+			if current.DurationMS > 0 {
+				player.Seek(min(current.DurationMS, current.PositionMS+10000))
 			}
-			return clock(current.PositionMS) + " / " + clock(current.DurationMS)
-		}).Style(mutedStyle)
-		ui.Button("关闭").OnClick(func() {
-			player.Close()
-			a.player = nil
-			a.router.Back()
 		})
 	})
-
-	ui.Text("首版不提供进度条拖动、字幕、弹幕与画质切换；暂停时会把进度写入站点播放记录。只播放 https:// 直链。").Style(mutedStyle)
+	rates := []float64{1, 1.25, 1.5, 2, 0.75}
+	rateIndex := ui.NewSignal(0)
+	ui.Button(func() string { return fmt.Sprintf("%g×", rates[rateIndex.Get()]) }).
+		Style(touchStyle, s.AlignSelf(s.Start)).
+		Disabled(func() bool { return !state.Get().Ready }).
+		OnClick(func() {
+			next := (rateIndex.Get() + 1) % len(rates)
+			rateIndex.Set(next)
+			player.SetRate(rates[next])
+		})
+	ui.Text(func() string {
+		current := state.Get()
+		if current.DurationMS <= 0 {
+			return clock(current.PositionMS)
+		}
+		return clock(current.PositionMS) + " / " + clock(current.DurationMS)
+	}).Style(mutedStyle)
 }
 
-// maybeSaveProgress 在暂停/停下时把进度写回 /api/playrecords，5 秒内的重复位置不重发。
-func (a *app) maybeSaveProgress(detail *searchResult, index int, current videoState) {
-	if current.Playing || current.Ended {
-		return
-	}
-	if current.PositionMS < 5000 || current.DurationMS <= 0 {
-		return
-	}
-
-	key := detail.Source + "+" + detail.ID
-	if last, ok := a.saved[key]; ok && absMilliseconds(current.PositionMS-last) < 5000 {
-		return
-	}
-	a.saved[key] = current.PositionMS
-
+func (a *app) saveProgress(detail *searchResult, index int, current videoState) {
 	record := playRecord{
 		Title:         detail.Title,
 		SourceName:    detail.SourceName,
@@ -468,7 +476,7 @@ func (a *app) maybeSaveProgress(detail *searchResult, index int, current videoSt
 		PlayTime:      current.PositionMS / 1000,
 		TotalTime:     current.DurationMS / 1000,
 		SaveTime:      time.Now().UnixMilli(),
-		SearchTitle:   a.query.Get(),
+		SearchTitle:   detail.Title,
 	}
 
 	client := a.api
@@ -512,7 +520,7 @@ func (a *app) signIn() {
 				return
 			}
 			if result.Token == "" {
-				a.notice.Set("站点没有返回登录 token（可能未启用 PASSWORD），首版无法继续")
+				a.notice.Set("站点没有返回客户端会话")
 				return
 			}
 			if err := a.store.saveToken(result.Token); err != nil {
@@ -527,11 +535,10 @@ func (a *app) signIn() {
 				log.Printf("保存站点设置失败：%v", err)
 			}
 			a.api = newAPIClient(base, result.Token)
-			a.api.onRenew = a.saveRenewedToken
+			a.bindSession(a.api)
 			a.password.Set("")
 			a.signedIn.Set(true)
 			a.notice.Set("")
-			a.router.Push("/search")
 		})
 	}()
 }
@@ -542,6 +549,11 @@ func (a *app) signOut() {
 	}
 	a.api = newAPIClient(a.siteURL.Get(), "")
 	a.signedIn.Set(false)
+	a.query.Set("")
+	a.results.Set(nil)
+	a.searched.Set(false)
+	a.busy.Set(false)
+	a.router.Back()
 	a.notice.Set("")
 }
 
@@ -558,6 +570,7 @@ func (a *app) searchNow() {
 	a.notice.Set("")
 	a.searched.Set(false)
 	a.busy.Set(true)
+	a.results.Set(nil)
 
 	client := a.api
 	go func() {
@@ -566,13 +579,16 @@ func (a *app) searchNow() {
 		items, err := client.search(ctx, query)
 
 		a.win.Update(func() {
+			if a.api != client {
+				return
+			}
 			a.busy.Set(false)
-			a.searched.Set(true)
 			if err != nil {
 				a.notice.Set(humanError(err))
 				return
 			}
 			a.results.Set(items)
+			a.searched.Set(true)
 			if saveErr := a.store.saveSettings(settings{
 				SiteURL:   a.siteURL.Get(),
 				Username:  strings.TrimSpace(a.username.Get()),

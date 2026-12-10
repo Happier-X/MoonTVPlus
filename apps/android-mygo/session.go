@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -57,6 +58,39 @@ func (d *deviceStore) settingsPath() string {
 	return filepath.Join(d.dir, settingsName)
 }
 
+// NSH 1.9.43 stores its string map in files/nsh/<app ID>/storage.json.
+// MyGo uses files/<app name> as PathUserData. Leave the NSH file intact.
+func (d *deviceStore) importNSHSession() error {
+	if runtime.GOOS != "android" || d.dir == "" {
+		return nil
+	}
+	// A saved MyGo config also records that import already ran, so signing
+	// out cannot restore an old token at the next startup.
+	if _, err := os.Stat(d.settingsPath()); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	path := filepath.Join(filepath.Dir(d.dir), "nsh", "com.moontvplus.phone", "storage.json")
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var legacy map[string]string
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if _, err := normalizeSiteURL(legacy["server"]); err == nil && legacy["token"] != "" {
+		if err := d.saveToken(legacy["token"]); err != nil {
+			return err
+		}
+	}
+	return d.saveSettings(settings{
+		SiteURL: legacy["server"], Username: legacy["username"], LastQuery: legacy["last_search"],
+	})
+}
+
 func (d *deviceStore) loadSettings() settings {
 	var s settings
 	path := d.settingsPath()
@@ -83,7 +117,16 @@ func (d *deviceStore) saveSettings(s settings) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	file, err := os.CreateTemp(d.dir, "settings-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func (d *deviceStore) loadToken() (string, error) {

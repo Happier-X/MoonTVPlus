@@ -31,8 +31,8 @@ const (
 )
 
 var (
-	errBaseNotHTTPS  = errors.New("站点地址不是 HTTPS：预览版只支持 https:// 站点，不会发出请求（见 ACCEPTANCE.md）")
-	errRedirectPlain = errors.New("站点把请求重定向到了非 HTTPS 地址，预览版拒绝跟随")
+	errBaseNotHTTPS  = errors.New("站点必须使用 HTTPS，地址应以 https:// 开头")
+	errRedirectPlain = errors.New("站点重定向到了非 HTTPS 地址，请检查站点配置")
 )
 
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。

@@ -5,7 +5,10 @@ module github.com/Happier-X/MoonTVPlus/apps/android-mygo
 // 具体补丁版见 DEPENDENCIES.md（建议用 go1.27.5 构建，并把 `go version` 记进验收记录）。
 go 1.27.3
 
-require github.com/egoist/mygo v1.0.0-beta.8
+require (
+	github.com/egoist/mygo v1.0.0-beta.8
+	golang.org/x/net v0.59.0
+)
 
 require (
 	github.com/ProtonMail/go-crypto v1.4.1 // indirect
@@ -17,7 +20,6 @@ require (
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	golang.org/x/crypto v0.57.0 // indirect
 	golang.org/x/image v0.46.0 // indirect
-	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 )

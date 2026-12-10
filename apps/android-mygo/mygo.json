@@ -1,12 +1,14 @@
 {
-  "name": "MoonTVPlus MyGo Preview",
-  "slug": "moontvplus-mygo-preview",
+  "name": "MoonTVPlus",
+  "slug": "moontvplus-phone",
   "identifier": "com.moontvplus.mygo.preview",
-  "version": "0.1.0",
+  "version": "1.9.44",
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },
   "android": {
-    "identifier": "com.moontvplus.mygo.preview",
-    "minSdk": 26
+    "identifier": "com.moontvplus.phone",
+    "versionCode": 56,
+    "minSdk": 26,
+    "abis": ["arm64", "amd64"]
   }
 }
