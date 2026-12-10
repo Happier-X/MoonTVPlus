@@ -2,13 +2,95 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
+
+var playbackRates = []float64{1, 1.25, 1.5, 2, 0.75}
+var playbackSteps = []int64{10, 15, 30, 60, 5}
+
+func (p settings) speedIndex() int {
+	if p.PlaybackSpeed < 0 || p.PlaybackSpeed >= len(playbackRates) {
+		return 0
+	}
+	return p.PlaybackSpeed
+}
+
+func (p settings) seekSeconds() int64 {
+	if slices.Contains(playbackSteps, p.SeekSeconds) {
+		return p.SeekSeconds
+	}
+	return playbackSteps[0]
+}
+
+func (a *app) playbackPreferences() {
+	ui.Text("播放").Style(titleStyle)
+	prefs := a.store.loadSettings()
+	problem := ui.NewSignal("")
+	save := func(change func(*settings)) bool {
+		saved := a.store.loadSettings()
+		change(&saved)
+		err := a.store.saveSettings(saved)
+		problem.Set(humanError(err))
+		return err == nil
+	}
+	autoNext := ui.NewSignal(prefs.AutoNext)
+	ui.Button(func() string {
+		if autoNext.Get() {
+			return "自动连播 · 开"
+		}
+		return "自动连播 · 关"
+	}).Style(touchStyle).OnClick(func() {
+		next := !autoNext.Get()
+		if save(func(p *settings) { p.AutoNext = next }) {
+			autoNext.Set(next)
+		}
+	})
+	speed := ui.NewSignal(prefs.speedIndex())
+	ui.Button(func() string { return fmt.Sprintf("默认倍速 · %g×", playbackRates[speed.Get()]) }).Style(touchStyle).OnClick(func() {
+		next := (speed.Get() + 1) % len(playbackRates)
+		if save(func(p *settings) { p.PlaybackSpeed = next }) {
+			speed.Set(next)
+		}
+	})
+	jump := ui.NewSignal(prefs.seekSeconds())
+	ui.Button(func() string { return fmt.Sprintf("快进快退 · %d 秒", jump.Get()) }).Style(touchStyle).OnClick(func() {
+		index := slices.Index(playbackSteps, jump.Get())
+		next := playbackSteps[(index+1)%len(playbackSteps)]
+		if save(func(p *settings) { p.SeekSeconds = next }) {
+			jump.Set(next)
+		}
+	})
+	for _, input := range []struct {
+		label string
+		value func(*settings) *int64
+	}{
+		{"跳过片头（秒，0 关闭）", func(p *settings) *int64 { return &p.IntroSeconds }},
+		{"跳过片尾（秒，0 关闭）", func(p *settings) *int64 { return &p.OutroSeconds }},
+	} {
+		value := ui.NewSignal(strconv.FormatInt(*input.value(&prefs), 10))
+		ui.Text(input.label)
+		ui.Row().Style(rowStyle).Children(func() {
+			ui.TextInput(value).Label(input.label).Style(s.Grow(1), s.MinWidth(0))
+			ui.Button("保存").Style(touchStyle).OnClick(func() {
+				seconds, err := strconv.ParseInt(strings.TrimSpace(value.Get()), 10, 64)
+				if err != nil || seconds < 0 || seconds > 600 {
+					problem.Set("请输入 0 到 600 的整数秒")
+					return
+				}
+				save(func(p *settings) { *input.value(p) = seconds })
+			})
+		})
+	}
+	ui.Text(problem).Style(dangerStyle)
+}
 
 const continueWatchingKey = "homeContinueWatchingEnabled"
 

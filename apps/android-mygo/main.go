@@ -373,6 +373,7 @@ func (a *app) detailBody(detail *searchResult) {
 				for index := range detail.Episodes {
 					a.episodeRow(detail, index)
 				}
+				a.detailExtras(detail)
 			})
 		})
 	})
@@ -422,11 +423,24 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 	}
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Text(detail.Title + " · " + episodeLabel(detail, index)).Style(titleStyle) })
 	lastSaved := max(0, position) * 1000
-	a.playVideo(a.api.vodURL(detail, index), position, func(current videoState) {
+	prefs := a.store.loadSettings()
+	next := func() { a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0)) }
+	advanced := false
+	page, closePage := context.WithCancel(context.Background())
+	ui.OnCleanup(closePage)
+	a.playVideoWithSettings(a.api.vodURL(detail, index), position, prefs, func(current videoState) {
 		if current.PositionMS >= 5000 && current.DurationMS > 0 &&
 			(absMilliseconds(current.PositionMS-lastSaved) >= 5000 || (current.Checkpoint && current.PositionMS/1000 != lastSaved/1000)) {
 			lastSaved = current.PositionMS
 			a.saveProgress(detail, index, current)
+		}
+		if current.Ended && prefs.AutoNext && !advanced && index+1 < len(detail.Episodes) {
+			advanced = true
+			a.win.Update(func() {
+				if page.Err() == nil {
+					next()
+				}
+			})
 		}
 	})
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
@@ -435,9 +449,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 				ui.Button("上一集").Style(touchStyle).OnClick(func() { a.router.Replace(playPath(detail.Source, detail.ID, index-1, 0)) })
 			}
 			if index+1 < len(detail.Episodes) {
-				ui.Button("下一集").Style(touchStyle).OnClick(func() {
-					a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0))
-				})
+				ui.Button("下一集").Style(touchStyle).OnClick(next)
 			}
 			ui.Button("选集 / 换源").Style(touchStyle).OnClick(func() {
 				a.router.Replace(detailPath(detail.Source, detail.ID))
@@ -447,6 +459,12 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 }
 
 func (a *app) playVideo(episode string, position int64, save func(videoState)) {
+	prefs := a.store.loadSettings()
+	prefs.IntroSeconds, prefs.OutroSeconds = 0, 0
+	a.playVideoWithSettings(episode, position, prefs, save)
+}
+
+func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, save func(videoState)) {
 	episode = strings.TrimSpace(episode)
 	if problem := playbackURLProblem(episode); problem != "" {
 		ui.Text(problem).Style(dangerStyle)
@@ -454,7 +472,10 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 	}
 	state := ui.NewSignal(videoState{})
 	seek := ui.NewSignal(0.0)
-	player, err := newVideoPlayer(a.win, a.api, episode, position, func(current videoState) {
+	rateIndex := ui.NewSignal(prefs.speedIndex())
+	step := prefs.seekSeconds()
+	token := a.api.currentToken()
+	player, err := newVideoPlayer(a.win, a.api, token, episode, position, prefs, func(current videoState) {
 		state.Set(current)
 		if current.DurationMS > 0 {
 			seek.Set(float64(current.PositionMS) / float64(current.DurationMS))
@@ -464,6 +485,32 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 	if err != nil {
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
 		return
+	}
+	lifetime, cancelPlayback := context.WithCancel(context.Background())
+	retrying := ui.NewSignal(false)
+	retryProblem := ui.NewSignal("")
+	retry := func() {
+		retryProblem.Set("")
+		if !player.state.Unauthorized {
+			player.call("retry", nil)
+			return
+		}
+		retrying.Set(true)
+		ctx, cancel := context.WithTimeout(lifetime, 15*time.Second)
+		previous := token
+		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
+			err := client.refreshIfCurrent(ctx, previous)
+			renewed := client.currentToken()
+			return func() {
+				retrying.Set(false)
+				if err != nil {
+					retryProblem.Set(humanError(err))
+					return
+				}
+				token = renewed
+				player.call("retry", map[string]any{"token": token})
+			}
+		})
 	}
 	setFullscreen := func(enabled bool) {
 		if enabled {
@@ -479,6 +526,7 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 		player.call("fullscreen", map[string]any{"enabled": enabled})
 	}
 	ui.OnCleanup(func() {
+		cancelPlayback()
 		if a.exitFullscreen != nil {
 			a.exitFullscreen()
 		}
@@ -502,7 +550,10 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 	})).Children(func() {
 		ui.Show(func() bool { return state.Get().Error != "" }, func() {
 			ui.Text(func() string { return "播放失败 · " + state.Get().Error }).Style(dangerStyle)
-			ui.Button("重试播放").Style(touchStyle).OnClick(func() { player.call("retry", nil) })
+			ui.Button("重试播放").Style(touchStyle).Disabled(retrying).OnClick(retry)
+			ui.Show(func() bool { return retryProblem.Get() != "" }, func() {
+				ui.Text(retryProblem).Style(dangerStyle)
+			})
 		})
 		ui.Show(func() bool { return (!state.Get().Ready || state.Get().Buffering) && state.Get().Error == "" }, func() {
 			ui.Text("正在缓冲…").Style(mutedStyle)
@@ -514,8 +565,8 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 			})
 		})
 		ui.Row().Style(rowStyle, s.Justify(s.Center), s.Wrap(true), s.Gap(4)).Children(func() {
-			ui.Button("−10 秒").Style(touchStyle).OnClick(func() {
-				player.SeekTo(max(0, player.state.PositionMS-10000))
+			ui.Button(fmt.Sprintf("−%d 秒", step)).Style(touchStyle).OnClick(func() {
+				player.SeekTo(max(0, player.state.PositionMS-step*1000))
 			})
 			ui.PrimaryButton(func() string {
 				if state.Get().Playing {
@@ -529,10 +580,10 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 					player.call("play", nil)
 				}
 			})
-			ui.Button("+10 秒").Style(touchStyle).OnClick(func() {
+			ui.Button(fmt.Sprintf("+%d 秒", step)).Style(touchStyle).OnClick(func() {
 				current := player.state
 				if current.DurationMS > 0 {
-					player.SeekTo(min(current.DurationMS, current.PositionMS+10000))
+					player.SeekTo(min(current.DurationMS, current.PositionMS+step*1000))
 				}
 			})
 			ui.Button(func() string {
@@ -546,15 +597,13 @@ func (a *app) playVideo(episode string, position int64, save func(videoState)) {
 	})
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-			rates := []float64{1, 1.25, 1.5, 2, 0.75}
-			rateIndex := ui.NewSignal(0)
-			ui.Button(func() string { return fmt.Sprintf("%g×", rates[rateIndex.Get()]) }).
+			ui.Button(func() string { return fmt.Sprintf("%g×", playbackRates[rateIndex.Get()]) }).
 				Style(touchStyle, s.AlignSelf(s.Start)).
 				Disabled(func() bool { return !state.Get().Ready }).
 				OnClick(func() {
-					next := (rateIndex.Get() + 1) % len(rates)
+					next := (rateIndex.Get() + 1) % len(playbackRates)
 					rateIndex.Set(next)
-					player.call("rate", map[string]any{"rate": rates[next]})
+					player.call("rate", map[string]any{"rate": playbackRates[next]})
 				})
 		})
 
@@ -689,15 +738,7 @@ func (a *app) signIn() {
 				// 存不下来不拦本次会话：token 仍在内存里，下次启动需要重新登录。
 				log.Printf("保存登录会话失败（本次会话仍可用）：%v", err)
 			}
-			if err := a.store.saveSettings(settings{
-				SiteURL:              base,
-				Username:             username,
-				LastQuery:            a.query.Get(),
-				Theme:                string(a.theme.Get()),
-				HideContinueWatching: !a.continueWatching.Get(),
-				ExactSearch:          a.exactSearch.Get(),
-				AggregateSearch:      a.aggregateSearch.Get(),
-			}); err != nil {
+			if err := a.saveAccountSettings(base, username, a.query.Get()); err != nil {
 				log.Printf("保存站点设置失败：%v", err)
 			}
 			a.api = newAPIClient(base, result.Token)
@@ -766,19 +807,23 @@ func (a *app) searchNow() {
 				return
 			}
 			a.searched.Set(true)
-			if saveErr := a.store.saveSettings(settings{
-				SiteURL:              a.siteURL.Get(),
-				Username:             strings.TrimSpace(a.username.Get()),
-				LastQuery:            query,
-				Theme:                string(a.theme.Get()),
-				HideContinueWatching: !a.continueWatching.Get(),
-				ExactSearch:          a.exactSearch.Get(),
-				AggregateSearch:      a.aggregateSearch.Get(),
-			}); saveErr != nil {
+			if saveErr := a.saveAccountSettings(a.siteURL.Get(), strings.TrimSpace(a.username.Get()), query); saveErr != nil {
 				log.Printf("保存最近搜索失败：%v", saveErr)
 			}
 		})
 	}()
+}
+
+func (a *app) saveAccountSettings(site, username, query string) error {
+	saved := a.store.loadSettings()
+	saved.SiteURL = site
+	saved.Username = username
+	saved.LastQuery = query
+	saved.Theme = string(a.theme.Get())
+	saved.HideContinueWatching = !a.continueWatching.Get()
+	saved.ExactSearch = a.exactSearch.Get()
+	saved.AggregateSearch = a.aggregateSearch.Get()
+	return a.store.saveSettings(saved)
 }
 
 func (a *app) noticeLine() {
@@ -875,6 +920,7 @@ func (a *app) preferences() {
 			})
 		}
 	})
+	a.playbackPreferences()
 }
 
 func (a *app) playPageStyle() s.Attr {

@@ -45,6 +45,7 @@ type searchResult struct {
 	TypeName      string   `json:"type_name"`
 	Remarks       string   `json:"vod_remarks"`
 	Desc          string   `json:"desc"`
+	DoubanID      int64    `json:"douban_id"`
 	Source        string   `json:"source"`
 	SourceName    string   `json:"source_name"`
 	Episodes      []string `json:"episodes"`

@@ -31,24 +31,38 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+import java.io.IOException
 import java.util.Calendar
 
 private val mediaHTTP = OkHttpClient.Builder().followSslRedirects(false).build()
+private class MediaSessionExpired : IOException()
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private class MoonPlayerView(context: Context, private val id: Long, args: JSONObject) : FrameLayout(context) {
     private val site = args.optString("site").toHttpUrlOrNull()
-    private val token = args.optString("token")
+    @Volatile private var token = args.optString("token")
     private val plainHost = args.optString("plainHost")
+    private val introMs = args.optLong("introMs").coerceIn(0L, 600_000L)
+    private val outroMs = args.optLong("outroMs").coerceIn(0L, 600_000L)
+    private var introHandled = false
+    private var outroHandled = false
     private val client = mediaHTTP.newBuilder().addNetworkInterceptor { chain ->
         val request = chain.request()
         val url = request.url
-        if (url.scheme != "https" && url.host != plainHost) throw java.io.IOException("Unsupported media transport")
+        if (url.scheme != "https" && url.host != plainHost) throw IOException("Unsupported media transport")
         val builder = request.newBuilder().removeHeader("Authorization").removeHeader("Cookie")
-        if (site != null && url.host == site.host && url.port == site.port && url.scheme == site.scheme && token.isNotEmpty()) {
-            builder.header("Authorization", "Bearer $token").header("Cookie", "auth=$token")
+        val session = token
+        val authenticated = site != null && url.host == site.host && url.port == site.port &&
+            url.scheme == site.scheme && session.isNotEmpty()
+        if (authenticated) {
+            builder.header("Authorization", "Bearer $session").header("Cookie", "auth=$session")
         }
-        chain.proceed(builder.build())
+        val response = chain.proceed(builder.build())
+        if (authenticated && response.code == 401) {
+            response.close()
+            throw MediaSessionExpired()
+        }
+        response
     }.build()
     private val dataSource = OkHttpDataSource.Factory(client).setUserAgent("MoonTVPlus-MyGo/0.3 (Android)")
     val player = ExoPlayer.Builder(context)
@@ -59,7 +73,10 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
-            if (player.isPlaying) send()
+            if (player.isPlaying) {
+                skipOpeningAndEnding()
+                send()
+            }
             handler.postDelayed(this, 500)
         }
     }
@@ -103,10 +120,34 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
         val item = MediaItem.Builder().setUri(args.getString("source"))
         if (args.optBoolean("hls")) item.setMimeType(MimeTypes.APPLICATION_M3U8)
         player.setMediaItem(item.build(), args.optLong("positionMS").coerceAtLeast(0))
+        player.setPlaybackSpeed(args.optDouble("rate", 1.0).toFloat())
         player.playWhenReady = true
         player.prepare()
         lifecycle?.addObserver(lifecycleObserver)
         handler.post(ticker)
+    }
+
+    private fun skipOpeningAndEnding() {
+        val duration = player.duration
+        if (player.isCurrentMediaItemLive || !player.isCurrentMediaItemSeekable || duration <= 0) return
+        val position = player.currentPosition
+        if (!introHandled) {
+            introHandled = true
+            if (introMs in 1L until duration && position < introMs) {
+                player.seekTo(introMs)
+                return
+            }
+        }
+        if (!outroHandled && outroMs in 1L until duration && position >= duration - outroMs) {
+            outroHandled = true
+            player.seekTo(duration)
+        }
+    }
+
+    fun retry(args: JSONObject) {
+        if (args.has("token")) token = args.getString("token")
+        player.prepare()
+        player.play()
     }
 
     private fun trackOptions(type: Int) = player.currentTracks.groups
@@ -148,6 +189,8 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
 
     fun send(checkpoint: Boolean = false) {
         val duration = player.duration.let { if (it == C.TIME_UNSET) 0 else it }
+        val unauthorized = generateSequence<Throwable>(player.playerError) { it.cause }
+            .any { it is MediaSessionExpired }
         PluginHost.emit("moonplayer", "state", JSONObject().put("id", id)
             .put("checkpoint", checkpoint)
             .put("ready", player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED)
@@ -155,7 +198,8 @@ private class MoonPlayerView(context: Context, private val id: Long, args: JSONO
             .put("ended", player.playbackState == Player.STATE_ENDED)
             .put("playing", player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null)
             .put("positionMS", player.currentPosition).put("durationMS", duration)
-            .put("error", player.playerError?.errorCodeName ?: "")
+            .put("unauthorized", unauthorized)
+            .put("error", if (unauthorized) "播放会话已失效" else player.playerError?.errorCodeName ?: "")
             .put("videoTracks", trackOptions(C.TRACK_TYPE_VIDEO).size)
             .put("videoLabel", trackOptions(C.TRACK_TYPE_VIDEO).getOrNull(videoOption)?.let { (group, index) ->
                 val format = group.getTrackFormat(index)
@@ -264,7 +308,7 @@ class MoonPlayerPlugin : MyGoPlugin {
             "quality" -> view.switchTrack(C.TRACK_TYPE_VIDEO)
             "audio" -> view.switchTrack(C.TRACK_TYPE_AUDIO)
             "subtitles" -> view.switchTrack(C.TRACK_TYPE_TEXT)
-            "retry" -> { player.prepare(); player.play() }
+            "retry" -> view.retry(args)
             "dispose" -> views.remove(id)?.dispose()
             else -> return reply.failure(PluginFailure("NoMethod", method))
         }

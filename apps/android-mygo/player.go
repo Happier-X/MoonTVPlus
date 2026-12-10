@@ -25,6 +25,7 @@ type videoState struct {
 	PositionMS              int64
 	DurationMS              int64
 	Error                   string
+	Unauthorized            bool
 }
 
 type playerCommand struct {
@@ -39,7 +40,7 @@ type pluginPlayer struct {
 	commands chan playerCommand
 }
 
-func newVideoPlayer(win *mygo.Window, client *apiClient, source string, position int64, onState func(videoState)) (*pluginPlayer, error) {
+func newVideoPlayer(win *mygo.Window, client *apiClient, token, source string, position int64, prefs settings, onState func(videoState)) (*pluginPlayer, error) {
 	if win == nil {
 		return nil, errors.New("窗口尚未就绪")
 	}
@@ -55,8 +56,10 @@ func newVideoPlayer(win *mygo.Window, client *apiClient, source string, position
 		plainHost = target.Hostname()
 	}
 	view, err := mygo.NewPluginView(win, "moonplayer", map[string]any{
-		"source": source, "site": client.base, "token": client.currentToken(),
+		"source": source, "site": client.base, "token": token,
 		"positionMS": position * 1000, "hls": hls, "plainHost": plainHost,
+		"rate":    playbackRates[prefs.speedIndex()],
+		"introMs": prefs.IntroSeconds * 1000, "outroMs": prefs.OutroSeconds * 1000,
 	})
 	if err != nil {
 		return nil, err
