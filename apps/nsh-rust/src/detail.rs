@@ -511,45 +511,7 @@ impl Controller {
                             }
                         }
                     }
-                    if let Some(mut record) = this.pending_resume.get() {
-                        let episode_count = this.info.get_untracked().episodes.len();
-                        if episode_count == 0 { return; }
-                        if !record.index.is_finite() || record.index < 1.0 || record.index.fract() != 0.0
-                            || record.index > episode_count as f64 {
-                            if !this.tried.get_untracked().is_empty() {
-                                this.error.set("备用片源缺少原集数".to_owned());
-                                this.try_initial_fallback();
-                                return;
-                            }
-                            this.pending_resume.set(None);
-                            this.start_episode(0, this.autoplay.get_untracked());
-                            return;
-                        }
-                        if !record.total_time.is_finite() || record.total_time < 0.0 {
-                            record.total_time = 0.0;
-                        }
-                        let index = record.index as usize - 1;
-                        let info = this.info.get_untracked();
-                        let key = format!("{}+{}", info.source, info.id);
-                        if record.key != key && !this.tried.get_untracked().is_empty() {
-                            if let Some((source, id)) = record.key.split_once('+')
-                                && let Some((position, duration, saved_at)) = playback::episode_progress(source, id, index)
-                                && saved_at > record.save_time {
-                                record.play_time = position;
-                                record.total_time = duration;
-                            }
-                            record.key = key;
-                            record.save_time = 0.0;
-                        }
-                        this.pending_resume.set((record.play_time.is_finite() && record.play_time >= 0.0).then_some(record));
-                        this.start_episode(index, this.autoplay.get_untracked());
-                    } else if this.autoplay.get_untracked() && this.page.get_untracked() == "play-loading" {
-                        if this.info.get_untracked().episodes.is_empty() {
-                            this.error.set("当前片源没有可播放的集数，请换源".to_owned());
-                        } else {
-                            this.start_episode(0, true);
-                        }
-                    }
+                    this.play_after_load();
                 }
                 Err(ApiError::AuthExpired) if this.token.get_untracked() != request_token => {
                     this.error.set("登录状态已更新，请重试加载片源".to_owned());
@@ -568,6 +530,33 @@ impl Controller {
             timeout.error.set(format!("加载片源{TIMEOUT_ERROR}，或切换片源"));
             timeout.try_initial_fallback();
         });
+    }
+
+    fn play_after_load(&self) {
+        let direct = self.autoplay.get_untracked() && self.page.get_untracked() == "play-loading";
+        if let Some(record) = self.pending_resume.get() {
+            let episode_count = self.info.get_untracked().episodes.len();
+            let valid_index = record.index.is_finite() && record.index >= 1.0 && record.index.fract() == 0.0;
+            if !valid_index || record.index > episode_count as f64 {
+                if direct || !self.tried.get_untracked().is_empty() {
+                    self.error.set(if valid_index {
+                        format!("当前片源缺少第 {} 集，请换源", record.index)
+                    } else {
+                        "续播记录的集数无效，请手动选择集数".to_owned()
+                    });
+                    if valid_index {
+                        self.try_initial_fallback();
+                    }
+                    return;
+                }
+                self.pending_resume.set(None);
+                self.start_episode(0, direct);
+                return;
+            }
+            self.start_episode(record.index as usize - 1, direct);
+        } else if direct {
+            self.start_episode(0, true);
+        }
     }
 
     /// Fill the fields the source cannot supply. `/api/douban/detail` adds the
@@ -1148,7 +1137,27 @@ impl Controller {
         self.autoplay.set(false);
         self.direct_return.set(direct);
         self.last_index.set(Some(index));
-        let resume = self.pending_resume.get();
+        // Keep the original source's record until a candidate can actually play the episode.
+        let resume = self.pending_resume.get().and_then(|mut record| {
+            if record.index != (index + 1) as f64 {
+                return None;
+            }
+            let key = format!("{}+{}", info.source, info.id);
+            if record.key != key && !self.tried.get_untracked().is_empty() {
+                if let Some((source, id)) = record.key.split_once('+')
+                    && let Some((position, duration, saved_at)) = playback::episode_progress(source, id, index)
+                    && saved_at > record.save_time {
+                    record.play_time = position;
+                    record.total_time = duration;
+                }
+                record.key = key;
+                record.save_time = 0.0;
+            }
+            if !record.total_time.is_finite() || record.total_time < 0.0 {
+                record.total_time = 0.0;
+            }
+            (record.play_time.is_finite() && record.play_time >= 0.0).then_some(record)
+        });
         self.pending_resume.set(None);
         self.selection.set(Selection { info, index, url, resume });
         self.page.set("play");
