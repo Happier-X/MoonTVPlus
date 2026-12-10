@@ -292,18 +292,24 @@ func githubWebUpdate(ctx context.Context, client *http.Client, installed int64) 
 			latestTag, _ = strings.CutPrefix(location.Path, releaseRepo+"/releases/tag/")
 		}
 	}
+	var best releaseManifest
+	if match := clientTag.FindStringSubmatch(latestTag); match != nil {
+		m, _, sidecarErr := loadReleaseSidecar(ctx, client, match[1])
+		if sidecarErr == nil && m.VersionCode > installed {
+			best = m
+		}
+	}
 	index, _, err := releaseMetadata(ctx, client, releaseWeb, 4<<20)
 	if err != nil {
-		if match := clientTag.FindStringSubmatch(latestTag); match != nil {
-			m, _, sidecarErr := loadReleaseSidecar(ctx, client, match[1])
-			if sidecarErr == nil && m.VersionCode > installed {
-				return m, nil
-			}
+		if best.Version != "" {
+			return best, nil
 		}
 		return releaseManifest{}, err
 	}
-	var best releaseManifest
 	for _, section := range releaseSection.FindAllStringSubmatch(string(index), -1) {
+		if section[1] == latestTag && best.Version != "" {
+			continue
+		}
 		// Drafts are absent from the anonymous index. GitHub places the
 		// Pre-release badge before the release notes (markdown-body).
 		header, _, found := strings.Cut(section[2], "markdown-body")
@@ -413,12 +419,17 @@ type releaseProbe struct {
 func rankReleaseSources(ctx context.Context, client *http.Client, m releaseManifest) []releaseProbe {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	direct := updateClient(true)
 	results := make(chan releaseProbe, len(releaseSources))
 	for i, prefix := range releaseSources {
 		go func() {
 			address := prefix + m.assetURL(m.apkName())
+			probeClient := client
+			if i == 0 {
+				probeClient = direct
+			}
 			start := time.Now()
-			digest, _, _ := probeRelease(ctx, client, address, m.Size)
+			digest, _, _ := probeRelease(ctx, probeClient, address, m.Size)
 			results <- releaseProbe{i, address, digest, time.Since(start)}
 		}()
 	}
@@ -438,10 +449,13 @@ collect:
 			break collect
 		}
 	}
-	// Older releases have no signed-off sample. If direct is unavailable,
-	// mirrors can still be attempted, with full official SHA-256 required.
+	// For older releases, GitHub direct supplies the trusted sample. Without
+	// an official sample there is no way to validate a mirror's probe.
+	if expected == "" {
+		return nil
+	}
 	ranked = slices.DeleteFunc(ranked, func(r releaseProbe) bool {
-		return expected != "" && r.digest != expected
+		return r.digest != expected
 	})
 	slices.SortStableFunc(ranked, func(a, b releaseProbe) int {
 		if a.elapsed != b.elapsed {
