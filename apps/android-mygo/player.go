@@ -13,19 +13,14 @@ import (
 )
 
 type videoState struct {
-	VideoTracks             int
-	VideoLabel              string
-	Checkpoint              bool
-	AudioTracks, TextTracks int
-	AudioLabel, TextLabel   string
-	Ready                   bool
-	Buffering               bool
-	Playing                 bool
-	Ended                   bool
-	PositionMS              int64
-	DurationMS              int64
-	Error                   string
-	Unauthorized            bool
+	Checkpoint   bool
+	Ready        bool
+	Live         bool
+	Ended        bool
+	PositionMS   int64
+	DurationMS   int64
+	Error        string
+	Unauthorized bool
 }
 
 type playerCommand struct {
@@ -40,7 +35,8 @@ type pluginPlayer struct {
 	commands chan playerCommand
 }
 
-func newVideoPlayer(win *mygo.Window, client *apiClient, token, source string, position int64, prefs settings, onState func(videoState)) (*pluginPlayer, error) {
+func newVideoPlayer(win *mygo.Window, client *apiClient, token, source string, position int64, prefs settings,
+	live, hasEpisodes bool, onState func(videoState), onAction func(string)) (*pluginPlayer, error) {
 	if win == nil {
 		return nil, errors.New("窗口尚未就绪")
 	}
@@ -58,14 +54,16 @@ func newVideoPlayer(win *mygo.Window, client *apiClient, token, source string, p
 	view, err := mygo.NewPluginView(win, "moonplayer", map[string]any{
 		"source": source, "site": client.base, "token": token,
 		"positionMS": position * 1000, "hls": hls, "plainHost": plainHost,
-		"rate":    playbackRates[prefs.speedIndex()],
+		"rate":  playbackRates[prefs.speedIndex()],
+		"rates": playbackRates, "jumpSeconds": prefs.seekSeconds(), "live": live, "hasEpisodes": hasEpisodes,
 		"introMs": prefs.IntroSeconds * 1000, "outroMs": prefs.OutroSeconds * 1000,
 	})
 	if err != nil {
 		return nil, err
 	}
 	p := &pluginPlayer{view: view, commands: make(chan playerCommand, 32)}
-	p.off = mygo.Native("moonplayer").On("state", func(data []byte) {
+	bridge := mygo.Native("moonplayer")
+	offState := bridge.On("state", func(data []byte) {
 		var event struct {
 			ID int
 			videoState
@@ -76,6 +74,19 @@ func newVideoPlayer(win *mygo.Window, client *apiClient, token, source string, p
 		p.state = event.videoState
 		onState(p.state)
 	})
+	offAction := bridge.On("action", func(data []byte) {
+		var event struct {
+			ID   int
+			Name string
+		}
+		if json.Unmarshal(data, &event) == nil && event.ID == view.ID {
+			onAction(event.Name)
+		}
+	})
+	p.off = func() {
+		offAction()
+		offState()
+	}
 	go func() {
 		for command := range p.commands {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -98,7 +109,6 @@ func (p *pluginPlayer) call(name string, args map[string]any) {
 	args["id"] = p.view.ID
 	p.commands <- playerCommand{name, args}
 }
-func (p *pluginPlayer) SeekTo(ms int64) { p.call("seek", map[string]any{"ms": ms}) }
 func (p *pluginPlayer) Close() {
 	p.off()
 	p.call("dispose", nil)

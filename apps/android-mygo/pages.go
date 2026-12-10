@@ -547,7 +547,7 @@ func (a *app) directPage() {
 		})
 		ui.Dynamic(func() {
 			if video := playing.Get(); video != "" {
-				a.playVideo(video, 0, func(videoState) {})
+				a.playVideo(video, false)
 			}
 		})
 	})
@@ -574,7 +574,7 @@ func (a *app) livePage(source string) {
 			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 				ui.Text(channel.Name).Style(s.FontWeight(s.Bold))
 			})
-			a.playVideo(channel.URL, 0, func(videoState) {})
+			a.playVideo(channel.URL, true)
 			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 				ui.Button("返回频道列表").Style(touchStyle).OnClick(func() { selected.Set(liveItem{}) })
 			})

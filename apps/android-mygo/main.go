@@ -463,7 +463,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 		return
 	}
 	client := a.api
-	ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Text(detail.Title + " · " + episodeLabel(detail, index)).Style(titleStyle) })
+	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+		ui.Text(detail.Title).Style(titleStyle)
+		ui.Text(episodeLabel(detail, index) + " · " + searchSource(*detail)).Style(mutedStyle)
+	})
 	lastSaved := max(0, position) * 1000
 	lastPosition := max(0, position)
 	picking := ui.NewSignal(false)
@@ -473,16 +476,53 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
 	ui.OnCleanup(closePage)
-	a.playVideoWithSettings(a.api.vodURL(detail, index), position, prefs, func(current videoState) {
-		if current.Ready {
+	sources := ui.NewSignalFunc([]searchResult(nil), nil)
+	sourceStatus := ui.NewSignal("")
+	searching := ui.NewSignal(false)
+	searched := false
+	findSources := func() {
+		if searching.Get() {
+			return
+		}
+		searching.Set(true)
+		sourceStatus.Set("正在查找可换片源…")
+		ctx, cancel := context.WithTimeout(page, 15*time.Second)
+		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
+			items, err := client.search(ctx, detail.Title)
+			return func() {
+				searching.Set(false)
+				if err != nil {
+					sourceStatus.Set("查找片源失败 · " + humanError(err))
+					return
+				}
+				searched = true
+				matches := playbackSources(*detail, index, items)
+				sources.Set(matches)
+				if len(matches) == 0 {
+					sourceStatus.Set("暂无包含当前分集的其他片源")
+				} else {
+					sourceStatus.Set("")
+				}
+			}
+		})
+	}
+	openPicker := func() {
+		a.openOverlay(picking)
+		if !searched {
+			findSources()
+		}
+	}
+	a.playVideoWithSettings(a.api.vodURL(detail, index), position, prefs, false, openPicker, func(current videoState) {
+		if current.Ready && !current.Live {
 			lastPosition = max(0, current.PositionMS/1000)
 		}
-		if current.PositionMS >= 5000 && current.DurationMS > 0 &&
+		if current.Ready && !current.Live && current.DurationMS > 0 &&
+			(current.PositionMS >= 5000 || lastSaved >= 5000) &&
 			(absMilliseconds(current.PositionMS-lastSaved) >= 5000 || (current.Checkpoint && current.PositionMS/1000 != lastSaved/1000)) {
 			lastSaved = current.PositionMS
 			a.saveProgress(client, detail, index, current)
 		}
-		if current.Ended && prefs.AutoNext && !advanced && index+1 < len(detail.Episodes) {
+		if current.Ended && !current.Live && prefs.AutoNext && !advanced && index+1 < len(detail.Episodes) {
 			advanced = true
 			a.win.Update(func() {
 				if page.Err() == nil {
@@ -499,20 +539,34 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 			if index+1 < len(detail.Episodes) {
 				ui.Button("下一集").Style(touchStyle).OnClick(next)
 			}
-			ui.Button("选集 / 换源").Style(touchStyle).OnClick(func() { a.openOverlay(picking) })
-			ui.Dialog(picking, func(panel ui.Element) {
-				panel.Children(func() {
-					ui.Button("关闭").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { picking.Set(false) })
-					ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(340)).Children(func() {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-							a.sourceChoices(detail, func(item searchResult) {
-								picking.Set(false)
-								a.router.Replace(playPath(item.Source, item.ID, index, lastPosition))
-							})
-							a.episodeGrid(detail, index, func(target int) {
-								picking.Set(false)
-								a.router.Replace(playPath(detail.Source, detail.ID, target, 0))
-							})
+			ui.PrimaryButton("选集 / 换源").Style(touchStyle).OnClick(openPicker)
+		})
+	})
+	ui.Dialog(picking, func(panel ui.Element) {
+		panel.Children(func() {
+			ui.Button("关闭").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { picking.Set(false) })
+			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(340)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					ui.Text("选集").Style(s.FontWeight(s.Bold))
+					a.episodeGrid(detail, index, func(target int) {
+						picking.Set(false)
+						a.router.Replace(playPath(detail.Source, detail.ID, target, 0))
+					})
+					ui.Text("换源").Style(s.FontWeight(s.Bold))
+					ui.Show(func() bool { return sourceStatus.Get() != "" }, func() {
+						ui.Text(sourceStatus).Style(mutedStyle)
+						ui.Show(func() bool { return !searching.Get() }, func() {
+							ui.Button("重新查找").Style(touchStyle).OnClick(findSources)
+						})
+					})
+					ui.Dynamic(func() {
+						ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+							for _, item := range sources.Get() {
+								ui.Button(searchSource(item)).Style(touchStyle).OnClick(func() {
+									picking.Set(false)
+									a.router.Replace(playPath(item.Source, item.ID, index, lastPosition))
+								})
+							}
 						})
 					})
 				})
@@ -521,29 +575,54 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 	})
 }
 
-func (a *app) playVideo(episode string, position int64, save func(videoState)) {
-	prefs := a.store.loadSettings()
-	prefs.IntroSeconds, prefs.OutroSeconds = 0, 0
-	a.playVideoWithSettings(episode, position, prefs, save)
+func playbackSources(detail searchResult, index int, items []searchResult) []searchResult {
+	// Match the same title and year to avoid carrying progress into a remake.
+	if index < 0 || detail.Year == "" || detail.Year == "unknown" {
+		return nil
+	}
+	var matches []searchResult
+	seen := make(map[string]bool)
+	for _, item := range items {
+		key := detailPath(item.Source, item.ID)
+		if item.Source == "" || item.Source == detail.Source || item.ID == "" || seen[key] ||
+			item.Title != detail.Title || item.Year != detail.Year || index >= len(item.Episodes) ||
+			strings.TrimSpace(item.Episodes[index]) == "" {
+			continue
+		}
+		seen[key] = true
+		matches = append(matches, item)
+	}
+	return matches
 }
 
-func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, save func(videoState)) {
+func (a *app) playVideo(episode string, live bool) {
+	prefs := a.store.loadSettings()
+	prefs.IntroSeconds, prefs.OutroSeconds = 0, 0
+	a.playVideoWithSettings(episode, 0, prefs, live, nil, func(videoState) {})
+}
+
+func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), save func(videoState)) {
 	episode = strings.TrimSpace(episode)
 	if problem := playbackURLProblem(episode); problem != "" {
 		ui.Text(problem).Style(dangerStyle)
 		return
 	}
 	state := ui.NewSignal(videoState{})
-	seek := ui.NewSignal(0.0)
-	rateIndex := ui.NewSignal(prefs.speedIndex())
-	step := prefs.seekSeconds()
 	token := a.api.currentToken()
-	player, err := newVideoPlayer(a.win, a.api, token, episode, position, prefs, func(current videoState) {
+	var setFullscreen func(bool)
+	player, err := newVideoPlayer(a.win, a.api, token, episode, position, prefs, live, openPicker != nil, func(current videoState) {
 		state.Set(current)
-		if current.DurationMS > 0 {
-			seek.Set(float64(current.PositionMS) / float64(current.DurationMS))
-		}
 		save(current)
+	}, func(action string) {
+		switch action {
+		case "fullscreen":
+			setFullscreen(!a.fullscreen.Get())
+		case "episodes":
+			if openPicker != nil {
+				setFullscreen(false)
+				openPicker()
+			}
+		}
 	})
 	if err != nil {
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
@@ -575,7 +654,7 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 			}
 		})
 	}
-	setFullscreen := func(enabled bool) {
+	setFullscreen = func(enabled bool) {
 		if enabled {
 			a.exitFullscreen = func() {
 				a.exitFullscreen = nil
@@ -602,113 +681,21 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 		if a.fullscreen.Get() {
 			return s.Of(s.Grow(1), s.MinHeight(0))
 		}
-		return s.Of(s.AspectRatio(16.0/9), s.MaxHeight(300), s.Shrink(1))
+		return s.Of(s.AspectRatio(1.2), s.MaxHeight(360), s.Shrink(1))
 	}))
-	ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Dynamic(func() s.Attr {
-		if a.fullscreen.Get() {
-			return s.Of(s.Position(s.Absolute), s.Bottom(0), s.Left(0), s.PaddingLeft(16), s.PaddingRight(16),
-				s.PaddingBottom(8), s.Background(s.Hex("#161616")))
-		}
-		return s.Padding(0)
-	})).Children(func() {
-		ui.Show(func() bool { return state.Get().Error != "" }, func() {
+	ui.Show(func() bool { return state.Get().Error != "" }, func() {
+		ui.Row().Style(rowStyle, s.Wrap(true), s.Padding(8)).Children(func() {
 			ui.Text(func() string { return "播放失败 · " + state.Get().Error }).Style(dangerStyle)
-			ui.Button("重试播放").Style(touchStyle).Disabled(retrying).OnClick(retry)
-			ui.Show(func() bool { return retryProblem.Get() != "" }, func() {
-				ui.Text(retryProblem).Style(dangerStyle)
-			})
-		})
-		ui.Show(func() bool { return (!state.Get().Ready || state.Get().Buffering) && state.Get().Error == "" }, func() {
-			ui.Text("正在缓冲…").Style(mutedStyle)
-		})
-
-		ui.Show(func() bool { return state.Get().DurationMS > 0 }, func() {
-			ui.Slider(seek, 0, 1).Style(s.Width(s.Fill)).OnChange(func() {
-				player.SeekTo(int64(seek.Get() * float64(player.state.DurationMS)))
-			})
-		})
-		ui.Row().Style(rowStyle, s.Justify(s.Center), s.Wrap(true), s.Gap(4)).Children(func() {
-			ui.Button(fmt.Sprintf("−%d 秒", step)).Style(touchStyle).OnClick(func() {
-				player.SeekTo(max(0, player.state.PositionMS-step*1000))
-			})
-			ui.PrimaryButton(func() string {
-				if state.Get().Playing {
-					return "暂停"
-				}
-				return "播放"
-			}).Style(touchStyle).Disabled(func() bool { return !state.Get().Ready }).OnClick(func() {
-				if player.state.Playing {
-					player.call("pause", nil)
-				} else {
-					player.call("play", nil)
-				}
-			})
-			ui.Button(fmt.Sprintf("+%d 秒", step)).Style(touchStyle).OnClick(func() {
-				current := player.state
-				if current.DurationMS > 0 {
-					player.SeekTo(min(current.DurationMS, current.PositionMS+step*1000))
-				}
-			})
 			ui.Button(func() string {
-				if a.fullscreen.Get() {
-					return "退出全屏"
+				if retrying.Get() {
+					return "正在恢复会话…"
 				}
-				return "横屏全屏"
-			}).Style(touchStyle).OnClick(func() { setFullscreen(!a.fullscreen.Get()) })
-
+				return "重试播放"
+			}).Style(touchStyle).Disabled(retrying).OnClick(retry)
 		})
-	})
-	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
-		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-			ui.Button(func() string { return fmt.Sprintf("%g×", playbackRates[rateIndex.Get()]) }).
-				Style(touchStyle, s.AlignSelf(s.Start)).
-				Disabled(func() bool { return !state.Get().Ready }).
-				OnClick(func() {
-					next := (rateIndex.Get() + 1) % len(playbackRates)
-					rateIndex.Set(next)
-					player.call("rate", map[string]any{"rate": playbackRates[next]})
-				})
+		ui.Show(func() bool { return retryProblem.Get() != "" }, func() {
+			ui.Text(retryProblem).Style(dangerStyle)
 		})
-
-		ui.Show(func() bool {
-			return state.Get().AudioTracks > 1 || state.Get().TextTracks > 0 || state.Get().VideoTracks > 1
-		}, func() {
-			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-				ui.Show(func() bool { return state.Get().VideoTracks > 1 }, func() {
-					ui.Button(func() string {
-						if label := state.Get().VideoLabel; label != "" {
-							return "画质 · " + label
-						}
-						return "画质 · 自动"
-					}).Style(touchStyle).OnClick(func() { player.call("quality", nil) })
-				})
-				ui.Show(func() bool { return state.Get().AudioTracks > 1 }, func() {
-					ui.Button(func() string {
-						if label := state.Get().AudioLabel; label != "" {
-							return "音轨 · " + label
-						}
-						return "音轨 · 自动"
-					}).Style(touchStyle).OnClick(func() { player.call("audio", nil) })
-				})
-				ui.Show(func() bool { return state.Get().TextTracks > 0 }, func() {
-					ui.Button(func() string {
-						if label := state.Get().TextLabel; label != "" {
-							return "字幕 · " + label
-						}
-						return "字幕 · 关"
-					}).Style(touchStyle).OnClick(func() { player.call("subtitles", nil) })
-				})
-			})
-		})
-
-		ui.Text(func() string {
-			current := state.Get()
-			if current.DurationMS <= 0 {
-				return clock(current.PositionMS)
-			}
-			return clock(current.PositionMS) + " / " + clock(current.DurationMS)
-		}).Style(mutedStyle)
-
 	})
 }
 
@@ -1013,10 +1000,10 @@ func (a *app) bindAndroidBack() {
 		}()
 	}
 	bridge.On("back", func([]byte) {
-		if a.exitFullscreen != nil {
-			a.exitFullscreen()
-		} else if a.overlay != nil && a.overlay.Get() {
+		if a.overlay != nil && a.overlay.Get() {
 			a.overlay.Set(false)
+		} else if a.exitFullscreen != nil {
+			a.exitFullscreen()
 		} else if a.router.CanGoBack() {
 			a.router.Back()
 		} else {
