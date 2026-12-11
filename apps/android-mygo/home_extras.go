@@ -40,6 +40,7 @@ func (a *app) homeShorts() {
 }
 
 type upcomingTitle struct {
+	Rating float64 `json:"vote_average"`
 	Title  string
 	Name   string
 	Date   string `json:"release_date"`

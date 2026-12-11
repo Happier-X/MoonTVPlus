@@ -112,7 +112,7 @@ const continueWatchingKey = "homeContinueWatchingEnabled"
 func (a *app) syncPreferences() {
 	page, stop := context.WithCancel(context.Background())
 	ui.OnCleanup(stop)
-	canSync, busy := ui.NewSignal(false), ui.NewSignal(false)
+	canSync, canRead, busy := ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false)
 	status := ui.NewSignal("")
 	a.load(func(ctx context.Context, client *apiClient) func() {
 		config, err := requestJSON[struct {
@@ -123,6 +123,7 @@ func (a *app) syncPreferences() {
 		return func() {
 			if err == nil {
 				canSync.Set(config.Enabled && config.Mode != "off" && config.PartialWrite)
+				canRead.Set(canSync.Peek() || (runtime.GOOS == "android" && config.Enabled && config.Mode != "off"))
 			}
 		}
 	})
@@ -153,7 +154,10 @@ func (a *app) syncPreferences() {
 			status.Set("")
 		})
 	}
-	ui.Show(canSync, func() {
+	if runtime.GOOS == "android" {
+		a.androidHomePreferences(status)
+	}
+	ui.Show(canRead, func() {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			ui.Button("读取云端浏览设置").Style(touchStyle).Disabled(busy).OnClick(func() {
 				busy.Set(true)
@@ -179,7 +183,15 @@ func (a *app) syncPreferences() {
 								}
 							}
 						}
-						if len(loaded) == 0 {
+						var modules []homeModule
+						var imported bool
+						if runtime.GOOS == "android" && out.Payload != nil {
+							modules, imported = decodeHomeModules(out.Payload.Data["homeModules"])
+						}
+						if imported {
+							saved.HomeModules = modules
+						}
+						if len(loaded) == 0 && !imported {
 							status.Set("云端没有浏览设置")
 							return
 						}
@@ -192,30 +204,35 @@ func (a *app) syncPreferences() {
 								pref.value.Set(value)
 							}
 						}
+						if imported {
+							a.homeModules.Set(modules)
+						}
 						status.Set("已读取云端浏览设置")
 
 					}
 				})
 			})
-			ui.Button("保存浏览设置到云端").Style(touchStyle).Disabled(busy).OnClick(func() {
-				data := make(map[string]string, len(prefs))
-				for _, pref := range prefs {
-					data[pref.key] = strconv.FormatBool(pref.value.Get())
-				}
-				busy.Set(true)
-				status.Set("")
-				ctx, cancel := context.WithTimeout(page, 15*time.Second)
-				a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-					_, err := client.do(ctx, http.MethodPatch, "/api/local-settings-sync",
-						map[string]any{"data": data})
-					return func() {
-						busy.Set(false)
-						if err != nil {
-							status.Set(humanError(err))
-							return
-						}
-						status.Set("已保存到云端")
+			ui.Show(canSync, func() {
+				ui.Button("保存浏览设置到云端").Style(touchStyle).Disabled(busy).OnClick(func() {
+					data := make(map[string]string, len(prefs))
+					for _, pref := range prefs {
+						data[pref.key] = strconv.FormatBool(pref.value.Get())
 					}
+					busy.Set(true)
+					status.Set("")
+					ctx, cancel := context.WithTimeout(page, 15*time.Second)
+					a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
+						_, err := client.do(ctx, http.MethodPatch, "/api/local-settings-sync",
+							map[string]any{"data": data})
+						return func() {
+							busy.Set(false)
+							if err != nil {
+								status.Set(humanError(err))
+								return
+							}
+							status.Set("已保存到云端")
+						}
+					})
 				})
 			})
 		})

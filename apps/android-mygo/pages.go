@@ -165,6 +165,10 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 }
 
 func (a *app) browseTab(label, path, shape string) {
+	a.browseTabStyled(label, path, shape, equalCellStyle)
+}
+
+func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
 	icon := ui.MustParseSVG([]byte(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="%s" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>`, shape)))
 	color := s.TextColor(func() s.Color {
 		if a.router.Path() == path {
@@ -173,8 +177,17 @@ func (a *app) browseTab(label, path, shape string) {
 		return s.Palette.TextMuted
 	})
 	ui.ButtonBase().Label(label).
-		Style(s.MinHeight(56), equalCellStyle, s.Hover(s.Background(s.Palette.Border))).
-		OnClick(func() { a.router.Replace(path) }).Children(func() {
+		Style(s.MinHeight(56), cell, s.Hover(s.Background(s.Palette.Border))).
+		OnClick(func() {
+			if a.router.Path() == path {
+				return
+			}
+			if path == "/advanced" {
+				a.router.Push(path)
+				return
+			}
+			a.router.Replace(path)
+		}).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
 			ui.Icon(icon).Style(s.Width(22), s.Height(22), color)
 			ui.Text(label).Style(s.FontSize(11), color)
@@ -224,6 +237,10 @@ func (a *app) desktopBrowseShell(content func()) {
 }
 
 func (a *app) homePage() {
+	if runtime.GOOS == "android" {
+		a.androidHomePage()
+		return
+	}
 	a.browseShell("MoonTVPlus", func() {
 		ui.Button("直链播放").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { a.router.Push("/direct") })
 		ui.Show(a.continueWatching, a.continueRow)
@@ -289,7 +306,7 @@ func (a *app) continueRow() {
 func (a *app) continueSection(result *ui.Signal[*pageResult[libraryEntry]], retry func()) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("继续观看").Style(titleStyle, s.Grow(1), s.MinWidth(0))
+			ui.Text("继续观看").Role(ui.RoleHeading).Level(2).Style(titleStyle, s.Grow(1), s.MinWidth(0))
 			ui.Button("观看历史").Style(touchStyle).OnClick(func() { a.router.Push("/history") })
 		})
 		ui.Dynamic(func() {
@@ -307,7 +324,11 @@ func (a *app) continueSection(result *ui.Signal[*pageResult[libraryEntry]], retr
 			case len(data.items) == 0:
 				ui.Text("暂无观看记录").Style(mutedStyle)
 			default:
-				a.continueCards(data.items)
+				if runtime.GOOS == "android" {
+					a.androidHomeContinueCards(data.items)
+				} else {
+					a.continueCards(data.items)
+				}
 			}
 		})
 	})

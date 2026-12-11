@@ -46,6 +46,7 @@ type app struct {
 	notice           *ui.Signal[string]
 	theme            *ui.Signal[mygo.ThemeSource]
 	continueWatching *ui.Signal[bool]
+	homeModules      *ui.Signal[[]homeModule]
 	historyRevision  *ui.Signal[int]
 	busy             *ui.Signal[bool]
 
@@ -126,6 +127,7 @@ func newApp() *app {
 	a.aggregateSearch = ui.NewSignal(saved.AggregateSearch)
 	a.historyRevision = ui.NewSignal(0)
 	a.continueWatching = ui.NewSignal(!saved.HideContinueWatching)
+	a.homeModules = ui.NewSignalFunc(normalizeHomeModules(saved.HomeModules), nil)
 	a.theme = ui.NewSignal(mygo.ThemeSource(saved.Theme))
 	if saved.Theme == "" {
 		a.theme.Set(mygo.ThemeSystem)
@@ -223,6 +225,8 @@ func (a *app) signedInRoutes() {
 			a.subpage("TVBox 订阅", a.tvboxPage)
 		case r.Match("/advanced"):
 			a.subpage("高级推荐", func() { a.siteCatalog("高级推荐", "/api/advanced-recommendation", false) })
+		case runtime.GOOS == "android" && r.Match("/source-search"):
+			a.subpage("源站寻片", func() { a.siteCatalog("源站寻片", sourceSearchEndpoint, false) })
 		case r.Match("/shorts"):
 			a.subpage("短剧", func() { a.siteCatalog("短剧", "/api/duanju", true) })
 		case r.Match("/direct"):

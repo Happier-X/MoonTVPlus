@@ -24,19 +24,20 @@ const (
 )
 
 type settings struct {
-	ExactSearch          bool   `json:"exact_search,omitempty"`
-	AggregateSearch      bool   `json:"aggregate_search,omitempty"`
-	HideContinueWatching bool   `json:"hide_continue_watching,omitempty"`
-	SiteURL              string `json:"site_url"`
-	Username             string `json:"username"`
-	LastQuery            string `json:"last_query"`
-	Theme                string `json:"theme,omitempty"`
-	DisableAutoSource    bool   `json:"disable_auto_source,omitempty"`
-	AutoNext             bool   `json:"auto_next,omitempty"`
-	PlaybackSpeed        int    `json:"playback_speed,omitempty"`
-	SeekSeconds          int64  `json:"seek_seconds,omitempty"`
-	IntroSeconds         int64  `json:"intro_seconds,omitempty"`
-	OutroSeconds         int64  `json:"outro_seconds,omitempty"`
+	HomeModules          []homeModule `json:"home_modules,omitempty"`
+	ExactSearch          bool         `json:"exact_search,omitempty"`
+	AggregateSearch      bool         `json:"aggregate_search,omitempty"`
+	HideContinueWatching bool         `json:"hide_continue_watching,omitempty"`
+	SiteURL              string       `json:"site_url"`
+	Username             string       `json:"username"`
+	LastQuery            string       `json:"last_query"`
+	Theme                string       `json:"theme,omitempty"`
+	DisableAutoSource    bool         `json:"disable_auto_source,omitempty"`
+	AutoNext             bool         `json:"auto_next,omitempty"`
+	PlaybackSpeed        int          `json:"playback_speed,omitempty"`
+	SeekSeconds          int64        `json:"seek_seconds,omitempty"`
+	IntroSeconds         int64        `json:"intro_seconds,omitempty"`
+	OutroSeconds         int64        `json:"outro_seconds,omitempty"`
 }
 
 // sessionStore 是会话存储的平台边界：换 Keychain / keystore / 加密文件只改实现。
