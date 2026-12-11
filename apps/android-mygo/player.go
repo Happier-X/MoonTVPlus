@@ -75,10 +75,14 @@ func androidDirectVODFallback(detail *searchResult, index int, source, site stri
 	return raw
 }
 
-func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), save func(videoState)) {
+func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), chrome androidPlayback, save func(videoState)) {
 	episode = strings.TrimSpace(episode)
 	if problem := platformMediaURLProblem(episode, a.api.base); problem != "" {
-		ui.Text(problem).Style(dangerStyle)
+		if runtime.GOOS == "android" {
+			a.androidPlaybackProblem(chrome, problem, openPicker, nil)
+		} else {
+			ui.Text(problem).Style(dangerStyle)
+		}
 		return
 	}
 	attempt := ui.NewSignal(0)
@@ -87,14 +91,16 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 		rate.Set(0)
 	}
 	resume := max(0, position)
-	ui.OnCleanup(func() {
-		if a.exitFullscreen != nil {
-			a.exitFullscreen()
-		}
-	})
+	if runtime.GOOS != "android" || chrome.picking == nil {
+		ui.OnCleanup(func() {
+			if a.exitFullscreen != nil {
+				a.exitFullscreen()
+			}
+		})
+	}
 	ui.Dynamic(func() {
 		attempt.Get()
-		a.mountVideo(episode, resume, prefs, live, rate, openPicker, func() {
+		a.mountVideo(episode, resume, prefs, live, rate, openPicker, chrome, func() {
 			attempt.Set(attempt.Peek() + 1)
 		}, func(current videoState) {
 			if current.Ready && !current.Live && current.DurationMS > 0 {
@@ -105,9 +111,13 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 	})
 }
 
-func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool, rate *ui.Signal[int], openPicker, retry func(), save func(videoState)) {
+func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool, rate *ui.Signal[int], openPicker func(), chrome androidPlayback, retry func(), save func(videoState)) {
 	player, err := newPlatformPlayer(a.win, episode)
 	if err != nil {
+		if runtime.GOOS == "android" {
+			a.androidPlaybackProblem(chrome, "内嵌播放不可用", openPicker, retry)
+			return
+		}
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
 		ui.Button("重试播放").Style(touchStyle).OnClick(retry)
 		return
@@ -116,6 +126,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	problem := ui.NewSignal("")
 	progress := ui.NewSignal(0.0)
 	wantPlay := ui.NewSignal(true)
+	scrubbing := ui.NewSignal(false)
 	active := mygo.App.IsActive()
 	closed := false
 	var last videoState
@@ -230,7 +241,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			}
 			seekDeadline = time.Time{}
 		}
-		if !live && current.Duration > 0 && seekTimer == nil {
+		if !live && current.Duration > 0 && seekTimer == nil && !scrubbing.Peek() {
 			progress.Set(float64(clampVideoPosition(current.Position, current.Duration)) / float64(current.Duration))
 		}
 		last = videoState{
@@ -240,7 +251,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		}
 		save(last)
 		if !live && current.Playing && !outroHandled && outro > 0 && outro < current.Duration &&
-			current.Position >= current.Duration-outro && seekTimer == nil {
+			current.Position >= current.Duration-outro && seekTimer == nil && !scrubbing.Peek() {
 			outroHandled = true
 			seek(current.Duration)
 		}
@@ -256,6 +267,31 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		checkpoint()
 		player.Destroy()
 	})
+
+	if runtime.GOOS == "android" {
+		a.androidVideoControls(player.view(), chrome, live, state, problem, progress, wantPlay, scrubbing, rate, openPicker, retry,
+			func() {
+				wantPlay.Set(state.Peek().Ended || !wantPlay.Peek())
+				applyPlay()
+				if !wantPlay.Peek() {
+					checkpoint()
+				}
+			},
+			func(index int) {
+				rate.Set(index)
+				rateDirty = true
+				if state.Peek().Playing && wantPlay.Peek() && active {
+					player.SetRate(playbackRates[index])
+					rateDirty = false
+				}
+			},
+			func() {
+				if current := state.Peek(); canScrubVideo(live, current, problem.Peek()) {
+					seek(time.Duration(progress.Peek() * float64(current.Duration)))
+				}
+			})
+		return
+	}
 
 	ui.WebView(player.view()).Style(s.Width(s.Fill), s.Dynamic(func() s.Attr {
 		if a.fullscreen.Get() {

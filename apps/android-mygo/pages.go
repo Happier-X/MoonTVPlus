@@ -607,7 +607,7 @@ func (a *app) directPage() {
 		})
 		ui.Dynamic(func() {
 			if video := playing.Get(); video != "" {
-				a.playVideo(video, false)
+				a.playVideo(video, false, "直链播放")
 			}
 		})
 	})
@@ -634,7 +634,7 @@ func (a *app) livePage(source string) {
 			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 				ui.Text(channel.Name).Style(s.FontWeight(s.Bold))
 			})
-			a.playVideo(channel.URL, true)
+			a.playVideo(channel.URL, true, channel.Name)
 			stop := func() { selected.Set(liveItem{}) }
 			if runtime.GOOS == "android" {
 				ui.Shortcut(0, ui.KeyBack, stop)
