@@ -167,17 +167,17 @@ func (a *app) view() {
 			view.SetThemes(light, dark)
 		}
 	})
-	a.fullscreenBackShortcut()
+	a.fullscreenBackShortcut(runtime.GOOS)
 
 	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
 		ui.Show(a.signedIn, a.signedInRoutes, a.accountPage)
 	})
 }
 
-func (a *app) fullscreenBackShortcut() {
+func (a *app) fullscreenBackShortcut(platform string) {
 	ui.Show(a.fullscreen, func() {
 		key := ui.KeyBack
-		if runtime.GOOS == "windows" || runtime.GOOS == "android" {
+		if platform == "windows" || platform == "android" {
 			// MyGo's Android surface offers Escape before the route's Back.
 			key = ui.KeyEscape
 		}

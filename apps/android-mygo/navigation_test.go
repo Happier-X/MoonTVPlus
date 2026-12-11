@@ -73,7 +73,7 @@ func TestPlaybackBackClosesDialogAndFullscreenBeforeRoute(t *testing.T) {
 	a.exitFullscreen = func() { a.fullscreen.Set(false) }
 	open := ui.NewSignal(false)
 	tester := ui.NewTester(func() {
-		a.fullscreenBackShortcut()
+		a.fullscreenBackShortcut("android")
 		a.router.View(func(r *ui.Route) {
 			if r.Match("/play") {
 				a.androidSubpage("播放", func() {
