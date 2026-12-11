@@ -37,6 +37,7 @@ type app struct {
 	store          sessionStore
 	api            *apiClient
 	update         releaseUpdateUI
+	screen         screenAwake
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
