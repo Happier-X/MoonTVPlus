@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/videoplayer"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -44,7 +44,7 @@ func mediaURLProblem(raw, site string) string {
 
 func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), save func(videoState)) {
 	episode = strings.TrimSpace(episode)
-	if problem := mediaURLProblem(episode, a.api.base); problem != "" {
+	if problem := platformMediaURLProblem(episode, a.api.base); problem != "" {
 		ui.Text(problem).Style(dangerStyle)
 		return
 	}
@@ -73,13 +73,13 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 }
 
 func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool, rate *ui.Signal[int], openPicker, retry func(), save func(videoState)) {
-	player, err := videoplayer.New(a.win, episode, videoplayer.Options{})
+	player, err := newPlatformPlayer(a.win, episode)
 	if err != nil {
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
 		ui.Button("重试播放").Style(touchStyle).OnClick(retry)
 		return
 	}
-	state := ui.NewSignal(videoplayer.State{})
+	state := ui.NewSignal(platformVideoState{})
 	problem := ui.NewSignal("")
 	progress := ui.NewSignal(0.0)
 	wantPlay := ui.NewSignal(true)
@@ -130,7 +130,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			}
 		})
 	})
-	player.OnState(func(current videoplayer.State) {
+	player.OnState(func(current platformVideoState) {
 		if closed || problem.Peek() != "" {
 			return
 		}
@@ -139,7 +139,11 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		if current.Error != "" {
 			startup.Stop()
 			checkpoint()
-			problem.Set("媒体加载或解码失败，请重试，或选择无需额外请求头的 HTTPS 片源。")
+			if runtime.GOOS == "windows" {
+				problem.Set("媒体加载或解码失败，请重试，或换用允许跨域访问的 HTTPS 片源。")
+			} else {
+				problem.Set("媒体加载或解码失败，请重试，或选择无需额外请求头的 HTTPS 片源。")
+			}
 			return
 		}
 		if !current.Ready {
@@ -218,9 +222,12 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		player.Destroy()
 	})
 
-	ui.WebView(player).Style(s.Width(s.Fill), s.Dynamic(func() s.Attr {
+	ui.WebView(player.view()).Style(s.Width(s.Fill), s.Dynamic(func() s.Attr {
 		if a.fullscreen.Get() {
 			return s.Of(s.Grow(1), s.MinHeight(0))
+		}
+		if runtime.GOOS == "windows" {
+			return s.Of(s.Grow(1), s.MinHeight(160))
 		}
 		return s.Of(s.AspectRatio(1.2), s.MaxHeight(360), s.Shrink(1))
 	}))
@@ -334,6 +341,10 @@ func (a *app) setVideoFullscreen(enabled bool) {
 		a.exitFullscreen = func() { a.setVideoFullscreen(false) }
 	}
 	a.fullscreen.Set(enabled)
+	if runtime.GOOS == "windows" {
+		a.win.SetFullScreen(enabled)
+		return
+	}
 
 	// Keep orientation changes in the same order as the app's fullscreen state.
 	previous := a.fullscreenCall

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -115,6 +116,10 @@ var browseCategories = []browseCategory{
 func (c browseCategory) path() string { return "/browse/" + c.kind }
 
 func (a *app) browseShell(content func()) {
+	if runtime.GOOS == "windows" {
+		a.desktopBrowseShell(content)
+		return
+	}
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Row().Style(rowStyle, s.Padding(12), s.Background(s.Palette.Surface)).Children(func() {
 			ui.Text("MoonTVPlus").Style(brandStyle, s.FontSize(22), s.Grow(1), s.MinWidth(0))
@@ -151,6 +156,47 @@ func (a *app) browseTab(label, path, shape string) {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
 			ui.Icon(icon).Style(s.Width(22), s.Height(22), color)
 			ui.Text(label).Style(s.FontSize(11), color)
+		})
+	})
+}
+
+func (a *app) desktopBrowseShell(content func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
+		ui.Column().Style(s.Width(170), s.Shrink(0), s.Padding(14), s.Gap(6), s.Background(s.Palette.Surface)).Children(func() {
+			ui.Text("MoonTVPlus").Style(brandStyle, s.FontSize(22))
+			type link struct{ label, path string }
+			links := []link{{"首页", "/"}}
+			for _, category := range browseCategories {
+				links = append(links, link{category.label, category.path()})
+			}
+			links = append(links, link{"电视直播", "/live"}, link{"收藏", "/favorites"},
+				link{"观看历史", "/history"}, link{"我的", "/account"})
+			for _, link := range links {
+				button := ui.Button(link.label)
+				button.Style(s.Width(s.Fill), s.MinHeight(36)).OnClick(func() {
+					if a.router.Path() != link.path {
+						a.router.Push(link.path)
+					}
+				})
+				button.Style(s.Dynamic(func() s.Attr {
+					if a.router.Path() == link.path {
+						return s.TextColor(s.Palette.Accent)
+					}
+					return s.TextColor(s.Palette.Text)
+				}))
+			}
+		})
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Height(s.Fill)).Children(func() {
+			ui.Row().Style(rowStyle, s.Padding(14), s.Background(s.Palette.Surface)).Children(func() {
+				a.backButton()
+				ui.Button("搜索影片").Style(s.MinHeight(36)).OnClick(func() {
+					a.notice.Set("")
+					a.router.Push("/search")
+				})
+			})
+			ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(18), s.Gap(20)).Children(content)
+			})
 		})
 	})
 }

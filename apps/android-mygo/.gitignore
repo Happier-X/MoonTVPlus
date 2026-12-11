@@ -7,3 +7,4 @@ dist/
 *.keystore
 *.jks
 *.mobileprovision
+*.exe

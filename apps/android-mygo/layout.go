@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"slices"
 
 	s "github.com/egoist/mygo/style"
@@ -15,6 +16,14 @@ var (
 )
 
 func mediaGrid[T any](items []T, card func(T)) {
+	if runtime.GOOS == "windows" {
+		ui.Row().Style(rowStyle, s.Wrap(true), s.Align(s.Start)).Children(func() {
+			for _, item := range items {
+				ui.Column().Style(s.Width(144), s.Shrink(0)).Children(func() { card(item) })
+			}
+		})
+		return
+	}
 	const columns = 3
 	for row := range slices.Chunk(items, columns) {
 		ui.Row().Style(rowStyle, s.Align(s.Start)).Children(func() {

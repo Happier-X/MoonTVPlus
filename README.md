@@ -38,6 +38,8 @@
 
 ## ✨ 功能特性
 
+Windows x64 用户可以使用 [MoonTVPlus MyGo Windows 客户端](apps/android-mygo/WINDOWS.md)，通过自己的站点登录、浏览、搜索和续播。
+
 - 🔍 **多源聚合搜索**：一次搜索立刻返回全源结果。
 - 📄 **丰富详情页**：支持剧集列表、演员、年份、简介等完整信息展示。
 - ▶️ **流畅在线播放**：集成 HLS.js & ArtPlayer。

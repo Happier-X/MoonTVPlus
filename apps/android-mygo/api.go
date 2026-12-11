@@ -21,10 +21,19 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
+
+func platformUserAgent() string {
+	if runtime.GOOS == "windows" {
+		// Use the direct media API response. Android retains its existing proxy opt-in.
+		return "MoonTVPlus-MyGo/1.0 (Windows)"
+	}
+	return appUserAgent
+}
 
 const (
 	appUserAgent = "MoonTVPlus App/0.3.1 (Android; MyGo)"
@@ -333,7 +342,7 @@ func (c *apiClient) open(ctx context.Context, method, path, accept string, in an
 		return nil, err
 	}
 	req.Header.Set("Accept", accept)
-	req.Header.Set("User-Agent", appUserAgent)
+	req.Header.Set("User-Agent", platformUserAgent())
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -370,7 +379,7 @@ func (c *apiClient) refresh(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("User-Agent", appUserAgent)
+	req.Header.Set("User-Agent", platformUserAgent())
 	token := c.currentToken()
 	if token == "" {
 		return errSessionExpired

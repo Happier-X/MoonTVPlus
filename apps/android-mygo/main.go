@@ -58,14 +58,27 @@ type app struct {
 }
 
 func main() {
+	configurePlatform()
 	mygo.App.WhenReady(func() {
 		a := newApp()
-		a.win = mygo.NewWindow(mygo.WindowOptions{
+		options := mygo.WindowOptions{
 			Title:   "MoonTVPlus",
 			Width:   420,
 			Height:  780,
 			Content: ui.View(a.view),
-		})
+		}
+		if runtime.GOOS == "windows" {
+			options.Width, options.Height = 1240, 820
+			options.MinWidth, options.MinHeight = 760, 560
+			options.StateKey = "desktop"
+		}
+		a.win = mygo.NewWindow(options)
+		if runtime.GOOS == "windows" {
+			a.win.OnLeaveFullScreen(func() {
+				a.exitFullscreen = nil
+				a.fullscreen.Set(false)
+			})
+		}
 		if runtime.GOOS == "android" {
 			a.bindAndroidBack()
 		}
@@ -159,7 +172,11 @@ func (a *app) view() {
 		}
 	})
 	ui.Show(a.fullscreen, func() {
-		ui.Shortcut(0, ui.KeyBack, func() {
+		key := ui.KeyBack
+		if runtime.GOOS == "windows" {
+			key = ui.KeyEscape
+		}
+		ui.Shortcut(0, key, func() {
 			if a.exitFullscreen != nil {
 				a.exitFullscreen()
 			}
@@ -221,7 +238,11 @@ func (a *app) signedInRoutes() {
 // accountPage 是站点地址配置与登录页。
 func (a *app) accountPage() {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Column().Style(pageStyle).Children(func() {
+		form := ui.Column().Style(pageStyle)
+		if runtime.GOOS == "windows" {
+			form.Style(s.MaxWidth(680), s.AlignSelf(s.Center))
+		}
+		form.Children(func() {
 			ui.Show(a.signedIn, func() {
 				a.backButton()
 				ui.Column().Style(sectionStyle).Children(func() {
@@ -240,7 +261,11 @@ func (a *app) accountPage() {
 			}, func() {
 				ui.Text("MoonTVPlus").Style(brandStyle)
 				ui.Text("登录").Style(titleStyle)
-				ui.TextInput(a.siteURL).Placeholder("https://站点或 http://局域网 IP").Autocorrect(false).
+				sitePlaceholder := "https://站点或 http://局域网 IP"
+				if runtime.GOOS == "windows" {
+					sitePlaceholder = "https://站点"
+				}
+				ui.TextInput(a.siteURL).Placeholder(sitePlaceholder).Autocorrect(false).
 					ReadOnly(a.busy).Label("站点地址").Style(s.Width(s.Fill), s.MinHeight(48), s.Radius(8))
 				ui.TextInput(a.username).
 					Placeholder("用户名（站点单密码模式可留空）").
