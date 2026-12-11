@@ -218,7 +218,7 @@ func (a *app) signedInRoutes() {
 			a.subpage("详情", func() { a.detailPage(r.Param("id"), r.Param("source")) })
 		case r.Match("/play/{source}/{id}/{index}"):
 			r.Title("播放")
-			a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position"))
+			a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position"), r.Query("title"), r.Query("year"), r.Query("manualSource") == "1")
 		case r.Match("/tvbox"):
 			a.subpage("TVBox 订阅", a.tvboxPage)
 		case r.Match("/advanced"):
@@ -441,7 +441,7 @@ func (a *app) detailBody(detail *searchResult) {
 							return "立即播放"
 						}).Style(touchStyle).OnClick(func() {
 							record := resume.Get()
-							a.openPlayback(detail.Source, detail.ID, max(0, record.Index-1), record.resumeSeconds())
+							a.openPlayback(*detail, max(0, record.Index-1), record.resumeSeconds())
 						})
 					}
 					a.favoriteButton(detail)
@@ -450,7 +450,7 @@ func (a *app) detailBody(detail *searchResult) {
 					a.router.Replace(detailPath(item.Source, item.ID))
 				})
 				a.episodeGrid(detail, -1, func(index int) {
-					a.openPlayback(detail.Source, detail.ID, index, 0)
+					a.openPlayback(*detail, index, 0)
 				})
 				if desc := plainDescription(detail.Desc); desc != "" {
 					ui.Column().Style(sectionStyle).Children(func() {
@@ -479,31 +479,31 @@ func (a *app) episodeGrid(detail *searchResult, current int, open func(int)) {
 }
 
 // playPage 取一次 fresh 分集（/api/source-detail），再交给平台播放器。
-func (a *app) playPage(id, source, indexRaw, positionRaw string) {
+func (a *app) playPage(id, source, indexRaw, positionRaw, title, year string, manualSource bool) {
 	index := atoi(indexRaw)
 	position, _ := strconv.ParseInt(positionRaw, 10, 64)
 	layout := a.playPageStyle()
-	var loadingHeader []func()
 	if runtime.GOOS == "android" {
-		layout = s.Of(s.Padding(0), s.Gap(0))
-		loadingHeader = append(loadingHeader, a.androidPlaybackLoadingHeader)
 		ui.OnCleanup(func() {
 			if !strings.HasPrefix(a.router.Location(), "/play/") {
 				a.setVideoFullscreen(false)
 			}
 		})
+		ui.Column().Style(pageStyle, s.Of(s.Padding(0), s.Gap(0))).Children(func() {
+			a.androidPlayPage(searchResult{Source: source, ID: id, Title: title, Year: year}, index, position, manualSource)
+		})
+		return
 	}
 	ui.Column().Style(pageStyle, layout).Children(func() {
-		if runtime.GOOS != "android" {
-			ui.Show(func() bool { return !a.fullscreen.Get() }, a.backButton)
-		}
+		ui.Show(func() bool { return !a.fullscreen.Get() }, a.backButton)
 		a.loadDetail(source, id, true, "正在获取播放地址…", func(detail *searchResult) {
-			a.playBody(detail, index, position)
-		}, loadingHeader...)
+			a.playBody(detail, index, position, "", nil, nil)
+		})
 	})
 }
 
-func (a *app) playBody(detail *searchResult, index int, position int64) {
+func (a *app) playBody(detail *searchResult, index int, position int64, media string,
+	recovery *androidRecoveryHooks, observe func(videoState)) {
 	if index < 0 || index >= len(detail.Episodes) {
 		if runtime.GOOS == "android" {
 			a.androidPlaybackLoadingHeader()
@@ -511,7 +511,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 		ui.Text("该分集已不可用").Style(dangerStyle)
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			a.episodeGrid(detail, -1, func(target int) {
-				a.router.Replace(playPath(detail.Source, detail.ID, target, 0))
+				a.router.Replace(playResultPath(*detail, target, 0))
 			})
 		})
 		return
@@ -526,9 +526,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 	lastSaved := max(0, position) * 1000
 	lastPosition := max(0, position)
 	picking := ui.NewSignal(false)
-	chrome := androidPlayback{title: detail.Title, episode: episodeLabel(detail, index), picking: picking}
+	chrome := androidPlayback{title: detail.Title, episode: episodeLabel(detail, index), picking: picking, recovery: recovery}
 	prefs := a.store.loadSettings()
-	next := func() { a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0)) }
+	next := func() { a.router.Replace(playResultPath(*detail, index+1, 0)) }
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
 	ui.OnCleanup(closePage)
@@ -548,7 +548,11 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 			return func() {
 				searching.Set(false)
 				if err != nil {
-					sourceStatus.Set("查找片源失败 · " + humanError(err))
+					if runtime.GOOS == "android" {
+						sourceStatus.Set("查找片源失败，请重试。")
+					} else {
+						sourceStatus.Set("查找片源失败 · " + humanError(err))
+					}
 					return
 				}
 				searched = true
@@ -569,6 +573,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 		}
 	}
 	save := func(current videoState) {
+		if observe != nil {
+			observe(current)
+		}
 		if current.Ready && !current.Live {
 			lastPosition = max(0, current.PositionMS/1000)
 		}
@@ -587,44 +594,21 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 			})
 		}
 	}
-	media := client.vodURL(detail, index)
-	var direct string
-	if runtime.GOOS == "android" {
-		direct = androidDirectVODFallback(detail, index, media, client.base)
+	if media == "" {
+		media = client.vodURL(detail, index)
 	}
-	if direct == "" {
-		a.playVideoWithSettings(media, position, prefs, false, openPicker, chrome, save)
-	} else {
-		tryDirect := ui.NewSignal(false)
-		ui.Dynamic(func() {
-			if tryDirect.Get() {
-				a.playVideoWithSettings(direct, position, prefs, false, openPicker, chrome, save)
-				return
-			}
-			a.androidVideoFrame().Children(func() {
-				a.androidVideoHeader(chrome)
-				ui.Column().Style(videoOverlay, s.Top(54), s.Padding(0, 16), s.Gap(8),
-					s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Text("此片源启用了需登录的站点代理。").Style(s.TextColor(videoInk))
-					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.PrimaryButton("尝试 HTTPS 直连").Style(touchStyle).OnClick(func() { tryDirect.Set(true) })
-						playbackIconButton("选集与换源", videoList, videoInk, openPicker)
-					})
-				})
-			})
-		})
-	}
+	a.playVideoWithSettings(media, position, prefs, false, openPicker, chrome, save)
 	selectEpisode := func(target int) {
 		picking.Set(false)
-		a.router.Replace(playPath(detail.Source, detail.ID, target, 0))
+		a.router.Replace(playResultPath(*detail, target, 0))
 	}
 	chooseSource := func(item searchResult) {
 		picking.Set(false)
-		a.router.Replace(playPath(item.Source, item.ID, index, lastPosition))
+		a.router.Replace(manualSourcePath(item, index, lastPosition))
 	}
 	if runtime.GOOS == "android" {
 		a.androidWatchDetails(detail, index, openPicker, selectEpisode)
-		a.androidWatchPicker(detail, index, picking, sources, sourceStatus, searching, findSources, selectEpisode, chooseSource)
+		a.androidWatchPicker(detail, index, picking, sources, sourceStatus, searching, findSources, selectEpisode, chooseSource, false)
 		return
 	}
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
@@ -666,6 +650,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 }
 
 func playbackSources(detail searchResult, index int, items []searchResult) []searchResult {
+	return matchingPlaybackSources(detail, index, items, false)
+}
+
+func matchingPlaybackSources(detail searchResult, index int, items []searchResult, lazy bool) []searchResult {
 	// Match the same title and year to avoid carrying progress into a remake.
 	if index < 0 || detail.Year == "" || detail.Year == "unknown" {
 		return nil
@@ -675,8 +663,8 @@ func playbackSources(detail searchResult, index int, items []searchResult) []sea
 	for _, item := range items {
 		key := detailPath(item.Source, item.ID)
 		if item.Source == "" || item.Source == detail.Source || item.ID == "" || seen[key] ||
-			item.Title != detail.Title || item.Year != detail.Year || index >= len(item.Episodes) ||
-			strings.TrimSpace(item.Episodes[index]) == "" {
+			item.Title != detail.Title || item.Year != detail.Year ||
+			(!hasPlaybackEpisode(item, index) && !(lazy && len(item.Episodes) == 0 && strings.HasPrefix(item.Source, "script:"))) {
 			continue
 		}
 		seen[key] = true

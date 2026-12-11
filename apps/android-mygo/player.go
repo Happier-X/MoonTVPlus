@@ -115,6 +115,12 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	player, err := newPlatformPlayer(a.win, episode)
 	if err != nil {
 		if runtime.GOOS == "android" {
+			if chrome.recovery != nil {
+				a.win.Update(func() {
+					chrome.recovery.fail("内嵌播放不可用", mygo.App.IsActive() &&
+						(chrome.picking == nil || !chrome.picking.Peek()))
+				})
+			}
 			a.androidPlaybackProblem(chrome, "内嵌播放不可用", openPicker, retry)
 			return
 		}
@@ -136,6 +142,8 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	var seekRevision int
 	var rateDirty = rate.Peek() != 0
 	firstPlay, outroHandled := true, false
+	var confirmingResume bool
+	stall := androidPlaybackStall{since: time.Now()}
 	outro := time.Duration(prefs.OutroSeconds) * time.Second
 
 	checkpoint := func() {
@@ -154,6 +162,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	}
 	offActive := mygo.App.OnDidBecomeActive(func() {
 		active = true
+		stall.since = time.Now()
 		applyPlay()
 	})
 	offInactive := mygo.App.OnDidResignActive(func() {
@@ -163,30 +172,78 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	})
 	seek := func(to time.Duration) {
 		seekTarget = to
-		seekDeadline = time.Now().Add(8 * time.Second)
+		stall.since = time.Now()
+		seekDeadline = stall.since.Add(8 * time.Second)
 		player.Seek(to)
 	}
-	// beta.8 can fail setDataSource before it emits any state.
-	startup := time.AfterFunc(25*time.Second, func() {
-		a.win.Update(func() {
-			if !closed && !state.Peek().Ready && problem.Peek() == "" {
-				problem.Set("等待媒体就绪超时，请重试或换源。")
-			}
+	eligible := func() bool {
+		return active && mygo.App.IsActive() && wantPlay.Peek() && !state.Peek().Ended &&
+			!scrubbing.Peek() && (chrome.picking == nil || !chrome.picking.Peek())
+	}
+	fail := func(reason string) {
+		checkpoint()
+		problem.Set(reason)
+		if chrome.recovery != nil {
+			chrome.recovery.fail(reason, eligible())
+		}
+	}
+	// beta.8 can fail setDataSource without emitting state. On Android VOD,
+	// track actual position advancement too: Ready alone does not mean it played.
+	var startup *time.Timer
+	if chrome.recovery != nil {
+		var check func()
+		check = func() {
+			startup = time.AfterFunc(time.Second, func() {
+				a.win.Update(func() {
+					if closed || problem.Peek() != "" {
+						return
+					}
+					current := state.Peek()
+					now := time.Now()
+					if stall.expired(now, eligible() && (seekDeadline.IsZero() || !now.Before(seekDeadline))) {
+						reason := "播放进度长时间没有更新"
+						if !current.Ready {
+							reason = "等待媒体就绪超时"
+						} else if firstPlay {
+							reason = "媒体就绪后未能起播"
+						}
+						fail(reason)
+						return
+					}
+					check()
+				})
+			})
+		}
+		check()
+	} else {
+		startup = time.AfterFunc(25*time.Second, func() {
+			a.win.Update(func() {
+				if !closed && !state.Peek().Ready && problem.Peek() == "" {
+					problem.Set("等待媒体就绪超时，请重试或换源。")
+				}
+			})
 		})
-	})
+	}
 	player.OnState(func(current platformVideoState) {
 		if closed || problem.Peek() != "" {
 			return
 		}
 		previous := state.Peek()
 		state.Set(current)
+		stall.update(time.Now(), current.Position)
 		if current.Error != "" {
 			startup.Stop()
-			checkpoint()
+			if chrome.recovery == nil {
+				checkpoint()
+			}
 			if runtime.GOOS == "windows" {
 				problem.Set("媒体加载或解码失败，请重试，或换用允许跨域访问的 HTTPS 片源。")
 			} else if runtime.GOOS == "android" {
-				problem.Set(androidPlaybackFailure(current.Error))
+				if chrome.recovery != nil {
+					fail(androidPlaybackFailure(current.Error))
+				} else {
+					problem.Set(androidPlaybackFailure(current.Error))
+				}
 			} else {
 				problem.Set("媒体加载或解码失败，请重试，或选择无需额外请求头的 HTTPS 片源。")
 			}
@@ -196,7 +253,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			return
 		}
 		if !previous.Ready {
-			startup.Stop()
+			if chrome.recovery == nil {
+				startup.Stop()
+			}
 			applyPlay()
 		}
 		if current.Ended {
@@ -215,11 +274,15 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 				if !live && current.Duration > 0 {
 					intro := time.Duration(prefs.IntroSeconds) * time.Second
 					to := time.Duration(min(resume, int64(current.Duration/time.Second))) * time.Second
+					if chrome.recovery != nil && resume >= int64(current.Duration/time.Second) && resume > 0 {
+						to = max(0, current.Duration-time.Second)
+					}
 					if intro > to && intro < current.Duration {
 						to = intro
 					}
 					if to > 0 && to < current.Duration {
 						progress.Set(float64(to) / float64(current.Duration))
+						confirmingResume = chrome.recovery != nil
 						seek(to)
 						return
 					}
@@ -243,6 +306,12 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		}
 		if !live && current.Duration > 0 && seekTimer == nil && !scrubbing.Peek() {
 			progress.Set(float64(clampVideoPosition(current.Position, current.Duration)) / float64(current.Duration))
+		}
+		if confirmingResume {
+			if !current.Ended && current.Position < seekTarget-time.Second {
+				return
+			}
+			confirmingResume = false
 		}
 		last = videoState{
 			Ready: true, Live: live, Ended: current.Ended,
@@ -272,6 +341,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		a.androidVideoControls(player.view(), chrome, live, state, problem, progress, wantPlay, scrubbing, rate, openPicker, retry,
 			func() {
 				wantPlay.Set(state.Peek().Ended || !wantPlay.Peek())
+				stall.since = time.Now()
 				applyPlay()
 				if !wantPlay.Peek() {
 					checkpoint()
@@ -287,6 +357,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			},
 			func() {
 				if current := state.Peek(); canScrubVideo(live, current, problem.Peek()) {
+					confirmingResume = false
 					seek(time.Duration(progress.Peek() * float64(current.Duration)))
 				}
 			})

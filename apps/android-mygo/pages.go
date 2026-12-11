@@ -52,8 +52,24 @@ func (a *app) openDetail(source, id string) {
 	a.router.Push(detailPath(source, id))
 }
 
-func (a *app) openPlayback(source, id string, index int, position int64) {
-	a.router.Push(playPath(source, id, index, position))
+func (a *app) openPlayback(item searchResult, index int, position int64) {
+	a.router.Push(playResultPath(item, index, position))
+}
+
+func playResultPath(item searchResult, index int, position int64) string {
+	path := playPath(item.Source, item.ID, index, position)
+	if runtime.GOOS == "android" && item.Source != "directplay" && item.Title != "" && item.Year != "" {
+		path += "&title=" + url.QueryEscape(item.Title) + "&year=" + url.QueryEscape(item.Year)
+	}
+	return path
+}
+
+func manualSourcePath(item searchResult, index int, position int64) string {
+	path := playResultPath(item, index, position)
+	if runtime.GOOS == "android" {
+		path += "&manualSource=1"
+	}
+	return path
 }
 
 func (a *app) sourceChoices(detail *searchResult, choose func(searchResult)) {
@@ -318,7 +334,7 @@ func (a *app) openHistoryEntry(entry libraryEntry) {
 		a.openDetail(entry.Source, entry.ID)
 		return
 	}
-	a.openPlayback(entry.Source, entry.ID, max(0, entry.Index-1), entry.resumeSeconds())
+	a.openPlayback(searchResult{Source: entry.Source, ID: entry.ID, Title: entry.Title, Year: entry.Year}, max(0, entry.Index-1), entry.resumeSeconds())
 }
 
 func (a *app) homeNav() {

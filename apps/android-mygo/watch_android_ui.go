@@ -9,7 +9,13 @@ import (
 
 func (a *app) androidPlaybackLoadingHeader() {
 	ui.Row().Style(rowStyle, s.Padding(0, 8), s.Background(s.Palette.Surface)).Children(func() {
-		playbackIconButton("返回", upIcon, s.Palette.Text, androidNavigateUp)
+		playbackIconButton("返回", upIcon, s.Palette.Text, func() {
+			if a.fullscreen.Peek() {
+				a.setVideoFullscreen(false)
+				return
+			}
+			a.router.Back()
+		})
 		ui.Text("播放").Style(titleStyle)
 	})
 }
@@ -58,7 +64,7 @@ func androidEpisodeChoices(detail *searchResult, current, start, end int, select
 
 func (a *app) androidWatchPicker(detail *searchResult, index int, open *ui.Signal[bool],
 	sources *ui.Signal[[]searchResult], status *ui.Signal[string], searching *ui.Signal[bool],
-	findSources func(), selectEpisode func(int), chooseSource func(searchResult)) {
+	findSources func(), selectEpisode func(int), chooseSource func(searchResult), startOnSources bool) {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
 		backdrop.Style(s.Background(s.RGBA(0, 0, 0, .55)), s.Dynamic(func() s.Attr {
 			if a.fullscreen.Get() {
@@ -73,7 +79,7 @@ func (a *app) androidWatchPicker(detail *searchResult, index int, open *ui.Signa
 				}
 				return s.Of(s.Width(s.Fill), s.Height(s.Percent(68)))
 			})).Children(func() {
-			sourceTab := ui.NewSignal(false)
+			sourceTab := ui.NewSignal(startOnSources)
 			ui.Row().Style(rowStyle).Children(func() {
 				ui.Text(episodeLabel(detail, index)+" · "+searchSource(*detail)).
 					Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontWeight(s.Bold))

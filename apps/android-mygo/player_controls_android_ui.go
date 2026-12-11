@@ -11,6 +11,7 @@ import (
 type androidPlayback struct {
 	title, episode string
 	picking        *ui.Signal[bool]
+	recovery       *androidRecoveryHooks
 }
 
 var (

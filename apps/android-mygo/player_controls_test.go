@@ -18,7 +18,7 @@ func TestAndroidPlaybackControlsTouch(t *testing.T) {
 	seeks, retries := 0, 0
 	tester := ui.NewTester(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-			a.androidVideoControls(nil, androidPlayback{"测试影片", "第 2 集", picker}, false,
+			a.androidVideoControls(nil, androidPlayback{title: "测试影片", episode: "第 2 集", picking: picker}, false,
 				state, problem, progress, wantPlay, dragging, rate,
 				func() { picker.Set(true) }, func() { retries++ }, func() { wantPlay.Set(!wantPlay.Peek()) }, rate.Set, func() { seeks++ })
 		})
@@ -113,7 +113,7 @@ func TestAndroidFullscreenPickerKeepsPlaybackRoute(t *testing.T) {
 		a.fullscreenBackShortcut("android")
 		a.androidWatchPicker(detail, 0, open, sources, ui.NewSignal(""), ui.NewSignal(false),
 			func() {}, func(index int) { episode = index; open.Set(false) },
-			func(item searchResult) { source = item.Source; open.Set(false) })
+			func(item searchResult) { source = item.Source; open.Set(false) }, false)
 	}, 780, 390)
 	defer tester.Close()
 	click := func(label string) {

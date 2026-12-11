@@ -60,6 +60,7 @@ type searchResult struct {
 	SourceName    string   `json:"source_name"`
 	Episodes      []string `json:"episodes"`
 	EpisodeTitles []string `json:"episodes_titles"`
+	Weight        float64  `json:"weight"`
 	ProxyMode     bool     `json:"proxyMode"`
 }
 

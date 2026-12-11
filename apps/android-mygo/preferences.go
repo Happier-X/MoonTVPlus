@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,6 +54,20 @@ func (a *app) playbackPreferences() {
 			autoNext.Set(next)
 		}
 	})
+	if runtime.GOOS == "android" {
+		disabled := ui.NewSignal(prefs.DisableAutoSource)
+		ui.Button(func() string {
+			if disabled.Get() {
+				return "自动换源 · 关"
+			}
+			return "自动换源 · 开"
+		}).Style(touchStyle).OnClick(func() {
+			next := !disabled.Peek()
+			if save(func(p *settings) { p.DisableAutoSource = next }) {
+				disabled.Set(next)
+			}
+		})
+	}
 	speed := ui.NewSignal(prefs.speedIndex())
 	ui.Button(func() string { return fmt.Sprintf("默认倍速 · %g×", playbackRates[speed.Get()]) }).Style(touchStyle).OnClick(func() {
 		next := (speed.Get() + 1) % len(playbackRates)
