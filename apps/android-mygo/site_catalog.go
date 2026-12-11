@@ -9,6 +9,8 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+const sourceSearchEndpoint = "/api/source-search"
+
 type catalogOption struct {
 	ID, Key, Name string
 }
@@ -40,11 +42,12 @@ type catalogVideoPage struct {
 }
 
 func catalogVideoPath(endpoint, source, category string, page int, shortDrama bool) string {
-	if source == "" || (shortDrama && category == "") {
+	withCategory := shortDrama || endpoint == sourceSearchEndpoint
+	if source == "" || (withCategory && category == "") {
 		return ""
 	}
 	params := url.Values{"source": {source}, "page": {strconv.Itoa(page)}}
-	if shortDrama {
+	if withCategory {
 		params.Set("categoryId", category)
 	}
 	return endpoint + "/videos?" + params.Encode()
@@ -92,8 +95,8 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 					if key == "" {
 						return
 					}
-					if shortDrama {
-						a.shortDramaCategories(endpoint, key)
+					if shortDrama || endpoint == sourceSearchEndpoint {
+						a.catalogCategories(endpoint, key, shortDrama)
 						return
 					}
 					a.catalogVideos(endpoint, key, "", false)
@@ -103,7 +106,7 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	})
 }
 
-func (a *app) shortDramaCategories(endpoint, source string) {
+func (a *app) catalogCategories(endpoint, source string, shortDrama bool) {
 	reload := ui.NewSignal(0)
 	ui.Dynamic(func() {
 		reload.Get()
@@ -111,14 +114,20 @@ func (a *app) shortDramaCategories(endpoint, source string) {
 		problem := ui.NewSignal[error](nil)
 		selected := ui.NewSignal("")
 		a.load(func(ctx context.Context, client *apiClient) func() {
-			out, err := requestJSON[shortDramaCatalog](ctx, client, endpoint+"/categories?source="+url.QueryEscape(source))
+			out, err := requestJSON[struct {
+				shortDramaCatalog
+				Categories []catalogOption
+			}](ctx, client, endpoint+"/categories?source="+url.QueryEscape(source))
+			if !shortDrama {
+				out.Data = out.Categories
+			}
 			return func() {
 				if err != nil {
 					problem.Set(err)
 					return
 				}
 				selected.Set(out.initialCategory())
-				categories.Set(&out)
+				categories.Set(&out.shortDramaCatalog)
 			}
 		})
 		ui.Dynamic(func() {
@@ -136,7 +145,7 @@ func (a *app) shortDramaCategories(endpoint, source string) {
 		})
 		ui.Dynamic(func() {
 			if category := selected.Get(); category != "" {
-				a.catalogVideos(endpoint, source, category, true)
+				a.catalogVideos(endpoint, source, category, shortDrama)
 			}
 		})
 	})

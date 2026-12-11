@@ -16,11 +16,12 @@ func TestAndroidPlaybackControlsTouch(t *testing.T) {
 	wantPlay, dragging, picker := ui.NewSignal(true), ui.NewSignal(false), ui.NewSignal(false)
 	rate := ui.NewSignal(0)
 	seeks, retries := 0, 0
+	var jump int64
 	tester := ui.NewTester(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			a.androidVideoControls(nil, androidPlayback{title: "测试影片", episode: "第 2 集", picking: picker}, false,
 				state, problem, progress, wantPlay, dragging, rate,
-				func() { picker.Set(true) }, func() { retries++ }, func() { wantPlay.Set(!wantPlay.Peek()) }, rate.Set, func() { seeks++ })
+				func() { picker.Set(true) }, func() { retries++ }, func() { wantPlay.Set(!wantPlay.Peek()) }, rate.Set, func() { seeks++ }, 10, func(step int64) { jump = step })
 		})
 	}, 390, 780)
 	defer tester.Close()
@@ -52,6 +53,10 @@ func TestAndroidPlaybackControlsTouch(t *testing.T) {
 	find("播放")
 	tap(center(find("播放")))
 
+	tap(center(find("快退 10 秒")))
+	if jump != -10 {
+		t.Fatalf("quick seek = %d", jump)
+	}
 	slider := find("播放进度")
 	left := ui.Point{X: slider.X + slider.W/3, Y: slider.Y + slider.H/2}
 	right := ui.Point{X: slider.X + slider.W*3/4, Y: left.Y}
@@ -111,9 +116,11 @@ func TestAndroidFullscreenPickerKeepsPlaybackRoute(t *testing.T) {
 	var source string
 	tester := ui.NewTester(func() {
 		a.fullscreenBackShortcut("android")
-		a.androidWatchPicker(detail, 0, open, sources, ui.NewSignal(""), ui.NewSignal(false),
-			func() {}, func(index int) { episode = index; open.Set(false) },
-			func(item searchResult) { source = item.Source; open.Set(false) }, false)
+		a.androidWatchPicker(detail, 0, open, ui.NewSignal(false), androidWatchChoices{
+			sources: sources, status: ui.NewSignal(""), searching: ui.NewSignal(false), findSources: func() {},
+			selectEpisode: func(index int) { episode = index; open.Set(false) },
+			chooseSource:  func(item searchResult) { source = item.Source; open.Set(false) },
+		})
 	}, 780, 390)
 	defer tester.Close()
 	click := func(label string) {

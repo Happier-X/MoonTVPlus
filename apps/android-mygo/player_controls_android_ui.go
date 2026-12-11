@@ -9,22 +9,26 @@ import (
 )
 
 type androidPlayback struct {
-	title, episode string
-	picking        *ui.Signal[bool]
-	recovery       *androidRecoveryHooks
+	title, episode     string
+	picking            *ui.Signal[bool]
+	recovery           *androidRecoveryHooks
+	openFailureSources func()
+	nextEpisode        func()
 }
 
 var (
-	videoInk      = s.Hex("#f8fafc")
-	videoAccent   = s.Hex("#4ade80")
-	videoPlay     = playbackIcon("M8 5l12 7-12 7z")
-	videoPause    = playbackIcon("M9 5v14m6-14v14")
-	videoReplay   = playbackIcon("M4 11a8 8 0 1 1 2 6M4 5v6h6")
-	videoExpand   = playbackIcon("M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5")
-	videoCollapse = playbackIcon("M4 9h5V4m11 5h-5V4M4 15h5v5m11-5h-5v5")
-	videoList     = playbackIcon("M10 5h10m-10 7h10m-10 7h10M4 5h1m-1 7h1m-1 7h1")
-	videoClose    = playbackIcon("M6 6l12 12M18 6 6 18")
-	videoNext     = playbackIcon("M5 5l11 7-11 7zM19 5v14")
+	videoInk         = s.Hex("#f8fafc")
+	videoAccent      = s.Hex("#4ade80")
+	videoPlay        = playbackIcon("M8 5l12 7-12 7z")
+	videoPause       = playbackIcon("M9 5v14m6-14v14")
+	videoReplay      = playbackIcon("M4 11a8 8 0 1 1 2 6M4 5v6h6")
+	videoExpand      = playbackIcon("M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5")
+	videoCollapse    = playbackIcon("M4 9h5V4m11 5h-5V4M4 15h5v5m11-5h-5v5")
+	videoList        = playbackIcon("M10 5h10m-10 7h10m-10 7h10M4 5h1m-1 7h1m-1 7h1")
+	videoClose       = playbackIcon("M6 6l12 12M18 6 6 18")
+	videoBackSeek    = playbackIcon("M8 5l-4 4 4 4M4 9h10a5 5 0 0 1 0 10h-2")
+	videoForwardSeek = playbackIcon("M16 5l4 4-4 4m4-4H10a5 5 0 0 0 0 10h2")
+	videoNext        = playbackIcon("M5 5l11 7-11 7zM19 5v14")
 )
 
 func playbackIcon(path string) *ui.SVG {
@@ -66,23 +70,30 @@ func (a *app) androidVideoHeader(chrome androidPlayback) {
 func (a *app) androidPlaybackProblem(chrome androidPlayback, problem string, openPicker, retry func()) {
 	a.androidVideoFrame().Children(func() {
 		a.androidVideoHeader(chrome)
-		a.androidVideoMessage(func() string { return problem }, openPicker, retry)
+		a.androidVideoMessage(func() string { return problem }, failureSourceAction(chrome, openPicker), retry)
 	})
 }
 
 func (a *app) androidVideoMessage(message func() string, openPicker, retry func()) {
 	ui.Column().Style(videoOverlay, s.Top(52), s.Bottom(8), s.Padding(0, 16), s.Gap(4),
 		s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Text(message).Style(s.TextColor(videoInk), s.FontSize(13), s.TextAlign(s.Center))
+		ui.Text(message).Role(ui.RoleStatus).Style(s.TextColor(videoInk), s.FontSize(13), s.TextAlign(s.Center))
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 			if retry != nil {
 				ui.PrimaryButton("重试播放").Style(touchStyle).OnClick(retry)
 			}
 			if openPicker != nil {
-				playbackIconButton("选集与换源", videoList, videoInk, openPicker)
+				ui.Button("手动换源").Style(touchStyle).OnClick(openPicker)
 			}
 		})
 	})
+}
+
+func failureSourceAction(chrome androidPlayback, fallback func()) func() {
+	if chrome.openFailureSources != nil {
+		return chrome.openFailureSources
+	}
+	return fallback
 }
 
 func canScrubVideo(live bool, current platformVideoState, problem string) bool {
@@ -92,7 +103,7 @@ func canScrubVideo(live bool, current platformVideoState, problem string) bool {
 func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback, live bool,
 	state *ui.Signal[platformVideoState], problem *ui.Signal[string], progress *ui.Signal[float64],
 	wantPlay, scrubbing *ui.Signal[bool], rate *ui.Signal[int],
-	openPicker, retry, togglePlay func(), changeRate func(int), seek func()) {
+	openPicker, retry, togglePlay func(), changeRate func(int), seek func(), seekStep int64, jump func(int64)) {
 	visible := ui.NewSignal(true)
 	interaction := ui.NewSignal(0)
 	rateOpen := ui.NewSignal(false)
@@ -156,7 +167,11 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 						From: s.RGBA(0, 0, 0, 0), To: s.RGBA(0, 0, 0, .96), Angle: 90,
 					})).Children(func() {
 					ui.Show(seekable.Get, func() {
-						androidProgressSlider(progress, scrubbing, seek)
+						ui.Row().Style(rowStyle, s.Gap(2)).Children(func() {
+							playbackIconButton(fmt.Sprintf("快退 %d 秒", seekStep), videoBackSeek, videoInk, func() { showControls(); jump(-seekStep) })
+							ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() { androidProgressSlider(progress, scrubbing, seek) })
+							playbackIconButton(fmt.Sprintf("快进 %d 秒", seekStep), videoForwardSeek, videoInk, func() { showControls(); jump(seekStep) })
+						})
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
 						ui.Show(func() bool { return state.Get().Ready }, func() {
@@ -188,6 +203,9 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 							playbackIconButton("选集与换源", videoList, videoInk, func() { showControls(); openPicker() })
 						}
 						ui.Show(a.fullscreen, func() {
+							if chrome.nextEpisode != nil {
+								playbackIconButton("下一集", videoNext, videoInk, chrome.nextEpisode)
+							}
 							playbackIconButton("退出全屏", videoCollapse, videoInk, func() { a.setVideoFullscreen(false) })
 						}, func() {
 							playbackIconButton("全屏", videoExpand, videoInk, func() { a.setVideoFullscreen(true) })
@@ -196,7 +214,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 				})
 			})
 			ui.Show(func() bool { return problem.Get() != "" }, func() {
-				a.androidVideoMessage(problem.Get, openPicker, retry)
+				a.androidVideoMessage(problem.Get, failureSourceAction(chrome, openPicker), retry)
 			})
 		})
 	})

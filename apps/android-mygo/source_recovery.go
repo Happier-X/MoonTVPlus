@@ -355,13 +355,13 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		a.androidPlaybackLoadingHeader(picking)
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Padding(12), s.Gap(8)).Children(func() {
-				ui.Text(current.message)
+				ui.Text(current.message).Role(ui.RoleStatus)
 				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 					if retryPlayback != nil {
 						ui.PrimaryButton("重试播放").Style(touchStyle).OnClick(retryPlayback)
 					}
 					if openPicker != nil {
-						ui.Button("选集 / 换源").Style(touchStyle).OnClick(openPicker)
+						ui.Button("手动换源").Style(touchStyle).OnClick(openPicker)
 					}
 					if current.failed && direct.detail != nil {
 						ui.Button("尝试 HTTPS 直连").Style(touchStyle).OnClick(func() {
@@ -380,12 +380,11 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 			})
 		})
 		if openPicker != nil {
-			a.androidWatchPicker(&detail, index, picking, manual, manualStatus, manualSearching,
-				findManual, func(target int) {
-					a.router.Replace(playResultPath(detail, target, 0))
-				}, func(item searchResult) {
-					a.router.Replace(manualSourcePath(item, index, recovery.position))
-				}, true)
+			a.androidWatchPicker(&detail, index, picking, ui.NewSignal(true), androidWatchChoices{
+				sources: manual, status: manualStatus, searching: manualSearching, findSources: findManual,
+				selectEpisode: func(target int) { a.router.Replace(playResultPath(detail, target, 0)) },
+				chooseSource:  func(item searchResult) { a.router.Replace(manualSourcePath(item, index, recovery.position)) },
+			})
 		}
 	})
 	// Let the route finish mounting before starting the first request.
