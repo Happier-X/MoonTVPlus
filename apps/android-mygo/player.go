@@ -360,6 +360,13 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 					confirmingResume = false
 					seek(time.Duration(progress.Peek() * float64(current.Duration)))
 				}
+			}, prefs.seekSeconds(), func(jump int64) {
+				if current := state.Peek(); canScrubVideo(live, current, problem.Peek()) {
+					confirmingResume = false
+					to := androidSeekBy(progress.Peek(), current.Duration, jump)
+					progress.Set(float64(to) / float64(current.Duration))
+					seek(to)
+				}
 			})
 		return
 	}
@@ -501,4 +508,8 @@ func (a *app) setVideoFullscreen(enabled bool) {
 		defer cancel()
 		_ = mygo.Native(moonAndroidPlugin).Call(ctx, "fullscreen", map[string]any{"enabled": enabled}, nil)
 	}()
+}
+
+func androidSeekBy(progress float64, duration time.Duration, seconds int64) time.Duration {
+	return clampVideoPosition(time.Duration(progress*float64(duration))+time.Duration(seconds)*time.Second, duration)
 }

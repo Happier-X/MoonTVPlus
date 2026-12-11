@@ -530,6 +530,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	lastPosition := max(0, position)
 	picking := ui.NewSignal(false)
 	chrome := androidPlayback{title: detail.Title, episode: episodeLabel(detail, index), picking: picking, recovery: recovery}
+	if runtime.GOOS == "android" {
+		chrome.episode = androidWatchEpisode(detail, index)
+	}
 	prefs := a.store.loadSettings()
 	next := func() { a.router.Replace(playResultPath(*detail, index+1, 0)) }
 	advanced := false
@@ -540,7 +543,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	searching := ui.NewSignal(false)
 	searched := false
 	findSources := func() {
-		if searching.Get() {
+		if searching.Peek() {
 			return
 		}
 		searching.Set(true)
@@ -600,7 +603,6 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	if media == "" {
 		media = client.vodURL(detail, index)
 	}
-	a.playVideoWithSettings(media, position, prefs, false, openPicker, chrome, save)
 	selectEpisode := func(target int) {
 		picking.Set(false)
 		a.router.Replace(playResultPath(*detail, target, 0))
@@ -610,10 +612,30 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		a.router.Replace(manualSourcePath(item, index, lastPosition))
 	}
 	if runtime.GOOS == "android" {
-		a.androidWatchDetails(detail, index, openPicker, selectEpisode)
-		a.androidWatchPicker(detail, index, picking, sources, sourceStatus, searching, findSources, selectEpisode, chooseSource, false)
+		if detail.Source == "directplay" {
+			a.playVideoWithSettings(media, position, prefs, false, nil, chrome, save)
+			return
+		}
+		sourceTab := ui.NewSignal(len(detail.Episodes) <= 1)
+		pickerTab := ui.NewSignal(len(detail.Episodes) <= 1)
+		choice := androidWatchChoices{sources, sourceStatus, searching, findSources, selectEpisode, chooseSource}
+		openChoices := func(showSources bool) {
+			pickerTab.Set(showSources)
+			picking.Set(true)
+			if showSources && !searched {
+				findSources()
+			}
+		}
+		chrome.openFailureSources = func() { openChoices(true) }
+		if index+1 < len(detail.Episodes) {
+			chrome.nextEpisode = func() { selectEpisode(index + 1) }
+		}
+		a.playVideoWithSettings(media, position, prefs, false, func() { openChoices(len(detail.Episodes) <= 1) }, chrome, save)
+		a.androidWatchDetails(detail, index, choice, sourceTab)
+		a.androidWatchPicker(detail, index, picking, pickerTab, choice)
 		return
 	}
+	a.playVideoWithSettings(media, position, prefs, false, openPicker, chrome, save)
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			if index > 0 {

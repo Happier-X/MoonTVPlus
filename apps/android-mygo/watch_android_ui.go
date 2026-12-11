@@ -54,28 +54,118 @@ func (a *app) androidPlaybackLoadingHeader(picking *ui.Signal[bool]) {
 	})
 }
 
-func (a *app) androidWatchDetails(detail *searchResult, index int, openPicker func(), selectEpisode func(int)) {
+func androidWatchEpisode(detail *searchResult, index int) string {
+	if len(detail.Episodes) <= 1 {
+		return ""
+	}
+	return episodeLabel(detail, index)
+}
+
+type androidWatchChoices struct {
+	sources       *ui.Signal[[]searchResult]
+	status        *ui.Signal[string]
+	searching     *ui.Signal[bool]
+	findSources   func()
+	selectEpisode func(int)
+	chooseSource  func(searchResult)
+}
+
+func (a *app) androidWatchDetails(detail *searchResult, index int, choice androidWatchChoices, sourceTab *ui.Signal[bool]) {
+	if detail.Source == "directplay" {
+		return
+	}
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(12)).Children(func() {
-				ui.Text(detail.Title).Style(titleStyle)
-				ui.Text(episodeLabel(detail, index) + " · " + searchSource(*detail)).Style(mutedStyle)
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(16)).Children(func() {
 				ui.Column().Style(sectionStyle).Children(func() {
-					ui.Row().Style(rowStyle, s.Gap(4)).Children(func() {
-						ui.Text(fmt.Sprintf("选集 · %d 集", len(detail.Episodes))).Style(s.Grow(1), s.FontWeight(s.Bold))
+					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+						ui.Text(strings.Join(compactPlaybackMeta(androidWatchEpisode(detail, index), searchSource(*detail)), " · ")).
+							Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Bold))
 						if index+1 < len(detail.Episodes) {
-							playbackIconButton("下一集", videoNext, s.Palette.Text, func() { selectEpisode(index + 1) })
+							playbackIconButton("下一集", videoNext, s.Palette.Text, func() { choice.selectEpisode(index + 1) })
 						}
-						ui.Button("选集 / 换源").Style(touchStyle).OnClick(openPicker)
 					})
-					// Keep the current episode and nearby choices visible without a horizontal scroll.
-					start := min(max(0, index-1), max(0, len(detail.Episodes)-3))
-					androidEpisodeChoices(detail, index, start, min(start+3, len(detail.Episodes)), selectEpisode)
+					watchChoiceTabs(detail, sourceTab, choice)
+					height := 224
+					if len(detail.Episodes) <= 1 {
+						height = 146
+					}
+					ui.Column().Style(s.Width(s.Fill), s.Height(height), s.MinHeight(0)).Children(func() {
+						watchChoiceBody(detail, index, sourceTab, choice)
+					})
 				})
-				if desc := plainDescription(detail.Desc); desc != "" {
-					ui.Text("简介").Style(s.FontWeight(s.Bold))
-					ui.Text(desc).Style(mutedStyle)
-				}
+				ui.Column().Style(sectionStyle).Children(func() {
+					ui.Text(detail.Title).Role(ui.RoleHeading).Level(2).Style(titleStyle)
+					if meta := compactPlaybackMeta(detail.Year, detail.TypeName, detail.Remarks); len(meta) > 0 {
+						ui.Text(strings.Join(meta, " · ")).Style(mutedStyle)
+					}
+					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+						a.favoriteButton(detail)
+						ui.Button("详情").Style(touchStyle).OnClick(func() { a.openDetail(detail.Source, detail.ID) })
+					})
+					if desc := plainDescription(detail.Desc); desc != "" {
+						ui.Text("简介").Role(ui.RoleHeading).Level(3).Style(s.FontWeight(s.Bold))
+						ui.Text(desc).Style(mutedStyle)
+					}
+				})
+			})
+		})
+	})
+}
+
+func compactPlaybackMeta(values ...string) []string {
+	var meta []string
+	for _, value := range values {
+		if value != "" && value != "unknown" {
+			meta = append(meta, value)
+		}
+	}
+	return meta
+}
+
+func watchChoiceTabs(detail *searchResult, sourceTab *ui.Signal[bool], choice androidWatchChoices) {
+	if len(detail.Episodes) <= 1 {
+		return
+	}
+	ui.Row().Style(rowStyle).Children(func() {
+		ui.Button(fmt.Sprintf("选集 · %d 集", len(detail.Episodes))).Style(touchStyle, equalCellStyle).
+			Disabled(func() bool { return !sourceTab.Get() }).OnClick(func() { sourceTab.Set(false) })
+		ui.Button("换源").Style(touchStyle, equalCellStyle).
+			Disabled(sourceTab).OnClick(func() { sourceTab.Set(true); choice.findSources() })
+	})
+}
+
+func watchChoiceBody(detail *searchResult, index int, sourceTab *ui.Signal[bool], choice androidWatchChoices) {
+	ui.Show(sourceTab, func() {
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Text("当前来源 · " + searchSource(*detail)).Style(mutedStyle)
+				ui.Show(func() bool { return choice.status.Get() != "" }, func() {
+					ui.Text(choice.status.Get).Role(ui.RoleStatus).Style(mutedStyle)
+				})
+				ui.Dynamic(func() {
+					items := choice.sources.Get()
+					if len(items) > 0 {
+						ui.Text(fmt.Sprintf("%d 个来源包含当前分集", len(items))).Style(mutedStyle)
+					}
+					for _, item := range items {
+						ui.Button(searchSource(item)).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { choice.chooseSource(item) })
+					}
+				})
+				ui.Show(func() bool { return !choice.searching.Get() }, func() {
+					ui.Button(func() string {
+						if choice.status.Get() == "" && len(choice.sources.Get()) == 0 {
+							return "查找其他来源"
+						}
+						return "重新查找"
+					}).Style(touchStyle).OnClick(choice.findSources)
+				})
+			})
+		})
+	}, func() {
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				androidEpisodeChoices(detail, index, 0, len(detail.Episodes), choice.selectEpisode)
 			})
 		})
 	})
@@ -96,65 +186,29 @@ func androidEpisodeChoices(detail *searchResult, current, start, end int, select
 	}
 }
 
-func (a *app) androidWatchPicker(detail *searchResult, index int, open *ui.Signal[bool],
-	sources *ui.Signal[[]searchResult], status *ui.Signal[string], searching *ui.Signal[bool],
-	findSources func(), selectEpisode func(int), chooseSource func(searchResult), startOnSources bool) {
+func (a *app) androidWatchPicker(detail *searchResult, index int, open, sourceTab *ui.Signal[bool], choice androidWatchChoices) {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		// A system edge swipe can start with a press on the backdrop and
-		// then cancel it. Dismiss on a completed tap so Back closes one layer.
+		// Wait for a completed tap so an Android edge gesture closes only one layer.
 		backdrop.OnClick(func() { open.Set(false) }).Style(s.Background(s.RGBA(0, 0, 0, .55)), s.Dynamic(func() s.Attr {
 			if a.fullscreen.Get() {
 				return s.Of(s.Align(s.End), s.Justify(s.Center))
 			}
 			return s.Of(s.Align(s.Center), s.Justify(s.End))
 		}))
-		panel.OnClick(func() {}).Label("选集与换源").Style(s.Gap(8), s.Padding(12), s.Background(s.Palette.Surface), s.Radius(12),
+		panel.OnClick(func() {}).Label("播放来源与分集").Style(s.Gap(8), s.Padding(12), s.Background(s.Palette.Surface), s.Radius(12),
 			s.Dynamic(func() s.Attr {
 				if a.fullscreen.Get() {
 					return s.Of(s.Width(340), s.MaxWidth(s.Fill), s.Height(s.Fill))
 				}
 				return s.Of(s.Width(s.Fill), s.Height(s.Percent(68)))
 			})).Children(func() {
-			sourceTab := ui.NewSignal(startOnSources)
 			ui.Row().Style(rowStyle).Children(func() {
-				ui.Text(episodeLabel(detail, index)+" · "+searchSource(*detail)).
+				ui.Text(strings.Join(compactPlaybackMeta(androidWatchEpisode(detail, index), searchSource(*detail)), " · ")).
 					Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontWeight(s.Bold))
 				playbackIconButton("关闭选集与换源", videoClose, s.Palette.Text, func() { open.Set(false) })
 			})
-			ui.Row().Style(rowStyle).Children(func() {
-				for _, tab := range []struct {
-					title  string
-					source bool
-				}{{"选集", false}, {"换源", true}} {
-					ui.Button(tab.title).Style(touchStyle, equalCellStyle).
-						Disabled(func() bool { return sourceTab.Get() == tab.source }).
-						OnClick(func() { sourceTab.Set(tab.source) })
-				}
-			})
-			ui.Show(sourceTab, func() {
-				ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-						ui.Show(func() bool { return status.Get() != "" }, func() {
-							ui.Text(status).Style(mutedStyle)
-							ui.Show(func() bool { return !searching.Get() }, func() {
-								ui.Button("重新查找").Style(touchStyle).OnClick(findSources)
-							})
-						})
-						ui.Dynamic(func() {
-							for _, item := range sources.Get() {
-								ui.Button(searchSource(item)).Style(touchStyle, s.Width(s.Fill)).
-									OnClick(func() { chooseSource(item) })
-							}
-						})
-					})
-				})
-			}, func() {
-				ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						androidEpisodeChoices(detail, index, 0, len(detail.Episodes), selectEpisode)
-					})
-				})
-			})
+			watchChoiceTabs(detail, sourceTab, choice)
+			watchChoiceBody(detail, index, sourceTab, choice)
 		})
 	})
 }
