@@ -2,7 +2,6 @@ package dev.mygo
 
 import android.content.pm.ActivityInfo
 import android.view.WindowInsets
-import android.view.WindowInsetsController
 import androidx.activity.ComponentActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -41,7 +40,8 @@ class MoonAndroidPlugin : MyGoPlugin {
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             activity.window.insetsController?.let {
                 if (enabled) {
-                    it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    // Keep Android system gestures available while the bars are hidden.
+                    it.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
                     it.hide(WindowInsets.Type.systemBars())
                 } else it.show(WindowInsets.Type.systemBars())
             }

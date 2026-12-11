@@ -139,6 +139,16 @@ func TestAndroidFullscreenPickerKeepsPlaybackRoute(t *testing.T) {
 	}
 	open.Set(true)
 	tester.Advance(time.Millisecond)
+	edge := ui.Point{X: 4, Y: 150}
+	tester.FingerDown(edge)
+	tester.Advance(200 * time.Millisecond)
+	if !open.Peek() {
+		t.Fatal("a pending edge gesture must not dismiss the picker on touch down")
+	}
+	tester.FingerCancel()
+	if !open.Peek() {
+		t.Fatal("a canceled edge touch must leave the picker open for system back")
+	}
 	tester.Key(0, ui.KeyEscape)
 	if open.Peek() || !a.fullscreen.Peek() {
 		t.Fatal("first back should dismiss the panel")

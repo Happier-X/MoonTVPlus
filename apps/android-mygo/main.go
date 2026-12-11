@@ -218,7 +218,7 @@ func (a *app) signedInRoutes() {
 			a.subpage("详情", func() { a.detailPage(r.Param("id"), r.Param("source")) })
 		case r.Match("/play/{source}/{id}/{index}"):
 			r.Title("播放")
-			a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position"), r.Query("title"), r.Query("year"), r.Query("manualSource") == "1")
+			a.playPage(r)
 		case r.Match("/tvbox"):
 			a.subpage("TVBox 订阅", a.tvboxPage)
 		case r.Match("/advanced"):
@@ -479,18 +479,17 @@ func (a *app) episodeGrid(detail *searchResult, current int, open func(int)) {
 }
 
 // playPage 取一次 fresh 分集（/api/source-detail），再交给平台播放器。
-func (a *app) playPage(id, source, indexRaw, positionRaw, title, year string, manualSource bool) {
-	index := atoi(indexRaw)
-	position, _ := strconv.ParseInt(positionRaw, 10, 64)
+func (a *app) playPage(route *ui.Route) {
+	id, source := route.Param("id"), route.Param("source")
+	index := atoi(route.Param("index"))
+	position, _ := strconv.ParseInt(route.Query("position"), 10, 64)
 	layout := a.playPageStyle()
 	if runtime.GOOS == "android" {
-		ui.OnCleanup(func() {
-			if !strings.HasPrefix(a.router.Location(), "/play/") {
-				a.setVideoFullscreen(false)
-			}
-		})
 		ui.Column().Style(pageStyle, s.Of(s.Padding(0), s.Gap(0))).Children(func() {
-			a.androidPlayPage(searchResult{Source: source, ID: id, Title: title, Year: year}, index, position, manualSource)
+			a.androidPlaybackWhileVisible(route.Path(), func() {
+				a.androidPlayPage(searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year")},
+					index, position, route.Query("manualSource") == "1")
+			})
 		})
 		return
 	}
@@ -506,7 +505,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	recovery *androidRecoveryHooks, observe func(videoState)) {
 	if index < 0 || index >= len(detail.Episodes) {
 		if runtime.GOOS == "android" {
-			a.androidPlaybackLoadingHeader()
+			a.androidPlaybackLoadingHeader(nil)
 		}
 		ui.Text("该分集已不可用").Style(dangerStyle)
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {

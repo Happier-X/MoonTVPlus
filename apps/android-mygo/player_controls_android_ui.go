@@ -53,7 +53,7 @@ func (a *app) androidVideoHeader(chrome androidPlayback) {
 	ui.Row().Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0),
 		s.Align(s.Center), s.Padding(0, 8, 12, 4),
 		ui.GradientFill(ui.LinearGradient{From: s.RGBA(0, 0, 0, .92), To: s.RGBA(0, 0, 0, 0), Angle: 90})).Children(func() {
-		playbackIconButton("返回", upIcon, videoInk, androidNavigateUp)
+		playbackIconButton("返回", upIcon, videoInk, func() { a.androidPlaybackBack(chrome.picking) })
 		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 			ui.Text(chrome.title).Style(s.TextColor(videoInk), s.SingleLine(true), s.FontWeight(s.Bold))
 			if chrome.episode != "" {

@@ -2,19 +2,53 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *app) androidPlaybackLoadingHeader() {
+func (a *app) androidPlaybackWhileVisible(path string, content func()) {
+	// MyGo keeps pages on either side of the current history entry mounted.
+	// Only the visible playback route should own the player and recovery work.
+	ui.Show(func() bool { return a.router.Path() == path }, func() {
+		ui.OnCleanup(func() {
+			if !strings.HasPrefix(a.router.Path(), "/play/") && a.exitFullscreen != nil {
+				a.exitFullscreen()
+			}
+		})
+		content()
+	})
+}
+
+func (a *app) androidPlaybackBack(picking *ui.Signal[bool]) {
+	if picking != nil && picking.Peek() {
+		picking.Set(false)
+		return
+	}
+	if a.fullscreen.Peek() {
+		if a.exitFullscreen != nil {
+			a.exitFullscreen()
+		}
+		return
+	}
+	if a.router.CanGoBack() {
+		a.router.Back()
+	} else {
+		a.router.Replace("/")
+	}
+}
+
+func (a *app) androidPlaybackBackShortcut(picking *ui.Signal[bool]) {
+	// MyGo offers Escape first for Android Back. Its dialogs dismiss before
+	// this shortcut runs, and the shortcut lives only as long as this route.
+	ui.Shortcut(0, ui.KeyEscape, func() { a.androidPlaybackBack(picking) })
+}
+
+func (a *app) androidPlaybackLoadingHeader(picking *ui.Signal[bool]) {
 	ui.Row().Style(rowStyle, s.Padding(0, 8), s.Background(s.Palette.Surface)).Children(func() {
 		playbackIconButton("返回", upIcon, s.Palette.Text, func() {
-			if a.fullscreen.Peek() {
-				a.setVideoFullscreen(false)
-				return
-			}
-			a.router.Back()
+			a.androidPlaybackBack(picking)
 		})
 		ui.Text("播放").Style(titleStyle)
 	})
@@ -66,13 +100,15 @@ func (a *app) androidWatchPicker(detail *searchResult, index int, open *ui.Signa
 	sources *ui.Signal[[]searchResult], status *ui.Signal[string], searching *ui.Signal[bool],
 	findSources func(), selectEpisode func(int), chooseSource func(searchResult), startOnSources bool) {
 	ui.DialogBase(open, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(s.RGBA(0, 0, 0, .55)), s.Dynamic(func() s.Attr {
+		// A system edge swipe can start with a press on the backdrop and
+		// then cancel it. Dismiss on a completed tap so Back closes one layer.
+		backdrop.OnClick(func() { open.Set(false) }).Style(s.Background(s.RGBA(0, 0, 0, .55)), s.Dynamic(func() s.Attr {
 			if a.fullscreen.Get() {
 				return s.Of(s.Align(s.End), s.Justify(s.Center))
 			}
 			return s.Of(s.Align(s.Center), s.Justify(s.End))
 		}))
-		panel.Label("选集与换源").Style(s.Gap(8), s.Padding(12), s.Background(s.Palette.Surface), s.Radius(12),
+		panel.OnClick(func() {}).Label("选集与换源").Style(s.Gap(8), s.Padding(12), s.Background(s.Palette.Surface), s.Radius(12),
 			s.Dynamic(func() s.Attr {
 				if a.fullscreen.Get() {
 					return s.Of(s.Width(340), s.MaxWidth(s.Fill), s.Height(s.Fill))

@@ -72,36 +72,58 @@ func TestPlaybackBackClosesDialogAndFullscreenBeforeRoute(t *testing.T) {
 	a := &app{router: ui.NewRouter("/detail"), fullscreen: ui.NewSignal(false)}
 	a.exitFullscreen = func() { a.fullscreen.Set(false) }
 	open := ui.NewSignal(false)
+	var playback context.Context
 	tester := ui.NewTester(func() {
 		a.fullscreenBackShortcut("android")
 		a.router.View(func(r *ui.Route) {
-			if r.Match("/play") {
-				a.androidSubpage("播放", func() {
-					ui.Dialog(open, func(ui.Element) { ui.Text("换源") })
+			if r.Match("/play/{source}") {
+				a.androidPlaybackWhileVisible(r.Path(), func() {
+					ctx, cancel := context.WithCancel(context.Background())
+					playback = ctx
+					ui.OnCleanup(cancel)
+					a.androidPlaybackBackShortcut(open)
+					a.androidVideoFrame().Children(func() {
+						a.androidVideoHeader(androidPlayback{title: "影片", picking: open})
+						ui.Dialog(open, func(ui.Element) { ui.Text("换源") })
+					})
 				})
 			}
 		})
 	}, 420, 780)
 	defer tester.Close()
 
-	a.router.Push("/play")
+	a.router.Push("/play/original")
+	a.router.Replace("/play/alternate")
 	a.fullscreen.Set(true)
 	open.Set(true)
 	tester.Advance(time.Second)
 	// MyGo translates one Android Back into Escape first, then Back if unhandled.
 	tester.Key(0, ui.KeyEscape)
-	if open.Get() || !a.fullscreen.Get() || a.router.Location() != "/play" {
+	if open.Get() || !a.fullscreen.Get() || a.router.Location() != "/play/alternate" {
 		t.Fatal("the first back should only close the dialog")
 	}
 	tester.Advance(time.Second)
 	tester.Key(0, ui.KeyEscape)
-	if a.fullscreen.Get() || a.router.Location() != "/play" {
+	if a.fullscreen.Get() || a.router.Location() != "/play/alternate" {
 		t.Fatal("the second back should only leave fullscreen")
 	}
 	tester.Advance(time.Second)
-	tester.Key(0, ui.KeyBack)
+	tester.Key(0, ui.KeyEscape)
 	if a.router.Location() != "/detail" {
 		t.Fatalf("the third back returned to %q", a.router.Location())
+	}
+	tester.Advance(time.Second)
+	if !errors.Is(playback.Err(), context.Canceled) {
+		t.Fatal("back must dispose the playback route and cancel its work")
+	}
+
+	a.router.Push("/play/original")
+	tester.Advance(time.Second)
+	if err := tester.Click("返回"); err != nil {
+		t.Fatal(err)
+	}
+	if a.router.Location() != "/detail" {
+		t.Fatalf("the playback arrow returned to %q", a.router.Location())
 	}
 }
 

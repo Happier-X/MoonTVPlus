@@ -125,6 +125,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 	var failures []string
 	var direct androidPlayAttempt
 	picking := ui.NewSignal(false)
+	a.androidPlaybackBackShortcut(picking)
 	manual := ui.NewSignalFunc([]searchResult(nil), nil)
 	manualStatus := ui.NewSignal("")
 	manualSearching := ui.NewSignal(false)
@@ -351,7 +352,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 			retryPlayback = retry
 		}
 		// Keep navigation and actions accessible in both orientations.
-		a.androidPlaybackLoadingHeader()
+		a.androidPlaybackLoadingHeader(picking)
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Padding(12), s.Gap(8)).Children(func() {
 				ui.Text(current.message)
