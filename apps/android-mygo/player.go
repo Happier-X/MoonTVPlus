@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -14,6 +15,17 @@ import (
 )
 
 const moonAndroidPlugin = "moonandroid"
+
+var androidMediaErrorCode = regexp.MustCompile(`^MediaPlayer error (-?[0-9]{1,10}/-?[0-9]{1,10})$`)
+
+func androidPlaybackFailure(err string) string {
+	message := "媒体加载或解码失败。请重试，或在「选集 / 换源」中选择无需额外请求头的 HTTPS 片源。"
+	// Native exception text can include a URL or a signed query string.
+	if match := androidMediaErrorCode.FindStringSubmatch(err); match != nil {
+		message += "（MediaPlayer " + match[1] + "）"
+	}
+	return message
+}
 
 type videoState struct {
 	Checkpoint bool
@@ -34,12 +46,33 @@ func mediaURLProblem(raw, site string) string {
 		return "官方播放器仅支持 HTTPS 媒体地址，请选择 HTTPS 片源。"
 	}
 	base, _ := url.Parse(site)
-	if base != nil && strings.EqualFold(target.Host, base.Host) &&
-		(strings.HasPrefix(target.Path, "/api/proxy/vod/") ||
-			strings.HasPrefix(target.Path, base.Path+"/api/proxy/vod/")) {
+	if isSiteVODProxy(target, base) {
 		return "官方播放器无法为站点 VOD 代理附加登录凭据或 Referer，请换用可直接访问的 HTTPS 片源。"
 	}
 	return ""
+}
+
+func isSiteVODProxy(target, site *url.URL) bool {
+	return target != nil && site != nil && strings.EqualFold(target.Host, site.Host) &&
+		(strings.HasPrefix(target.Path, "/api/proxy/vod/") ||
+			strings.HasPrefix(target.Path, site.Path+"/api/proxy/vod/"))
+}
+
+// Offer the original episode URL only when vodURL wrapped it in the site's
+// authenticated proxy. Never unwrap an incoming proxy URL or pass site credentials.
+func androidDirectVODFallback(detail *searchResult, index int, source, site string) string {
+	target, _ := url.Parse(source)
+	base, _ := url.Parse(site)
+	if !detail.ProxyMode || !isSiteVODProxy(target, base) {
+		return ""
+	}
+	raw := strings.TrimSpace(detail.Episodes[index])
+	original, err := url.Parse(raw)
+	if err != nil || original.Scheme != "https" || strings.EqualFold(original.Hostname(), base.Hostname()) ||
+		mediaURLProblem(raw, site) != "" || target.Query().Get("url") != raw {
+		return ""
+	}
+	return raw
 }
 
 func (a *app) playVideoWithSettings(episode string, position int64, prefs settings, live bool, openPicker func(), save func(videoState)) {
@@ -141,6 +174,8 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			checkpoint()
 			if runtime.GOOS == "windows" {
 				problem.Set("媒体加载或解码失败，请重试，或换用允许跨域访问的 HTTPS 片源。")
+			} else if runtime.GOOS == "android" {
+				problem.Set(androidPlaybackFailure(current.Error))
 			} else {
 				problem.Set("媒体加载或解码失败，请重试，或选择无需额外请求头的 HTTPS 片源。")
 			}

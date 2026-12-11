@@ -543,7 +543,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 			findSources()
 		}
 	}
-	a.playVideoWithSettings(a.api.vodURL(detail, index), position, prefs, false, openPicker, func(current videoState) {
+	save := func(current videoState) {
 		if current.Ready && !current.Live {
 			lastPosition = max(0, current.PositionMS/1000)
 		}
@@ -561,7 +561,25 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 				}
 			})
 		}
-	})
+	}
+	media := client.vodURL(detail, index)
+	var direct string
+	if runtime.GOOS == "android" {
+		direct = androidDirectVODFallback(detail, index, media, client.base)
+	}
+	if direct == "" {
+		a.playVideoWithSettings(media, position, prefs, false, openPicker, save)
+	} else {
+		tryDirect := ui.NewSignal(false)
+		ui.Dynamic(func() {
+			if tryDirect.Get() {
+				a.playVideoWithSettings(direct, position, prefs, false, openPicker, save)
+				return
+			}
+			ui.Text("此片源启用了需登录的站点代理。可尝试直接连接片源，或在「选集 / 换源」中选择其他片源。").Style(dangerStyle)
+			ui.Button("尝试 HTTPS 直连").Style(touchStyle).OnClick(func() { tryDirect.Set(true) })
+		})
+	}
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			if index > 0 {
