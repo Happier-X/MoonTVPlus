@@ -132,6 +132,10 @@ type androidHomeConfig struct {
 func (a *app) androidHomePage() {
 	config := ui.NewSignal(androidHomeConfig{})
 	sourceSearch := ui.NewSignal(false)
+	tabWidth := func() int { width, _ := a.win.Size(); return max(56, width/5) }
+	navWidth := ui.NewSignal(tabWidth())
+	ui.OnCleanup(a.win.OnResize(func() { navWidth.Set(tabWidth()) }))
+	homeTabStyle := s.Of(s.Shrink(0), s.Dynamic(func() s.Attr { return s.Width(navWidth.Get()) }))
 	a.load(func(ctx context.Context, client *apiClient) func() {
 		out, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
 		return func() {
@@ -188,8 +192,6 @@ func (a *app) androidHomePage() {
 		})
 	})
 }
-
-var homeTabStyle = s.Of(s.Width(s.Percent(20)), s.MinWidth(58), s.Shrink(0))
 
 func (a *app) homeHeading(title, more string) {
 	ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
