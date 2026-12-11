@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -56,9 +57,44 @@ func catalogVideoPath(endpoint, source, category string, page int, shortDrama bo
 func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	source := ui.NewSignal("")
 	reload := ui.NewSignal(0)
+	// 源站寻片额外提供关键词搜索：draft 是输入框，keyword 是已提交的关键词。
+	searchable := endpoint == sourceSearchEndpoint
+	draft, keyword := ui.NewSignal(""), ui.NewSignal("")
+	revision := ui.NewSignal(0)
+	session := &latestRequest{}
+	ui.OnCleanup(session.stop)
+	submit := func() {
+		text := strings.TrimSpace(draft.Get())
+		if text == "" {
+			return
+		}
+		keyword.Set(text)
+		revision.Set(revision.Get() + 1)
+	}
+	leave := func() {
+		keyword.Set("")
+		draft.Set("")
+	}
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		a.contentTitle(title)
+		if searchable {
+			ui.Show(func() bool { return source.Get() != "" }, func() {
+				ui.Row().Style(rowStyle).Children(func() {
+					ui.TextInput(draft).
+						Placeholder("在所选来源中搜索…").
+						Autocorrect(false).
+						Keyboard(ui.KeyboardSearch).
+						ReturnKey(ui.ReturnSearch).
+						Search().
+						OnSubmit(submit).
+						Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
+					ui.PrimaryButton("搜索").Style(touchStyle).
+						Disabled(func() bool { return strings.TrimSpace(draft.Get()) == "" }).
+						OnClick(submit)
+				})
+			})
+		}
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Dynamic(func() {
@@ -95,7 +131,15 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 					if key == "" {
 						return
 					}
-					if shortDrama || endpoint == sourceSearchEndpoint {
+					if searchable {
+						if word := keyword.Get(); word != "" {
+							a.sourceKeywordResults(endpoint, key, word, session, revision, leave)
+							return
+						}
+						a.catalogCategories(endpoint, key, shortDrama)
+						return
+					}
+					if shortDrama {
 						a.catalogCategories(endpoint, key, shortDrama)
 						return
 					}
