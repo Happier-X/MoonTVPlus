@@ -49,6 +49,62 @@ func TestReplaceDetailWithSameIDRemountsSource(t *testing.T) {
 	}
 }
 
+func TestMobileTabsDoNotAddBackHistory(t *testing.T) {
+	a := &app{router: ui.NewRouter("/"), notice: ui.NewSignal("")}
+	tester := ui.NewTester(func() {
+		a.mobileBrowseShell("MoonTVPlus", func() {})
+	}, 420, 780)
+	defer tester.Close()
+
+	for _, tab := range []struct{ label, path string }{
+		{"电影", "/browse/movie"}, {"剧集", "/browse/tv"}, {"电视直播", "/live"},
+	} {
+		if err := tester.Click(tab.label); err != nil {
+			t.Fatal(err)
+		}
+		if a.router.Location() != tab.path || a.router.CanGoBack() {
+			t.Fatalf("tab %q left location %q, back = %t", tab.label, a.router.Location(), a.router.CanGoBack())
+		}
+	}
+}
+
+func TestPlaybackBackClosesDialogAndFullscreenBeforeRoute(t *testing.T) {
+	a := &app{router: ui.NewRouter("/detail"), fullscreen: ui.NewSignal(false)}
+	a.exitFullscreen = func() { a.fullscreen.Set(false) }
+	open := ui.NewSignal(false)
+	tester := ui.NewTester(func() {
+		a.fullscreenBackShortcut()
+		a.router.View(func(r *ui.Route) {
+			if r.Match("/play") {
+				a.androidSubpage("播放", func() {
+					ui.Dialog(open, func(ui.Element) { ui.Text("换源") })
+				})
+			}
+		})
+	}, 420, 780)
+	defer tester.Close()
+
+	a.router.Push("/play")
+	a.fullscreen.Set(true)
+	open.Set(true)
+	tester.Advance(time.Second)
+	// MyGo translates one Android Back into Escape first, then Back if unhandled.
+	tester.Key(0, ui.KeyEscape)
+	if open.Get() || !a.fullscreen.Get() || a.router.Location() != "/play" {
+		t.Fatal("the first back should only close the dialog")
+	}
+	tester.Advance(time.Second)
+	tester.Key(0, ui.KeyEscape)
+	if a.fullscreen.Get() || a.router.Location() != "/play" {
+		t.Fatal("the second back should only leave fullscreen")
+	}
+	tester.Advance(time.Second)
+	tester.Key(0, ui.KeyBack)
+	if a.router.Location() != "/detail" {
+		t.Fatalf("the third back returned to %q", a.router.Location())
+	}
+}
+
 func TestHistoryMutationsRespectSubmissionOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := &apiClient{}

@@ -33,7 +33,6 @@ type app struct {
 	fullscreen     *ui.Signal[bool]
 	exitFullscreen func()
 	fullscreenCall <-chan struct{}
-	overlay        *ui.Signal[bool]
 	router         *ui.Router
 	store          sessionStore
 	api            *apiClient
@@ -78,9 +77,6 @@ func main() {
 				a.exitFullscreen = nil
 				a.fullscreen.Set(false)
 			})
-		}
-		if runtime.GOOS == "android" {
-			a.bindAndroidBack()
 		}
 	})
 	if err := mygo.App.Run(); err != nil {
@@ -171,9 +167,18 @@ func (a *app) view() {
 			view.SetThemes(light, dark)
 		}
 	})
+	a.fullscreenBackShortcut()
+
+	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
+		ui.Show(a.signedIn, a.signedInRoutes, a.accountPage)
+	})
+}
+
+func (a *app) fullscreenBackShortcut() {
 	ui.Show(a.fullscreen, func() {
 		key := ui.KeyBack
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" || runtime.GOOS == "android" {
+			// MyGo's Android surface offers Escape before the route's Back.
 			key = ui.KeyEscape
 		}
 		ui.Shortcut(0, key, func() {
@@ -183,9 +188,6 @@ func (a *app) view() {
 		})
 	})
 
-	ui.Column().Style(s.Of(s.Width(s.Fill), s.Height(s.Fill))).Children(func() {
-		ui.Show(a.signedIn, a.signedInRoutes, a.accountPage)
-	})
 }
 
 func (a *app) signedInRoutes() {
@@ -198,37 +200,41 @@ func (a *app) signedInRoutes() {
 			a.browsePage(r.Param("kind"))
 		case r.Match("/account"):
 			r.Title("我的")
-			a.accountPage()
+			a.subpage("我的", a.accountPage)
 		case r.Match("/favorites"):
 			r.Title("收藏")
-			a.libraryPage(true)
+			a.subpage("我的收藏", func() { a.libraryPage(true) })
 		case r.Match("/history"):
 			r.Title("观看历史")
-			a.libraryPage(false)
+			a.subpage("观看历史", func() { a.libraryPage(false) })
 		case r.Match("/search"):
 			r.Title("搜索")
-			a.searchPage()
+			a.subpage("搜索", a.searchPage)
 		case r.Match("/detail/{source}/{id}"):
 			r.Title("详情")
-			a.detailPage(r.Param("id"), r.Param("source"))
+			a.subpage("详情", func() { a.detailPage(r.Param("id"), r.Param("source")) })
 		case r.Match("/play/{source}/{id}/{index}"):
 			r.Title("播放")
-			a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position"))
+			a.subpage("播放", func() { a.playPage(r.Param("id"), r.Param("source"), r.Param("index"), r.Query("position")) })
 		case r.Match("/tvbox"):
-			a.tvboxPage()
+			a.subpage("TVBox 订阅", a.tvboxPage)
 		case r.Match("/advanced"):
-			a.siteCatalog("高级推荐", "/api/advanced-recommendation", false)
+			a.subpage("高级推荐", func() { a.siteCatalog("高级推荐", "/api/advanced-recommendation", false) })
 		case r.Match("/shorts"):
-			a.siteCatalog("短剧", "/api/duanju", true)
+			a.subpage("短剧", func() { a.siteCatalog("短剧", "/api/duanju", true) })
 		case r.Match("/direct"):
 			r.Title("直链播放")
-			a.directPage()
+			a.subpage("直链播放", a.directPage)
 		case r.Match("/live"):
 			r.Title("电视直播")
-			a.livePage("")
+			if runtime.GOOS == "android" {
+				a.mobileBrowseShell("电视直播", func() { a.livePage("") })
+			} else {
+				a.livePage("")
+			}
 		case r.Match("/live/channels"):
 			r.Title("频道")
-			a.livePage(r.Query("source"))
+			a.subpage("频道列表", func() { a.livePage(r.Query("source")) })
 		default:
 			ui.Text("页面不存在").Style(mutedStyle)
 		}
@@ -293,7 +299,7 @@ func (a *app) searchPage() {
 	onEdit := func() {}
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
-		ui.Text("搜索").Style(titleStyle)
+		a.contentTitle("搜索")
 		ui.Row().Style(rowStyle).Children(func() {
 			ui.TextInput(a.query).
 				Placeholder("搜索电影、电视剧…").
@@ -496,7 +502,6 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 	lastSaved := max(0, position) * 1000
 	lastPosition := max(0, position)
 	picking := ui.NewSignal(false)
-	a.trackOverlay(picking)
 	prefs := a.store.loadSettings()
 	next := func() { a.router.Replace(playPath(detail.Source, detail.ID, index+1, 0)) }
 	advanced := false
@@ -533,7 +538,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64) {
 		})
 	}
 	openPicker := func() {
-		a.openOverlay(picking)
+		picking.Set(true)
 		if !searched {
 			findSources()
 		}
@@ -914,43 +919,4 @@ func (a *app) playPageStyle() s.Attr {
 		}
 		return s.Of(s.Padding(16), s.Gap(12))
 	})
-}
-
-func (a *app) bindAndroidBack() {
-	bridge := mygo.Native(moonAndroidPlugin)
-	invoke := func(method string) {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := bridge.Call(ctx, method, nil, nil); err != nil {
-				log.Printf("Android 导航调用失败: %s", method)
-			}
-		}()
-	}
-	bridge.On("back", func([]byte) {
-		if a.overlay != nil && a.overlay.Get() {
-			a.overlay.Set(false)
-		} else if a.exitFullscreen != nil {
-			a.exitFullscreen()
-		} else if a.router.CanGoBack() {
-			a.router.Back()
-		} else {
-			invoke("background")
-		}
-	})
-	mygo.App.OnDidBecomeActive(func() { invoke("attachNavigation") })
-	invoke("attachNavigation")
-}
-
-func (a *app) trackOverlay(open *ui.Signal[bool]) {
-	ui.OnCleanup(func() {
-		if a.overlay == open {
-			a.overlay = nil
-		}
-	})
-}
-
-func (a *app) openOverlay(open *ui.Signal[bool]) {
-	a.overlay = open
-	open.Set(true)
 }

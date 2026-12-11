@@ -37,7 +37,7 @@ func (a *app) runRequest(ctx context.Context, cancel context.CancelFunc, work fu
 }
 
 func (a *app) backButton() {
-	if !a.router.InSystemStack() {
+	if runtime.GOOS != "android" && !a.router.InSystemStack() {
 		ui.Show(a.router.CanGoBack, func() {
 			ui.Button("‹ 返回").Style(touchStyle, s.AlignSelf(s.Start)).OnClick(a.router.Back)
 		})
@@ -115,24 +115,30 @@ var browseCategories = []browseCategory{
 
 func (c browseCategory) path() string { return "/browse/" + c.kind }
 
-func (a *app) browseShell(content func()) {
+func (a *app) browseShell(title string, content func()) {
 	if runtime.GOOS == "windows" {
 		a.desktopBrowseShell(content)
 		return
 	}
+	a.mobileBrowseShell(title, func() {
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(20)).Children(content)
+		})
+	})
+}
+
+func (a *app) mobileBrowseShell(title string, content func()) {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Row().Style(rowStyle, s.Padding(12), s.Background(s.Palette.Surface)).Children(func() {
-			ui.Text("MoonTVPlus").Style(brandStyle, s.FontSize(22), s.Grow(1), s.MinWidth(0))
+		ui.Row().Style(rowStyle, s.Padding(12), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
+			ui.Text(title).Style(brandStyle, s.FontSize(22), s.Grow(1), s.MinWidth(0))
 			ui.Button("搜索").Style(touchStyle).OnClick(func() {
 				a.notice.Set("")
 				a.router.Push("/search")
 			})
 			ui.Button("我的").Style(touchStyle).OnClick(func() { a.router.Push("/account") })
 		})
-		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(20)).Children(content)
-		})
-		ui.Row().Style(rowStyle, s.Background(s.Palette.Surface), s.Gap(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(content)
+		ui.Row().Style(rowStyle, s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
 			a.browseTab("首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z")
 			for _, category := range browseCategories {
 				a.browseTab(category.label, category.path(), category.icon)
@@ -152,7 +158,7 @@ func (a *app) browseTab(label, path, shape string) {
 	})
 	ui.ButtonBase().Label(label).
 		Style(s.MinHeight(56), equalCellStyle, s.Hover(s.Background(s.Palette.Border))).
-		OnClick(func() { a.router.Push(path) }).Children(func() {
+		OnClick(func() { a.router.Replace(path) }).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
 			ui.Icon(icon).Style(s.Width(22), s.Height(22), color)
 			ui.Text(label).Style(s.FontSize(11), color)
@@ -202,7 +208,7 @@ func (a *app) desktopBrowseShell(content func()) {
 }
 
 func (a *app) homePage() {
-	a.browseShell(func() {
+	a.browseShell("MoonTVPlus", func() {
 		ui.Button("直链播放").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { a.router.Push("/direct") })
 		ui.Show(a.continueWatching, a.continueRow)
 		movie, tv, anime, show := browseCategories[0], browseCategories[1], browseCategories[2], browseCategories[3]
@@ -218,7 +224,7 @@ func (a *app) homePage() {
 func (a *app) browsePage(kind string) {
 	for _, category := range browseCategories {
 		if category.kind == kind {
-			a.browseShell(func() { a.browseCatalog(category) })
+			a.browseShell(category.label, func() { a.browseCatalog(category) })
 			return
 		}
 	}
@@ -230,7 +236,13 @@ func (a *app) recommendationSection(category browseCategory) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
 			ui.Text(category.heading).Style(titleStyle)
-			ui.Button("查看更多").Style(touchStyle).OnClick(func() { a.router.Push(category.path()) })
+			ui.Button("查看更多").Style(touchStyle).OnClick(func() {
+				if runtime.GOOS == "android" {
+					a.router.Replace(category.path())
+				} else {
+					a.router.Push(category.path())
+				}
+			})
 		})
 		ui.Dynamic(func() {
 			reload.Get()
@@ -314,6 +326,9 @@ func (a *app) homeNav() {
 		for _, link := range []struct{ title, path string }{
 			{"我的收藏", "/favorites"}, {"观看历史", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"}, {"高级推荐", "/advanced"}, {"短剧", "/shorts"},
 		} {
+			if runtime.GOOS == "android" && link.path == "/live" {
+				continue
+			}
 			ui.Button(link.title).Style(touchStyle).OnClick(func() { a.router.Push(link.path) })
 		}
 	})
@@ -438,7 +453,7 @@ func (a *app) libraryPage(favorite bool) {
 	mutating := ui.NewSignal(false)
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
-		ui.Text(title).Style(titleStyle)
+		a.contentTitle(title)
 		ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Start)).Disabled(mutating).OnClick(func() { reload.Set(reload.Get() + 1) })
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -489,8 +504,7 @@ func (a *app) removeLibraryEntries(label, message string, keys []string, path st
 	ui.OnCleanup(stop)
 	problem := ui.NewSignal("")
 	confirm := ui.NewSignal(false)
-	a.trackOverlay(confirm)
-	ui.Button(label).Style(touchStyle, s.AlignSelf(s.End)).Disabled(busy).OnClick(func() { a.openOverlay(confirm) })
+	ui.Button(label).Style(touchStyle, s.AlignSelf(s.End)).Disabled(busy).OnClick(func() { confirm.Set(true) })
 	ui.AlertDialog(confirm, label, message,
 		ui.AlertButton{Label: "取消"},
 		ui.AlertButton{Label: label, Destructive: true, OnClick: func() {
@@ -584,7 +598,7 @@ func (a *app) directPage() {
 	ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
 		ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 			a.backButton()
-			ui.Text("直链播放").Style(titleStyle)
+			a.contentTitle("直链播放")
 			ui.TextInput(address).Placeholder("https://…").Autocorrect(false).
 				Label("视频地址").Style(s.Width(s.Fill), s.MinHeight(48))
 			ui.PrimaryButton("播放").Style(primaryStyle).OnClick(func() {
@@ -607,9 +621,9 @@ func (a *app) livePage(source string) {
 		ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 			a.backButton()
 			if source == "" {
-				ui.Text("电视直播").Style(titleStyle)
+				a.contentTitle("电视直播")
 			} else {
-				ui.Text("频道列表").Style(titleStyle)
+				a.contentTitle("频道列表")
 			}
 		})
 		ui.Dynamic(func() {
@@ -621,9 +635,14 @@ func (a *app) livePage(source string) {
 				ui.Text(channel.Name).Style(s.FontWeight(s.Bold))
 			})
 			a.playVideo(channel.URL, true)
-			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
-				ui.Button("返回频道列表").Style(touchStyle).OnClick(func() { selected.Set(liveItem{}) })
-			})
+			stop := func() { selected.Set(liveItem{}) }
+			if runtime.GOOS == "android" {
+				ui.Shortcut(0, ui.KeyBack, stop)
+			} else {
+				ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+					ui.Button("返回频道列表").Style(touchStyle).OnClick(stop)
+				})
+			}
 		})
 		ui.Show(func() bool { return selected.Get().URL == "" }, func() {
 			if source != "" {

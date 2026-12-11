@@ -4,38 +4,27 @@ import android.content.pm.ActivityInfo
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import androidx.activity.ComponentActivity
-import androidx.activity.OnBackPressedCallback
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
 import java.util.Calendar
 
 class MoonAndroidPlugin : MyGoPlugin {
     private var previousOrientation: Int? = null
-    private var navigationActivity: ComponentActivity? = null
-    private var navigationCallback: OnBackPressedCallback? = null
 
-    private fun attachNavigation() {
-        val activity = PluginHost.activity as? ComponentActivity ?: return
-        if (activity === navigationActivity) return
-        navigationCallback?.remove()
-        val callback = object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                PluginHost.emit("moonandroid", "back", null)
-            }
+    private fun navigateUp(reply: PluginReply) {
+        val activity = PluginHost.activity as? ComponentActivity
+            ?: return reply.failure(PluginFailure("NoActivity", "Android activity is unavailable"))
+        val decor = activity.window.decorView
+        val ime = WindowInsetsCompat.Type.ime()
+        if (ViewCompat.getRootWindowInsets(decor)?.isVisible(ime) == true) {
+            WindowInsetsControllerCompat(activity.window, decor).hide(ime)
+        } else {
+            // Share MyGoActivity's lifecycle-owned callback with the system back gesture/key.
+            activity.onBackPressedDispatcher.onBackPressed()
         }
-        activity.onBackPressedDispatcher.addCallback(activity, callback)
-        activity.lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onDestroy(owner: LifecycleOwner) {
-                if (navigationActivity === activity) {
-                    navigationActivity = null
-                    navigationCallback = null
-                    previousOrientation = null
-                }
-            }
-        })
-        navigationActivity = activity
-        navigationCallback = callback
+        reply.success(null)
     }
 
     @Suppress("DEPRECATION")
@@ -71,8 +60,7 @@ class MoonAndroidPlugin : MyGoPlugin {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
                 return
             }
-            "attachNavigation" -> attachNavigation()
-            "background" -> PluginHost.activity?.moveTaskToBack(true)
+            "navigateUp" -> return navigateUp(reply)
             "fullscreen" -> setFullscreen(args.optBoolean("enabled"))
             else -> return reply.failure(PluginFailure("NoMethod", method))
         }

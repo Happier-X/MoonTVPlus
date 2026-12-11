@@ -55,7 +55,7 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	reload := ui.NewSignal(0)
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
-		ui.Text(title).Style(titleStyle)
+		a.contentTitle(title)
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Dynamic(func() {

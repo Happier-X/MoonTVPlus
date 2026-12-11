@@ -73,7 +73,7 @@ func (a *app) tvboxPage() {
 	}
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
-		ui.Text("TVBox 订阅").Style(titleStyle)
+		a.contentTitle("TVBox 订阅")
 		ui.Checkbox(adFilter, "过滤广告")
 		ui.Checkbox(yellowFilter, "过滤成人内容")
 		ui.Button("复制订阅链接").Style(touchStyle).Disabled(busy).OnClick(func() { request(false) })
