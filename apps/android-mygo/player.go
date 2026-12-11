@@ -160,14 +160,28 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			}
 		}
 	}
+	// 常亮只跟"前台、仍要播放、未播完、未出错、没在选集/换源"的意图走，
+	// 缓冲与等待就绪期间同样算作要播；暂停、播完、失败、后台和离页都归还。
+	screenOwner := a.screen.claim()
+	keepAwake := func() {
+		if active && mygo.App.IsActive() && wantPlay.Get() && !state.Get().Ended &&
+			problem.Get() == "" && (chrome.picking == nil || !chrome.picking.Get()) {
+			a.screen.hold(screenOwner, screenAwakeReason)
+			return
+		}
+		a.screen.drop(screenOwner)
+	}
+	ui.Effect(keepAwake)
 	offActive := mygo.App.OnDidBecomeActive(func() {
 		active = true
 		stall.since = time.Now()
 		applyPlay()
+		keepAwake()
 	})
 	offInactive := mygo.App.OnDidResignActive(func() {
 		active = false
 		applyPlay()
+		keepAwake()
 		checkpoint()
 	})
 	seek := func(to time.Duration) {
@@ -333,6 +347,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		}
 		offActive()
 		offInactive()
+		a.screen.drop(screenOwner)
 		checkpoint()
 		player.Destroy()
 	})
