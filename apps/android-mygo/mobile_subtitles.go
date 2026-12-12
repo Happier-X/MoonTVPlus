@@ -17,6 +17,7 @@ type subtitleCue struct {
 	start, end int64
 	text       string
 	style      subtitleStyle
+	runs       *[]assRun
 	maxEnd     int64
 }
 
@@ -52,8 +53,9 @@ func parseSubtitles(raw string) []subtitleCue {
 			continue
 		}
 		var style subtitleStyle
+		var runs *[]assRun
 		if row, ok := strings.CutPrefix(line, "Dialogue:"); ok {
-			start, end, text, style = ass.dialogue(row)
+			start, end, text, style, runs = ass.dialogue(row)
 		} else if l, r, ok := strings.Cut(line, "-->"); ok {
 			fields := strings.Fields(r)
 			if len(fields) == 0 {
@@ -71,7 +73,7 @@ func parseSubtitles(raw string) []subtitleCue {
 		a, b := subtitleTime(start), subtitleTime(end)
 		text = strings.TrimSpace(subtitleTags.ReplaceAllString(text, ""))
 		if a >= 0 && b > a && text != "" {
-			out = append(out, subtitleCue{start: a, end: b, text: truncateRunes(text, 300), style: style})
+			out = append(out, subtitleCue{start: a, end: b, text: truncateRunes(text, 300), style: style, runs: runs})
 		}
 	}
 	slices.SortStableFunc(out, func(a, b subtitleCue) int { return int(a.start - b.start) })

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +74,43 @@ func TestPhoneSubtitleControls(t *testing.T) {
 					}
 				}
 			}()
+		}
+	}
+}
+
+func TestPhoneASSRuns(t *testing.T) {
+	cues := parseSubtitles(`[V4+ Styles]
+Format: Name,PrimaryColour,SecondaryColour,OutlineColour,Outline
+Style: Default,&H0000FFFF,&H00FF0000,&H00000000,2
+[Events]
+Format: Start,End,Style,Text
+Dialogue: 0:00:01.00,0:00:04.00,Default,{\k50\b1}春{\k50\b0\u1}夏{\r}秋{\s1}冬
+`)
+	if len(cues) != 1 || cues[0].runs == nil || cues[0].text != "春夏秋冬" {
+		t.Fatal(cues)
+	}
+	runs := *cues[0].runs
+	if len(runs) != 4 || !runs[0].style.bold || runs[1].style.bold || !runs[1].style.underline || runs[2].style.underline || !runs[3].style.strike {
+		t.Fatal(runs)
+	}
+	if runs[1].color(499) != s.Hex("#0000FF") || runs[1].color(500) != s.Hex("#FFFF00") || assColor("65535") != "#FFFF00" || assColor("-1") != "#FFFFFF" {
+		t.Fatal("color or timing")
+	}
+	if len(parseSubtitles("Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,"+strings.Repeat(`{\b1}春`, 65))) != 0 {
+		t.Fatal("run cap")
+	}
+	state := ui.NewSignal(platformVideoState{Position: time.Second})
+	tt := ui.NewTester(func() {
+		ui.Box().Style(s.Width(320), s.Height(190)).Children(func() {
+			phoneSubtitles(androidPlayback{subtitles: ui.NewSignalFunc(cues, nil)}, state)
+		})
+	}, 320, 700)
+	defer tt.Close()
+	for _, ms := range []int{1100, 1800, 1200, 4000} {
+		state.Set(platformVideoState{Position: time.Duration(ms) * time.Millisecond})
+		tt.Advance(time.Second)
+		if strings.Contains(strings.Join(tt.Texts(), ""), "春夏秋冬") != (ms < 4000) {
+			t.Fatal(ms, tt.Texts())
 		}
 	}
 }

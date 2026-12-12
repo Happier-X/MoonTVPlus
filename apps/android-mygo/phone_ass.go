@@ -13,9 +13,11 @@ import (
 
 // Read presentation data only. Never load embedded fonts, drawings or media.
 type subtitleStyle struct {
-	color        string
-	size, align  int
-	bold, italic bool
+	color                           string
+	size, align                     int
+	bold, italic, underline, strike bool
+	secondary, edge                 string
+	outline                         int
 }
 type assReader struct {
 	section                  string
@@ -25,7 +27,14 @@ type assReader struct {
 }
 
 func assColor(value string) string {
-	value = strings.TrimSuffix(strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(value)), "&H"), "&")
+	value = strings.ToUpper(strings.TrimSpace(value))
+	if !strings.HasPrefix(value, "&H") {
+		// Legacy SSA V4 stores BGR as signed or unsigned decimal.
+		if n, err := strconv.ParseInt(value, 10, 64); err == nil && n >= -2147483648 && n <= 4294967295 {
+			value = fmt.Sprintf("%06X", n&0xffffff)
+		}
+	}
+	value = strings.TrimSuffix(strings.TrimPrefix(value, "&H"), "&")
 	if len(value) < 6 || len(value) > 8 {
 		return ""
 	}
@@ -77,7 +86,7 @@ func (r *assReader) header(line string) bool {
 		if r.legacy {
 			a = map[int]int{1: 1, 2: 2, 3: 3, 5: 7, 6: 8, 7: 9, 9: 4, 10: 5, 11: 6}[a]
 		}
-		r.styles[f["name"]] = subtitleStyle{align: a, size: atoi(f["fontsize"]), bold: atoi(f["bold"]) != 0, italic: atoi(f["italic"]) != 0, color: assColor(f["primarycolour"])}
+		r.styles[f["name"]] = subtitleStyle{align: a, size: atoi(f["fontsize"]), bold: atoi(f["bold"]) != 0, italic: atoi(f["italic"]) != 0, color: assColor(f["primarycolour"]), secondary: assColor(f["secondarycolour"]), edge: assColor(f["outlinecolour"]), outline: atoi(f["outline"]), underline: atoi(f["underline"]) != 0, strike: atoi(f["strikeout"]) != 0}
 	default:
 		return false
 	}
@@ -85,9 +94,17 @@ func (r *assReader) header(line string) bool {
 }
 
 var assTags = regexp.MustCompile(`\{\\[^}\n]*\}`)
-var assOverride = regexp.MustCompile(`\\(an|fs|b|i|1?c|p)(-?\d+|&[Hh][a-fA-F0-9]+&?)`)
+var assOverride = regexp.MustCompile(`\\(an|fs|bord|b|i|s|u|[123]?c|p|kf|ko|k|K)(-?\d+|&[Hh][a-fA-F0-9]+&?)`)
 
-func (r *assReader) dialogue(row string) (string, string, string, subtitleStyle) {
+type assRun struct {
+	text        string
+	style       subtitleStyle
+	highlightAt int64
+}
+
+var assEscapes = strings.NewReplacer(`\N`, "\n", `\n`, "\n", `\h`, " ")
+
+func (r *assReader) dialogue(row string) (string, string, string, subtitleStyle, *[]assRun) {
 	names := r.eventFields
 	if len(names) == 0 {
 		names = []string{"layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"}
@@ -95,7 +112,40 @@ func (r *assReader) dialogue(row string) (string, string, string, subtitleStyle)
 	f := assRow(names, row)
 	style := r.styles[f["style"]]
 	text := f["text"]
-	for _, tag := range assTags.FindAllString(text, 32) {
+	var parts []assRun
+	var result strings.Builder
+	pos := 0
+	var highlight, next int64
+	left := 300
+	add := func(raw string) {
+		if raw == "" || left <= 0 {
+			return
+		}
+		part := assEscapes.Replace(subtitleTags.ReplaceAllString(raw, ""))
+		runes := []rune(part)
+		if len(runes) > left {
+			runes = runes[:left]
+		}
+		if len(runes) == 0 {
+			return
+		}
+		left -= len(runes)
+		part = string(runes)
+		parts = append(parts, assRun{part, style, highlight})
+		result.WriteString(part)
+	}
+	// Keep inline runs bounded even for malformed downloaded subtitles.
+	tags := assTags.FindAllStringIndex(text, 65)
+	if len(tags) > 64 {
+		return "", "", "", subtitleStyle{}, nil
+	}
+	for _, loc := range tags {
+		add(text[pos:loc[0]])
+		tag := text[loc[0]:loc[1]]
+		pos = loc[1]
+		if tag == `{\r}` {
+			style = r.styles[f["style"]]
+		}
 		for _, m := range assOverride.FindAllStringSubmatch(tag, 20) {
 			switch m[1] {
 			case "an":
@@ -106,17 +156,73 @@ func (r *assReader) dialogue(row string) (string, string, string, subtitleStyle)
 				style.bold = atoi(m[2]) != 0
 			case "i":
 				style.italic = atoi(m[2]) != 0
+			case "k", "K", "kf", "ko":
+				highlight = next
+				next += 10 * int64(max(0, min(360000, atoi(m[2]))))
+			case "u":
+				style.underline = atoi(m[2]) != 0
+			case "s":
+				style.strike = atoi(m[2]) != 0
+			case "bord":
+				style.outline = atoi(m[2])
+			case "2c":
+				style.secondary = assColor(m[2])
+			case "3c":
+				style.edge = assColor(m[2])
 			case "c", "1c":
 				style.color = assColor(m[2])
 			case "p":
 				if atoi(m[2]) > 0 {
-					return "", "", "", subtitleStyle{}
+					return "", "", "", subtitleStyle{}, nil
 				}
 			}
 		}
 	}
-	text = strings.NewReplacer(`\N`, "\n", `\n`, "\n", `\h`, " ").Replace(text)
-	return f["start"], f["end"], text, style
+	add(text[pos:])
+	if len(parts) > 1 || len(parts) == 1 && parts[0].highlightAt > 0 {
+		return f["start"], f["end"], result.String(), style, &parts
+	}
+	if len(parts) == 1 {
+		style = parts[0].style
+	}
+	return f["start"], f["end"], result.String(), style, nil
+}
+
+func (r assRun) color(elapsed int64) s.Color {
+	raw := r.style.color
+	if r.highlightAt > 0 && elapsed < r.highlightAt {
+		raw = r.style.secondary
+		if raw == "" {
+			return s.Hex("#9ca3af")
+		}
+	}
+	if raw != "" {
+		return s.Hex(raw)
+	}
+	return videoInk
+}
+
+func (r assRun) draw(elapsed func() int64) {
+	style := r.style
+	label := ui.Text(r.text).PassThrough(true).Style(s.Italic(style.italic), s.Strikethrough(style.strike), s.Underline(style.underline))
+	if style.size > 0 {
+		label.Style(s.FontSize(max(12, min(30, style.size/2))))
+	}
+	if style.bold {
+		label.Style(s.FontWeight(s.Bold))
+	}
+	if style.outline > 0 {
+		ink := s.Hex("#000000")
+		if style.edge != "" {
+			ink = s.Hex(style.edge)
+		}
+		label.Style(ui.TextStroke(float32(min(3, style.outline)), ink))
+	}
+	if r.highlightAt > 0 {
+		label.Style(s.Dynamic(func() s.Attr { return s.TextColor(r.color(elapsed())) }))
+	} else {
+		label.Style(s.TextColor(r.color(0)))
+	}
 }
 
 func currentCues(cues []subtitleCue, ms int64) [8]subtitleCue {
@@ -138,12 +244,15 @@ func currentCues(cues []subtitleCue, ms int64) [8]subtitleCue {
 }
 
 func phoneSubtitles(chrome androidPlayback, state *ui.Signal[platformVideoState]) {
-	showing := ui.NewMemo(func() [8]subtitleCue {
+	position := func() int64 {
 		ms := state.Get().Position.Milliseconds()
 		if chrome.subtitleDelay != nil {
 			ms -= chrome.subtitleDelay.Get()
 		}
-		return currentCues(chrome.subtitles.Get(), ms)
+		return ms
+	}
+	showing := ui.NewMemo(func() [8]subtitleCue {
+		return currentCues(chrome.subtitles.Get(), position())
 	})
 	ui.Dynamic(func() {
 		active := showing.Get()
@@ -184,18 +293,15 @@ func phoneSubtitles(chrome androidPlayback, state *ui.Signal[platformVideoState]
 					} else if opt.align%3 == 0 {
 						align = s.End
 					}
-					color := videoInk
-					if opt.color != "" {
-						color = s.Hex(opt.color)
-					}
-					size := 16
-					if opt.size > 0 {
-						size = max(12, min(30, opt.size/2))
-					}
-					label := ui.Text(line.text).PassThrough(true).Style(s.AlignSelf(align), s.MaxWidth(s.Fill), s.Padding(2, 4), s.FontSize(size), s.TextAlign(align), s.Italic(opt.italic), s.TextColor(color), s.Background(s.RGBA(0, 0, 0, .58)))
-					if opt.bold {
-						label.Style(s.FontWeight(s.Bold))
-					}
+					ui.RichText(func() {
+						if line.runs == nil {
+							assRun{text: line.text, style: opt}.draw(nil)
+							return
+						}
+						for _, r := range *line.runs {
+							r.draw(func() int64 { return position() - line.start })
+						}
+					}).PassThrough(true).Style(s.AlignSelf(align), s.MaxWidth(s.Fill), s.Padding(2, 4), s.FontSize(16), s.TextAlign(align), s.Background(s.RGBA(0, 0, 0, .58)))
 				}
 			})
 		}
