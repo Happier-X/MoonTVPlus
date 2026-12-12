@@ -2,13 +2,13 @@
   "name": "MoonTVPlus",
   "slug": "moontvplus-phone",
   "identifier": "com.moontvplus.mygo.preview",
-  "version": "1.9.51",
+  "version": "1.9.52",
   "icon": "resources/icon.png",
   "out": "build",
   "ios": { "minimumSystemVersion": "17.0" },
   "android": {
     "identifier": "com.moontvplus.phone",
-    "versionCode": 63,
+    "versionCode": 64,
     "minSdk": 26,
     "permissions": ["android.permission.REQUEST_INSTALL_PACKAGES"],
     "abis": ["arm64", "amd64"]

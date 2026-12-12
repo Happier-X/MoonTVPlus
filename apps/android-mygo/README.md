@@ -1,6 +1,6 @@
 # MoonTVPlus Android · MyGo
 
-正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.48（versionCode 60）及既有发布证书。已安装 NSH 的用户首次启动 MyGo 时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
+正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.52（versionCode 64）及既有发布证书。已安装 NSH 的用户首次启动 MyGo 时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
 
 `release/android-mygo-*` 分支上的 GitHub Actions 使用正式密钥构建，核验包名、版本、ABI 和证书并上传构建产物。以下预览构建使用独立包名和调试签名。
 
