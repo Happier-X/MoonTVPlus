@@ -29,6 +29,8 @@ var (
 )
 
 type app struct {
+	chats          map[string][]chatLine
+	chatKeys       []string
 	cards          cardActions
 	win            *mygo.Window
 	fullscreen     *ui.Signal[bool]
@@ -199,6 +201,8 @@ func (a *app) fullscreenBackShortcut(platform string) {
 
 func (a *app) signedInRoutes() {
 	if runtime.GOOS == "android" {
+		a.chats = make(map[string][]chatLine)
+		ui.OnCleanup(func() { a.chats = nil; a.chatKeys = nil })
 		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
 		a.categories = ui.NewSignalFunc([]customCategory(nil), nil)
 		a.specialCount = ui.NewSignal(0)

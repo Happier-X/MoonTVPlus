@@ -40,6 +40,26 @@ func TestMobileMenuAccessAndBack(t *testing.T) {
 		t.Fatal("返回未关闭菜单")
 	}
 }
+
+func TestPhoneChatSheet(t *testing.T) {
+	a := &app{chats: map[string][]chatLine{}, mobileConfig: ui.NewSignal(androidHomeConfig{AIEnabled: true, AIEnableHomepageEntry: true})}
+	ok := true
+	a.rememberChat("home", []chatLine{{Role: "user", Content: "问片"}, {Role: "assistant", Content: "**详情**", Tools: []chatTool{{Name: "tmdb_lookup", OK: &ok, Result: "资料"}}}})
+	tt := ui.NewTester(func() { a.aiButton(nil, 0) }, 390, 844)
+	defer tt.Close()
+	for _, label := range []string{"AI 问片", "查询 TMDB · 完成", "清空"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err, tt.Texts())
+		}
+		tt.Advance(time.Second)
+		if label == "查询 TMDB · 完成" && !tt.HasText("资料") {
+			t.Fatal(tt.Texts())
+		}
+	}
+	if !tt.HasText("推荐一些高分电影") || len(a.chats) != 0 {
+		t.Fatal(tt.Texts())
+	}
+}
 func TestMobileLoginOptionsAndRoleSeparation(t *testing.T) {
 	a := &app{busy: ui.NewSignal(false), siteURL: ui.NewSignal("http://example.invalid"), notice: ui.NewSignal("")}
 	tt := ui.NewTester(a.loginMethods, 390, 844)
@@ -171,7 +191,7 @@ func TestMobileChatResponses(t *testing.T) {
 			raw = "data: {\"text\":\"推\"}\n\ndata: {\"type\":\"tool\"}\n\ndata: {\"text\":\"荐\"}\n\ndata: [DONE]\n"
 		}
 		got := ""
-		if err := readAI(strings.NewReader(raw), stream, func(s string) { got += s }); err != nil || got != "推荐" {
+		if err := readAI(strings.NewReader(raw), stream, func(s chatEvent) { got += s.Text }); err != nil || got != "推荐" {
 			t.Fatal(got, err)
 		}
 	}
@@ -197,5 +217,20 @@ func TestMobileCategoriesDataOnly(t *testing.T) {
 	}
 	if len(publicCategories([]byte(`<script>window.RUNTIME_CONFIG = sideEffect();</script>`))) != 0 {
 		t.Fatal("accepted non JSON")
+	}
+}
+
+func TestMobileChatToolHistory(t *testing.T) {
+	raw := `data: {"type":"tool","name":"douban_lookup","status":"start","args":{"query":"电影"}}
+data: {"type":"tool","name":"douban_lookup","status":"done","result":"完成","ok":true}
+data: {"text":"推荐"}
+data: {"type":"context_compressed","summary":"摘要"}
+data: [DONE]
+`
+	line := chatLine{Role: "assistant"}
+	err := readAI(strings.NewReader(raw), true, func(e chatEvent) { line.update(e); line.Content += e.Text })
+	data, _ := json.Marshal(line)
+	if err != nil || line.Content != "推荐" || len(line.Tools) != 1 || line.Tools[0].OK == nil || !*line.Tools[0].OK || line.Tools[0].Result != "完成" || !strings.Contains(string(data), `"toolCalls"`) || !strings.Contains(string(data), `"compressedSummaries":["摘要"]`) {
+		t.Fatal(string(data), err)
 	}
 }

@@ -6,28 +6,113 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/mobile"
 )
 
 type chatLine struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role      string     `json:"role"`
+	Content   string     `json:"content"`
+	Tools     []chatTool `json:"toolCalls,omitempty"`
+	Summaries []string   `json:"compressedSummaries,omitempty"`
 }
 
-func readAI(r io.Reader, stream bool, emit func(string)) error {
+type chatTool struct {
+	Name   string          `json:"name"`
+	Args   json.RawMessage `json:"args,omitempty"`
+	Result string          `json:"result,omitempty"`
+	OK     *bool           `json:"ok,omitempty"`
+}
+type chatEvent struct {
+	Text, Error, Type, Status, Summary, Content, CompressedSummary string
+	chatTool
+}
+
+func (line *chatLine) update(e chatEvent) {
+	switch e.Type {
+	case "context_compressed":
+		if e.Summary != "" {
+			line.Summaries = append(line.Summaries, e.Summary)
+		}
+	case "tool":
+		if e.Name == "" {
+			return
+		}
+		if e.Status == "start" {
+			if len(line.Tools) < 64 {
+				line.Tools = append(line.Tools, chatTool{Name: e.Name, Args: e.Args})
+			}
+			return
+		}
+		if e.Status != "done" && e.Status != "failed" {
+			return
+		}
+		for i := range line.Tools {
+			call := &line.Tools[i]
+			if call.Name == e.Name && call.OK == nil {
+				ok := e.Status == "done" && (e.OK == nil || *e.OK)
+				call.OK, call.Result = &ok, e.Result
+				break
+			}
+		}
+	}
+	if e.CompressedSummary != "" {
+		line.Summaries = append(line.Summaries, e.CompressedSummary)
+	}
+}
+
+func chatSteps(calls []chatTool) {
+	for _, call := range calls {
+		label := map[string]string{"web_search": "搜索网页", "fetch_page": "读取网页", "douban_lookup": "查询豆瓣", "tmdb_lookup": "查询 TMDB"}[call.Name]
+		if label == "" {
+			label = call.Name
+		}
+		status := "执行中"
+		if call.OK != nil {
+			if *call.OK {
+				status = "完成"
+			} else {
+				status = "失败"
+			}
+		}
+		if len(call.Args) == 0 && call.Result == "" {
+			ui.Text(label + " · " + status).Style(mutedStyle)
+			continue
+		}
+		open := ui.NewSignal(false)
+		ui.Button(label + " · " + status).Style(touchStyle).OnClick(func() { open.Set(!open.Peek()) })
+		ui.Show(open, func() {
+			if len(call.Args) > 0 {
+				ui.Text(string(call.Args)).Style(mutedStyle)
+			}
+			if call.Result != "" {
+				ui.Text(call.Result)
+			}
+		})
+	}
+}
+
+func readAI(r io.Reader, stream bool, emit func(chatEvent)) error {
 	r = io.LimitReader(r, 2<<20)
 	if !stream {
-		var v struct{ Content string }
+		var v chatEvent
 		if err := json.NewDecoder(r).Decode(&v); err != nil {
 			return err
 		}
-		emit(v.Content)
+		if v.Error != "" {
+			return errors.New("AI 服务未能完成回复")
+		}
+		v.Text = v.Content
+		emit(v)
 		return nil
 	}
 	scanner := bufio.NewScanner(r)
@@ -44,21 +129,21 @@ func readAI(r io.Reader, stream bool, emit func(string)) error {
 		if raw == "" {
 			continue
 		}
-		var v struct{ Text, Error string }
+		var v chatEvent
 		if err := json.Unmarshal([]byte(raw), &v); err != nil {
 			return err
 		}
 		if v.Error != "" {
 			return errors.New("AI 服务未能完成回复")
 		}
-		if v.Text != "" {
-			emit(v.Text)
+		if v.Text != "" || v.Type == "tool" || v.Type == "context_compressed" {
+			emit(v)
 		}
 	}
 	return scanner.Err()
 }
 
-func (c *apiClient) askAI(ctx context.Context, message string, video map[string]any, history []chatLine, emit func(string)) error {
+func (c *apiClient) askAI(ctx context.Context, message string, video map[string]any, history []chatLine, emit func(chatEvent)) error {
 	body := map[string]any{"message": message, "history": append([]chatLine{}, history...)}
 	if video != nil {
 		body["context"] = video
@@ -88,6 +173,25 @@ func (c *apiClient) askAI(ctx context.Context, message string, video map[string]
 	return readAI(resp.Body, strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream"), emit)
 }
 
+func (a *app) rememberChat(key string, lines []chatLine) {
+	if a.chats == nil {
+		return
+	}
+	if i := slices.Index(a.chatKeys, key); i >= 0 {
+		a.chatKeys = slices.Delete(a.chatKeys, i, i+1)
+	}
+	if len(lines) == 0 {
+		delete(a.chats, key)
+		return
+	}
+	if len(a.chatKeys) >= 12 {
+		delete(a.chats, a.chatKeys[0])
+		a.chatKeys = a.chatKeys[1:]
+	}
+	a.chatKeys = append(a.chatKeys, key)
+	a.chats[key] = lines
+}
+
 func (a *app) aiButton(detail *searchResult, episode int) {
 	if a.mobileConfig == nil {
 		return
@@ -105,16 +209,31 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 		mobile.Sheet(open, mobile.SheetOptions{Label: "AI 问片", Detents: []float32{.88}}, func() {
 			t := a.task()
 			input, answer := ui.NewSignal(""), ui.NewSignal("")
-			history := ui.NewSignalFunc([]chatLine(nil), nil)
+			steps := ui.NewSignalFunc([]chatTool(nil), nil)
+			key := "home"
 			var video map[string]any
 			heading := "AI 问片"
 			if detail != nil {
 				heading += " · " + detail.Title
+				key = phoneKey(detail.Title, detail.Year, detail.TypeName, a.api.scope.special(detail.Source))
 				video = map[string]any{"title": detail.Title, "year": detail.Year, "douban_id": detail.DoubanID}
 				if episode > 0 {
 					video["currentEpisode"] = episode
 				}
 			}
+			history := ui.NewSignalFunc(slices.Clone(a.chats[key]), nil)
+			scroll := ui.NewScrollState()
+			ui.Effect(func() { history.Get(); answer.Get(); steps.Get(); scroll.ScrollTo(0, math.MaxFloat32) })
+			link := ui.NewSignal("")
+			options := &markdown.Options{OnLink: func(dest string) { link.Set(dest) }}
+			ui.Dynamic(func() {
+				dest := link.Get()
+				if dest == "" {
+					return
+				}
+				show := ui.NewSignal(true)
+				ui.AlertDialog(show, "回复中的链接", dest, ui.AlertButton{Label: "取消", OnClick: func() { link.Set("") }}, ui.AlertButton{Label: "复制地址", OnClick: func() { mygo.Clipboard.WriteText(dest); link.Set("") }})
+			})
 			var stop context.CancelFunc
 			send := func() {
 				q := strings.TrimSpace(input.Peek())
@@ -126,16 +245,26 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 				t.status.Set("")
 				input.Set("")
 				answer.Set("")
-				history.Set(append(prior, chatLine{"user", q}))
+				steps.Set(nil)
+				history.Set(append(prior, chatLine{Role: "user", Content: q}))
 				ctx, cancel := context.WithTimeout(t.ctx, 90*time.Second)
 				stop = cancel
 				a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
 					var buf strings.Builder
-					err := c.askAI(ctx, q, video, prior[max(0, len(prior)-16):], func(chunk string) {
-						buf.WriteString(chunk)
+					line := chatLine{Role: "assistant"}
+					err := c.askAI(ctx, q, video, prior[max(0, len(prior)-16):], func(event chatEvent) {
+						line.update(event)
+						var tools []chatTool
+						if event.Type == "tool" {
+							tools = slices.Clone(line.Tools)
+						}
+						buf.WriteString(event.Text)
 						current := buf.String()
 						a.win.Update(func() {
 							if ctx.Err() == nil && c == a.api {
+								if tools != nil {
+									steps.Set(tools)
+								}
 								answer.Set(current)
 							}
 						})
@@ -143,27 +272,39 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 					return func() {
 						t.busy.Set(false)
 						answer.Set("")
+						steps.Set(nil)
 						if err != nil || buf.Len() == 0 {
 							history.Set(prior)
 							input.Set(q)
 							t.status.Set("未收到有效回复，请重试")
 							return
 						}
-						history.Set(append(history.Peek(), chatLine{"assistant", buf.String()}))
+						line.Content = buf.String()
+						done := append(history.Peek(), line)
+						done = slices.Clone(done[max(0, len(done)-16):])
+						history.Set(done)
+						a.rememberChat(key, done)
 					}
 				})
 			}
 			ui.Column().Style(pageStyle).Children(func() {
 				ui.Row().Style(rowStyle).Children(func() {
 					ui.Text(heading).Style(titleStyle, equalCellStyle, s.SingleLine(true))
-					ui.Button("清空").Disabled(t.busy).OnClick(func() { history.Set(nil); t.status.Set("") })
+					ui.Button("清空").Disabled(t.busy).OnClick(func() { a.rememberChat(key, nil); history.Set(nil); t.status.Set("") })
 					ui.Button("关闭").OnClick(func() { open.Set(false) })
 				})
-				ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+				ui.ScrollView().TrackScroll(scroll).Style(scrollBodyStyle).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 						ui.Dynamic(func() {
 							if len(history.Get()) == 0 {
 								ui.Text("输入片名、剧情或喜好，询问影片信息或获取推荐。").Style(mutedStyle)
+								questions := []string{"推荐一些高分电影", "最近有什么新电影上映？"}
+								if detail != nil {
+									questions = []string{detail.Title + "讲的是什么故事？", detail.Title + "这部作品评价怎么样？", detail.Title + "有没有续集？"}
+								}
+								for _, q := range questions {
+									ui.Button(q).Style(touchStyle).OnClick(func() { input.Set(q) })
+								}
 							}
 							for _, line := range history.Get() {
 								ui.Column().Style(sectionStyle).Children(func() {
@@ -171,12 +312,21 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 										ui.Text("我").Style(s.TextColor(s.Palette.Accent))
 									} else {
 										ui.Text("AI").Style(mutedStyle)
+										chatSteps(line.Tools)
+										for _, summary := range line.Summaries {
+											ui.Text("较早对话已压缩 · " + summary).Style(mutedStyle)
+										}
 									}
-									ui.Text(line.Content)
+									if line.Role == "assistant" {
+										markdown.View(line.Content, options)
+									} else {
+										ui.Text(line.Content)
+									}
 								})
 							}
 						})
-						ui.Text(answer)
+						ui.Dynamic(func() { chatSteps(steps.Get()) })
+						markdown.View(answer, options)
 						t.feedback()
 					})
 				})
@@ -189,6 +339,7 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 							h := history.Peek()
 							input.Set(h[len(h)-1].Content)
 							history.Set(h[:len(h)-1])
+							steps.Set(nil)
 							answer.Set("")
 						})
 					}, func() { ui.PrimaryButton("发送").Style(touchStyle).OnClick(send) })
