@@ -12,6 +12,7 @@ import (
 )
 
 type roomVideo struct {
+	Status      string  `json:"status,omitempty"`
 	ChannelID   string  `json:"channelId,omitempty"`
 	ChannelName string  `json:"channelName,omitempty"`
 	ChannelURL  string  `json:"channelUrl,omitempty"`

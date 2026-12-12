@@ -20,19 +20,19 @@ type customCategory struct{ Name, Type, Query string }
 // layout.tsx publishes enabled categories only in a JSON assignment. Decode
 // the data in the document head without evaluating scripts or loading assets.
 func publicCategories(document []byte) []customCategory {
-	items, _ := siteCategories(document)
+	items, _, _ := siteCategories(document)
 	return items
 }
-func siteCategories(document []byte) ([]customCategory, []string) {
+func siteCategories(document []byte) ([]customCategory, []string, bool) {
 	z := html.NewTokenizer(bytes.NewReader(document))
 	for {
 		switch z.Next() {
 		case html.ErrorToken:
-			return nil, nil
+			return nil, nil, false
 		case html.StartTagToken:
 			name, _ := z.TagName()
 			if string(name) == "body" {
-				return nil, nil
+				return nil, nil, false
 			}
 			if string(name) != "script" || z.Next() != html.TextToken {
 				continue
@@ -42,11 +42,12 @@ func siteCategories(document []byte) ([]customCategory, []string) {
 				continue
 			}
 			var data struct {
+				Voice      string           `json:"VOICE_CHAT_STRATEGY"`
 				Categories []customCategory `json:"CUSTOM_CATEGORIES"`
 				Special    []string         `json:"SPECIAL_SOURCE_APIS"`
 			}
 			if json.Unmarshal([]byte(strings.TrimSuffix(raw, ";")), &data) != nil {
-				return nil, nil
+				return nil, nil, false
 			}
 			var valid []customCategory
 			for _, v := range data.Categories {
@@ -57,7 +58,7 @@ func siteCategories(document []byte) ([]customCategory, []string) {
 			if data.Special == nil {
 				data.Special = []string{}
 			}
-			return valid, data.Special
+			return valid, data.Special, data.Voice == "server-only"
 		}
 	}
 }

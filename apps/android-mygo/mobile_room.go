@@ -32,6 +32,7 @@ func (a *app) roomPage() {
 			}
 		})
 		var sid string
+		var media *roomMedia
 		var request roomSession
 		members := ui.NewSignalFunc([]roomMember(nil), nil)
 		client := a.api
@@ -84,6 +85,10 @@ func (a *app) roomPage() {
 			event, data := roomPacket(frame)
 			v := video.Peek()
 			switch event {
+			case "screen:start", "screen:stop", "screen:viewer-ready", "screen:offer", "screen:answer", "screen:ice", "voice:audio-chunk", "voice:offer", "voice:answer", "voice:ice":
+				if media != nil {
+					media.receive(event, data)
+				}
 			case "list":
 				var list []viewingRoom
 				if json.Unmarshal(data, &list) == nil {
@@ -99,11 +104,11 @@ func (a *app) roomPage() {
 					status.Set(firstNonempty(result.Error, "进入房间失败"))
 					return
 				}
-				if event == "join" && result.Room.ID != request.id || result.Room.RoomType == "screen" {
+				if event == "join" && result.Room.ID != request.id {
 					request = roomSession{}
 					session = roomSession{}
 					send(roomFrame("room:leave", ""))
-					status.Set("房间不匹配或不支持屏幕共享")
+					status.Set("房间号不匹配")
 					return
 				}
 				owner = request.accept(event == "create", sid, result)
@@ -190,6 +195,7 @@ func (a *app) roomPage() {
 					if r.ID == "" {
 						id, pw, name := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal("")
 						public := ui.NewSignal(false)
+						screenRoom := ui.NewSignal(false)
 						user := firstNonempty(a.username.Peek(), "访客")
 						enter := func(create bool) {
 							if pending {
@@ -203,6 +209,9 @@ func (a *app) roomPage() {
 								}
 								data["name"] = strings.TrimSpace(name.Peek())
 								data["roomType"] = "sync"
+								if screenRoom.Peek() {
+									data["roomType"] = "screen"
+								}
 								data["isPublic"] = public.Peek()
 								request = roomSession{user: user, password: strings.TrimSpace(pw.Peek())}
 								send(roomFrame("room:create", "2", data))
@@ -239,13 +248,23 @@ func (a *app) roomPage() {
 									}
 									return "出现在公开列表  ○"
 								}).Style(touchStyle).OnClick(func() { public.Set(!public.Peek()) })
+								ui.Button(func() string {
+									if screenRoom.Get() {
+										return "房间类型 · 屏幕共享"
+									}
+									return "房间类型 · 同步播放"
+								}).Style(touchStyle).OnClick(func() { screenRoom.Set(!screenRoom.Peek()) })
 								ui.Row().Style(rowStyle).Children(func() { ui.Text("公开房间").Style(titleStyle); ui.Button("刷新").OnClick(refresh) })
 								ui.Dynamic(func() {
 									if len(rooms.Get()) == 0 {
 										ui.Text("暂无公开房间").Style(mutedStyle)
 									}
 									for _, item := range rooms.Get() {
-										ui.Button(fmt.Sprintf("%s · %s · %d 人", item.Name, item.OwnerName, item.MemberCount)).Style(touchStyle, s.Width(s.Fill)).Disabled(item.RoomType == "screen").OnClick(func() { id.Set(item.ID); enter(false) })
+										label := item.Name
+										if item.RoomType == "screen" {
+											label = "共享 · " + label
+										}
+										ui.Button(fmt.Sprintf("%s · %s · %d 人", label, item.OwnerName, item.MemberCount)).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { id.Set(item.ID); enter(false) })
 									}
 								})
 							})
@@ -266,7 +285,11 @@ func (a *app) roomPage() {
 							}
 						})
 					})
-					a.roomPlayer(video, owner, send)
+					media = a.mountRoomMedia(r, sid, owner, members, send)
+					ui.OnCleanup(func() { media = nil })
+					if r.RoomType != "screen" {
+						a.roomPlayer(video, owner, send)
+					}
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 						input := ui.NewSignal("")
 						post := func() {
@@ -297,7 +320,7 @@ func (a *app) roomPage() {
 										ui.Text(msg.UserName + " · " + msg.Content)
 									}
 								})
-								if owner {
+								if owner && r.RoomType != "screen" {
 									a.roomLivePicker(func(v roomVideo) { video.Set(v); send(roomFrame("live:change", "", v)) })
 									ui.Text("从观看历史选择影片").Style(titleStyle)
 									retry := ui.NewSignal(0)

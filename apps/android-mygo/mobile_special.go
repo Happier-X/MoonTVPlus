@@ -19,6 +19,7 @@ var errSpecialDisabled = errors.New("本机尚未开启特殊源")
 // The server still decides which of these sources the account may use.
 // Keys come from the signed-in site's layout, never from a route parameter.
 type sourceScope struct {
+	relayOnly  atomic.Bool
 	mu         sync.Mutex
 	keys       atomic.Pointer[[]string]
 	categories []customCategory
@@ -38,7 +39,8 @@ func (sc *sourceScope) load(ctx context.Context, c *apiClient) error {
 	if err != nil {
 		return err
 	}
-	items, keys := siteCategories(data)
+	items, keys, relayOnly := siteCategories(data)
+	sc.relayOnly.Store(relayOnly)
 	if keys == nil {
 		return errors.New("无法读取站点来源范围，请重试")
 	}

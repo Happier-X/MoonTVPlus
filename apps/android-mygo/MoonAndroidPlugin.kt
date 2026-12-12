@@ -17,6 +17,7 @@ import org.json.JSONObject
 import java.util.Calendar
 
 class MoonAndroidPlugin : MyGoPlugin {
+    private val rooms = MoonRoomHost()
     private var previousOrientation: Int? = null
 
     private fun navigateUp(reply: PluginReply) {
@@ -158,6 +159,11 @@ class MoonAndroidPlugin : MyGoPlugin {
         when (method) {
             "releaseUpdateDevice", "releaseUpdateValidate", "releaseUpdateInstall" -> {
                 callMoonUpdate(method, args, reply)
+                return
+            }
+            "roomMedia" -> {
+                rooms.call(args)
+                reply.success(null)
                 return
             }
             "audioTracks" -> {
