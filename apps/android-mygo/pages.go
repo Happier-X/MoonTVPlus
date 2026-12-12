@@ -134,14 +134,15 @@ var browseCategories = []browseCategory{
 
 func (c browseCategory) path() string { return "/browse/" + c.kind }
 
-func (a *app) browseShell(title string, content func()) {
+func (a *app) browseShell(title string, content func(*ui.ScrollState)) {
 	if runtime.GOOS == "windows" {
-		a.desktopBrowseShell(content)
+		a.desktopBrowseShell(func() { content(nil) })
 		return
 	}
 	a.mobileBrowseShell(title, func() {
-		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(20)).Children(content)
+		scroll := ui.NewScrollState()
+		ui.ScrollView().TrackScroll(scroll).Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(12)).Children(func() { content(scroll) })
 		})
 	})
 }
@@ -219,7 +220,7 @@ func (a *app) homePage() {
 		a.androidHomePage()
 		return
 	}
-	a.browseShell("MoonTVPlus", func() {
+	a.browseShell("MoonTVPlus", func(_ *ui.ScrollState) {
 		ui.Button("直链播放").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { a.router.Push("/direct") })
 		ui.Show(a.continueWatching, a.continueRow)
 		movie, tv, anime, show := browseCategories[0], browseCategories[1], browseCategories[2], browseCategories[3]
@@ -235,7 +236,7 @@ func (a *app) homePage() {
 func (a *app) browsePage(kind string) {
 	for _, category := range browseCategories {
 		if category.kind == kind {
-			a.browseShell(category.label, func() { a.browseCatalog(category) })
+			a.browseShell(category.label, func(scroll *ui.ScrollState) { a.browseCatalog(category, scroll) })
 			return
 		}
 	}
@@ -392,7 +393,7 @@ func (a *app) recommendationCard(item recommendation) {
 	})
 }
 
-func (a *app) browseCatalog(category browseCategory) {
+func (a *app) browseCatalog(category browseCategory, scroll *ui.ScrollState) {
 	ui.Text(category.label).Style(titleStyle)
 	if runtime.GOOS == "android" {
 		tabs := []string{"最近热门", "全部"}
@@ -408,18 +409,18 @@ func (a *app) browseCatalog(category browseCategory) {
 		ui.Dynamic(func() {
 			switch tab.Get() {
 			case "动画电影":
-				a.discover("animeMovie")
+				a.discover("animeMovie", scroll)
 			case "全部", "番剧":
-				a.discover(category.kind)
+				a.discover(category.kind, scroll)
 			default:
-				a.browseBoard(category)
+				a.browseBoard(category, scroll)
 			}
 		})
 		return
 	}
-	a.browseBoard(category)
+	a.browseBoard(category, scroll)
 }
-func (a *app) browseBoard(category browseCategory) {
+func (a *app) browseBoard(category browseCategory, scroll *ui.ScrollState) {
 	mode, region := ui.NewSignal(category.heading), ui.NewSignal("全部")
 	labels := []string{"全部"}
 	regions := []string{category.kind}
@@ -444,6 +445,13 @@ func (a *app) browseBoard(category browseCategory) {
 		kind, board := "tv", category.kind
 		if category.kind == "movie" {
 			kind, board = "movie", strings.TrimSuffix(mode.Get(), "电影")
+		}
+		if scroll != nil {
+			scrollFeed(a, scroll, func(ctx context.Context, c *apiClient, page int) ([]recommendation, bool, error) {
+				items, err := c.doubanRecommendations(ctx, kind, board, selection, (page-1)*recommendationPageSize)
+				return items, len(items) == recommendationPageSize, err
+			}, a.recommendationCard)
+			return
 		}
 		page, reload := ui.NewSignal(0), ui.NewSignal(0)
 		ui.Dynamic(func() {

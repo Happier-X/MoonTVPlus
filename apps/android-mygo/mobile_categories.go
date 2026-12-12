@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"context"
+
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -55,7 +55,7 @@ func publicCategories(document []byte) []customCategory {
 }
 
 func (a *app) customPage() {
-	a.browseShell("自定义", func() {
+	a.browseShell("自定义", func(scroll *ui.ScrollState) {
 		items := a.categories.Peek()
 		if len(items) == 0 {
 			ui.Text("暂无自定义分类")
@@ -73,23 +73,8 @@ func (a *app) customPage() {
 		})
 		ui.Dynamic(func() {
 			item := items[selected.Get()]
-			page, reload := ui.NewSignal(0), ui.NewSignal(0)
-			ui.Dynamic(func() {
-				n := page.Get()
-				reload.Get()
-				path := "/api/douban?" + url.Values{"type": {item.Type}, "tag": {item.Query}, "pageSize": {"25"}, "pageStart": {strconv.Itoa(n)}}.Encode()
-				if n > 0 {
-					ui.Button("上一页").OnClick(func() { page.Set(n - 25) })
-				}
-				listPage(a, func(ctx context.Context, c *apiClient) ([]recommendation, error) {
-					out, err := requestJSON[struct{ List []recommendation }](ctx, c, path)
-					return out.List, err
-				}, func() { reload.Set(reload.Peek() + 1) }, func(items []recommendation) {
-					mediaGrid(items, a.recommendationCard)
-					if len(items) >= 25 {
-						ui.Button("下一页").OnClick(func() { page.Set(n + 25) })
-					}
-				})
+			a.doubanFeed(scroll, func(n int) string {
+				return "/api/douban?" + url.Values{"type": {item.Type}, "tag": {item.Query}, "pageSize": {"25"}, "pageStart": {strconv.Itoa(n)}}.Encode()
 			})
 		})
 	})

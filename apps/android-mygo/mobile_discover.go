@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"net/url"
 	"strconv"
 	"time"
@@ -10,7 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *app) discover(kind string) {
+func (a *app) discover(kind string, scroll *ui.ScrollState) {
 	format := ""
 	genres := []string{"全部", "喜剧", "爱情", "动作", "科幻", "悬疑", "犯罪", "惊悚", "冒险", "音乐", "历史", "奇幻", "恐怖", "战争", "传记", "歌舞", "武侠", "灾难", "西部", "纪录片", "短片"}
 	switch kind {
@@ -81,27 +80,9 @@ func (a *app) discover(kind string) {
 			}
 			q.Set(k, value)
 		}
-		page, reload := ui.NewSignal(0), ui.NewSignal(0)
-		ui.Dynamic(func() {
-			offset := page.Get()
-			reload.Get()
+		a.doubanFeed(scroll, func(offset int) string {
 			q.Set("start", strconv.Itoa(offset))
-			path := "/api/douban/recommends?" + q.Encode()
-			prev := func() {
-				if offset > 0 {
-					ui.Button("上一页").Style(touchStyle).OnClick(func() { page.Set(offset - 25) })
-				}
-			}
-			prev()
-			listPage(a, func(ctx context.Context, c *apiClient) ([]recommendation, error) {
-				out, err := requestJSON[struct{ List []recommendation }](ctx, c, path)
-				return out.List, err
-			}, func() { reload.Set(reload.Peek() + 1) }, func(items []recommendation) {
-				mediaGrid(items, a.recommendationCard)
-				if len(items) == 25 {
-					ui.Button("下一页").Style(touchStyle).OnClick(func() { page.Set(offset + 25) })
-				}
-			})
+			return "/api/douban/recommends?" + q.Encode()
 		})
 	})
 }
