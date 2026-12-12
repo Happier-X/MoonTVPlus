@@ -16,6 +16,8 @@ import (
 type subtitleCue struct {
 	start, end int64
 	text       string
+	style      subtitleStyle
+	maxEnd     int64
 }
 
 var subtitleTags = regexp.MustCompile(`<[^>\n]*>|\{\\[^}\n]*\}`)
@@ -42,16 +44,16 @@ func parseSubtitles(raw string) []subtitleCue {
 	}
 	lines := strings.Split(strings.ReplaceAll(strings.TrimPrefix(raw, "\ufeff"), "\r", ""), "\n")
 	var out []subtitleCue
+	var ass assReader
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 		var start, end, text string
+		if ass.header(line) {
+			continue
+		}
+		var style subtitleStyle
 		if row, ok := strings.CutPrefix(line, "Dialogue:"); ok {
-			cols := strings.SplitN(row, ",", 10)
-			if len(cols) != 10 {
-				continue
-			}
-			start, end = cols[1], cols[2]
-			text = strings.ReplaceAll(cols[9], `\N`, "\n")
+			start, end, text, style = ass.dialogue(row)
 		} else if l, r, ok := strings.Cut(line, "-->"); ok {
 			fields := strings.Fields(r)
 			if len(fields) == 0 {
@@ -69,22 +71,29 @@ func parseSubtitles(raw string) []subtitleCue {
 		a, b := subtitleTime(start), subtitleTime(end)
 		text = strings.TrimSpace(subtitleTags.ReplaceAllString(text, ""))
 		if a >= 0 && b > a && text != "" {
-			out = append(out, subtitleCue{a, b, truncateRunes(text, 300)})
+			out = append(out, subtitleCue{start: a, end: b, text: truncateRunes(text, 300), style: style})
 		}
 	}
 	slices.SortStableFunc(out, func(a, b subtitleCue) int { return int(a.start - b.start) })
+	var longest int64
+	for i := range out {
+		longest = max(longest, out[i].end)
+		out[i].maxEnd = longest
+	}
 	return out
 }
 
 func subtitleAt(cues []subtitleCue, ms int64) string {
-	i, _ := slices.BinarySearchFunc(cues, ms+1, func(c subtitleCue, n int64) int { return int(c.start - n) })
-	if i > 0 && ms < cues[i-1].end {
-		return cues[i-1].text
+	var lines []string
+	for _, c := range currentCues(cues, ms) {
+		if c.text != "" {
+			lines = append(lines, c.text)
+		}
 	}
-	return ""
+	return strings.Join(lines, "\n")
 }
 
-func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue]) {
+func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue], delay *ui.Signal[int64]) {
 	t := a.task()
 	run := func(method string) {
 		t.busy.Set(true)
@@ -111,12 +120,16 @@ func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue]) {
 					t.status.Set("请选择 2 MB 内的 UTF-8 字幕（SRT / VTT / ASS）")
 					return
 				}
+				delay.Set(0)
 				cues.Set(parsed)
 			}
 		})
 	}
 	ui.Button("本地字幕").Style(touchStyle).Disabled(t.busy).OnClick(func() { run("pickSubtitle") })
-	ui.Show(func() bool { return len(cues.Get()) > 0 }, func() { ui.Button("关闭字幕").Style(touchStyle).OnClick(func() { cues.Set(nil) }) })
+	ui.Show(func() bool { return len(cues.Get()) > 0 }, func() {
+		subtitleTiming(delay)
+		ui.Button("关闭字幕").Style(touchStyle).OnClick(func() { cues.Set(nil) })
+	})
 	ui.Button("系统投屏").Style(touchStyle).Disabled(t.busy).OnClick(func() { run("castSettings") })
 	t.feedback()
 }

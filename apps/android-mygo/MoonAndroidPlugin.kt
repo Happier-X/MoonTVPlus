@@ -354,6 +354,16 @@ class MoonAndroidPlugin : MyGoPlugin {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
                 return
             }
+            "enhanceVideo" -> {
+                val strength = args.optInt("strength", 0)
+                val activity = PluginHost.activity as? ComponentActivity
+                val level = if (activity == null || android.os.Build.VERSION.SDK_INT < 33) -1
+                    else runCatching {
+                        MoonVideoEffect.apply(MoonMediaTracks.activeVideo(activity.window.decorView), strength)
+                    }.getOrDefault(-1)
+                reply.success(level)
+                return
+            }
             "pipAvailable" -> {
                 reply.success(runCatching { pipAvailable(PluginHost.activity as ComponentActivity) }.getOrDefault(false))
                 return

@@ -919,6 +919,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			chrome.swipe = shortSwipe(index, len(detail.Episodes), selectEpisode)
 		}
 		chrome.commentStyle = ui.NewSignal(prefs.Comments.normalized())
+		chrome.subtitleDelay = ui.NewSignal(int64(0))
 		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
 		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
 		if !detail.short && !client.scope.special(detail.Source) && prefs.autoComments(a.mobileConfig.Peek()) {
@@ -959,8 +960,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
 				a.phoneDownloadButton(*detail, index, false)
 				a.phoneDownloadButton(*detail, index, true)
-				a.projectionTools(chrome.subtitles)
+				a.projectionTools(chrome.subtitles, chrome.subtitleDelay)
 				a.audioButton()
+				a.videoEnhancement(selected)
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
 					a.skipPanel(detail, prefs, chrome.buffer)
 				}
@@ -1158,6 +1160,15 @@ func (a *app) finishLogin(base, username string, result loginResult) {
 }
 
 func (a *app) signOut() {
+	// Revoke only the captured Android session. Never retry with a new login.
+	if runtime.GOOS == "android" && a.api.currentToken() != "" {
+		session := newAPIClient(a.api.base, a.api.currentToken())
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_, _ = session.doOnce(ctx, "POST", "/api/logout", nil)
+		}()
+	}
 	a.prepared.release()
 	a.prepared = nil
 	if a.cancelSearch != nil {

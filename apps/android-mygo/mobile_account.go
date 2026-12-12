@@ -245,7 +245,7 @@ func (a *app) securityPage(target string) {
 			} else if a.mobileConfig.Peek().ManageUsersRole != "owner" {
 				pw, again := ui.NewSignal(""), ui.NewSignal("")
 				ui.Text("修改密码").Style(titleStyle)
-				ui.Text("修改后其他设备将退出登录").Style(mutedStyle)
+				ui.Text("修改后所有设备需要重新登录").Style(mutedStyle)
 				ui.TextInput(pw).Password(true).ReadOnly(t.busy).Placeholder("新密码").Style(s.Width(s.Fill), s.MinHeight(44))
 				ui.TextInput(again).Password(true).ReadOnly(t.busy).Placeholder("确认新密码").Style(s.Width(s.Fill), s.MinHeight(44))
 				ui.Button("保存新密码").Style(touchStyle).Disabled(t.busy).OnClick(func() {
@@ -253,13 +253,16 @@ func (a *app) securityPage(target string) {
 						t.status.Set("请检查新密码与确认密码")
 						return
 					}
-					t.send("POST", "/api/change-password", map[string]string{"newPassword": pw.Peek()}, "密码已修改", func() { pw.Set(""); again.Set(""); reload.Set(reload.Peek() + 1) })
+					t.send("POST", "/api/change-password", map[string]string{"newPassword": pw.Peek()}, "密码已修改", func() { pw.Set(""); again.Set(""); a.signOut(); a.notice.Set("密码已修改，请重新登录") })
 				})
 			}
 			t.feedback()
 			if target == "" {
 				a.emailSettings()
 				a.telegramBinding()
+				all := ui.NewSignal(false)
+				ui.Button("登出所有设备").Style(touchStyle).Disabled(t.busy).OnClick(func() { all.Set(true) })
+				ui.AlertDialog(all, "登出所有设备", "包括当前设备，所有设备都需重新登录。", ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "确认登出", Destructive: true, OnClick: func() { t.send("POST", "/api/auth/devices", nil, "", a.signOut) }})
 			}
 			ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
 				ui.Text("登录设备").Style(titleStyle)

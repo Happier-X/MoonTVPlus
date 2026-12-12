@@ -6,6 +6,7 @@
         "MoonAndroidPlugin.kt",
         "MoonUpdate.kt",
         "MoonMediaTracks.java",
+        "MoonVideoEffect.kt",
         "MoonRoom.kt",
         "MoonPeer.kt",
         "MoonVoice.kt",

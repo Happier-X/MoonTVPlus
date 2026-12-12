@@ -12,6 +12,7 @@ import (
 )
 
 type androidPlayback struct {
+	subtitleDelay      *ui.Signal[int64]
 	quick              int64
 	buffer             *episodeBuffer
 	buffered           *ui.Signal[int]
@@ -197,10 +198,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			})
 		}
 		if chrome.subtitles != nil {
-			current := ui.NewMemo(func() string { return subtitleAt(chrome.subtitles.Get(), state.Get().Position.Milliseconds()) })
-			ui.Show(func() bool { return current.Get() != "" }, func() {
-				ui.Text(current.Get).Style(s.Position(s.Absolute), s.Bottom(28), s.Left(12), s.Right(12), s.Padding(3), s.FontSize(16), s.TextAlign(s.Center), s.TextColor(videoInk), s.Background(s.RGBA(0, 0, 0, .62)))
-			})
+			phoneSubtitles(chrome, state)
 		}
 		if chrome.comments != nil {
 			if a.store != nil {
@@ -416,5 +414,34 @@ func (a *app) frameCaptureButton(t mobileTask) {
 	ui.Show(func() bool { return t.status.Get() != "" }, func() {
 		ui.Text(t.status.Get).Style(s.Position(s.Absolute), s.Top(48), s.Right(0), s.Padding(6), s.Background(s.Hex("#111827")), s.TextColor(videoInk), s.SingleLine(true), s.FontSize(12))
 		ui.OnCleanup(ui.Current().After(2*time.Second, func() { t.status.Set("") }))
+	})
+}
+
+func (a *app) videoEnhancement(media *ui.Signal[string]) {
+	ui.Dynamic(func() {
+		media.Get()
+		t := a.task()
+		label := ui.NewSignal("动画线条增强")
+		ui.Button(label).Style(touchStyle).Disabled(t.busy).OnClick(func() {
+			t.busy.Set(true)
+			ctx, cancel := context.WithTimeout(t.ctx, 3*time.Second)
+			a.runRequest(ctx, cancel, func(ctx context.Context, _ *apiClient) func() {
+				level := -1
+				request := func(n int) bool {
+					return mygo.Native(moonAndroidPlugin).Call(ctx, "enhanceVideo", map[string]int{"strength": n}, &level) == nil && level >= 0 && level <= 2
+				}
+				ok := request(-1) && request((level+1)%3)
+				return func() {
+					t.busy.Set(false)
+					if !ok {
+						t.status.Set("需 Android 13 及以上且视频已就绪")
+						return
+					}
+					t.status.Set("")
+					label.Set("动画线条增强 · " + []string{"关", "柔和", "清晰"}[level])
+				}
+			})
+		})
+		t.feedback()
 	})
 }

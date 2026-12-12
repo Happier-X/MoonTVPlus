@@ -36,6 +36,10 @@ final class MoonMediaTracks {
         return players.get(0);
     }
 
+    static View activeVideo(View decor) {
+        return current(decor);
+    }
+
     static int videoAspect(View decor) {
         MediaPlayer player = current(decor).getPlayer();
         int w = player.getVideoWidth(), h = player.getVideoHeight();

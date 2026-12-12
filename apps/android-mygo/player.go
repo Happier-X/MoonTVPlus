@@ -187,7 +187,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		ui.Watch(func() bool {
 			return scrubbing.Get() || !wantPlay.Get() || (chrome.picking != nil && chrome.picking.Get())
 		}, func(blocked, wasBlocked bool) {
-			if blocked {
+			// End-of-stream also clears wantPlay. Keep the prepared player
+			// until the queued automatic episode selection can take ownership.
+			if blocked && !(prefs.AutoNext && state.Peek().Ended) {
 				chrome.buffer.drop()
 			}
 			if blocked || wasBlocked {
