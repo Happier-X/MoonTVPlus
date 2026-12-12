@@ -217,7 +217,13 @@ func (a *app) signedInRoutes() {
 		case runtime.GOOS == "android" && r.Match("/scan-login"):
 			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("扫码授权", a.scanLogin) })
 		case runtime.GOOS == "android" && r.Match("/security"):
-			a.subpage("账号安全", a.securityPage)
+			a.subpage("账号安全", func() { a.securityPage("") })
+		case runtime.GOOS == "android" && r.Match("/admin/users"):
+			a.subpage("用户管理", a.manageUsers)
+		case runtime.GOOS == "android" && r.Match("/admin/devices") && a.mobileConfig.Peek().canAdmin():
+			a.subpage("用户设备", func() { a.securityPage(r.Query("username")) })
+		case runtime.GOOS == "android" && r.Match("/downloads"):
+			a.subpage("离线任务", a.downloadList)
 		case r.Match("/account"):
 			r.Title("我的")
 			a.subpage("我的", a.accountPage)
@@ -249,6 +255,10 @@ func (a *app) signedInRoutes() {
 		case r.Match("/direct"):
 			r.Title("直链播放")
 			a.subpage("直链播放", a.directPage)
+		case runtime.GOOS == "android" && r.Match("/web-live"):
+			a.mobileBrowseShell("网络直播", a.webLive)
+		case runtime.GOOS == "android" && r.Match("/web-live/watch"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("网络直播", func() { a.webStream(r.Query("platform"), r.Query("roomId")) }) })
 		case r.Match("/live"):
 			r.Title("电视直播")
 			if runtime.GOOS == "android" {
@@ -258,7 +268,13 @@ func (a *app) signedInRoutes() {
 			}
 		case r.Match("/live/channels"):
 			r.Title("频道")
-			a.subpage("频道列表", func() { a.livePage(r.Query("source")) })
+			a.subpage("频道列表", func() {
+				if runtime.GOOS == "android" {
+					a.androidPlaybackWhileVisible(r.Path(), func() { a.livePage(r.Query("source")) })
+				} else {
+					a.livePage(r.Query("source"))
+				}
+			})
 		default:
 			ui.Text("页面不存在").Style(mutedStyle)
 		}
@@ -680,6 +696,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			}
 			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 				a.commentButton(detail, index, chrome.comments)
+				a.downloadButton(detail, index)
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
 					a.skipPanel(detail, prefs)
 				}

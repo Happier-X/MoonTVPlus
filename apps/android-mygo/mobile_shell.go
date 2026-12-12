@@ -40,6 +40,9 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 				if c.CanWatchLive {
 					a.browseTabStyled("电视直播", "/live", "M3 5h18v14H3z M10 9l5 3-5 3z", cell)
 				}
+				if c.CanWatchWebLive {
+					a.browseTabStyled("网络直播", "/web-live", "M2 12h20 M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20 M12 2q-9 10 0 20 9-10 0-20", cell)
+				}
 				if c.AdvancedRecommendationEnabled {
 					a.browseTabStyled("高级推荐", "/advanced", "M12 3l2.8 5.7 6.2 .9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z", cell)
 				}
@@ -79,6 +82,12 @@ func (a *app) mobileExtras(menu *ui.Signal[bool]) {
 				a.router.Push(path)
 			})
 		}
+		if c.canAdmin() {
+			link("用户管理", "/admin/users")
+		}
+		if c.downloads() {
+			link("离线任务", "/downloads")
+		}
 		if menu != nil {
 			link("短剧", "/shorts")
 			link("直链播放", "/direct")
@@ -94,6 +103,9 @@ func (a *app) mobileExtras(menu *ui.Signal[bool]) {
 		}
 		if c.AdvancedRecommendationEnabled {
 			link("高级推荐", "/advanced")
+		}
+		if c.CanWatchWebLive {
+			link("网络直播", "/web-live")
 		}
 	})
 }

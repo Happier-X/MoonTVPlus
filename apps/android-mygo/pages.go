@@ -699,6 +699,7 @@ func (a *app) livePage(source string) {
 			stop := func() { selected.Set(liveItem{}) }
 			if runtime.GOOS == "android" {
 				ui.Shortcut(0, ui.KeyBack, stop)
+				ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Button("返回频道列表").Style(touchStyle).OnClick(stop); a.epg(source, channel.TVGID) })
 			} else {
 				ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 					ui.Button("返回频道列表").Style(touchStyle).OnClick(stop)
@@ -716,6 +717,20 @@ func (a *app) livePage(source string) {
 						listPage(a, func(ctx context.Context, client *apiClient) ([]liveItem, error) {
 							return client.liveItems(ctx, source)
 						}, func() { reload.Set(reload.Get() + 1) }, func(items []liveItem) {
+							group := ui.NewSignal("全部分组")
+							if source != "" && runtime.GOOS == "android" {
+								groups := []string{"全部分组"}
+								seen := map[string]bool{"": true}
+								for _, v := range items {
+									if !seen[v.Group] {
+										seen[v.Group] = true
+										groups = append(groups, v.Group)
+									}
+								}
+								if len(groups) > 1 {
+									ui.Select(group, groups).Label("频道分组").Style(touchStyle)
+								}
+							}
 							ui.Dynamic(func() {
 								query := strings.ToLower(strings.TrimSpace(filter.Get()))
 								count := 0
@@ -724,7 +739,7 @@ func (a *app) livePage(source string) {
 										ui.Button(item.Name).Style(touchStyle, s.Width(s.Fill), s.Justify(s.Start)).OnClick(func() {
 											a.router.Push("/live/channels?source=" + url.QueryEscape(item.Key))
 										})
-									} else if item.URL != "" && strings.Contains(strings.ToLower(item.Name+" "+item.Group), query) {
+									} else if item.URL != "" && (group.Get() == "全部分组" || item.Group == group.Get()) && strings.Contains(strings.ToLower(item.Name+" "+item.Group), query) {
 										count++
 										ui.Button(strings.TrimSpace(item.Name+"  "+item.Group)).
 											Style(touchStyle, s.Width(s.Fill), s.Justify(s.Start)).OnClick(func() { selected.Set(item) })

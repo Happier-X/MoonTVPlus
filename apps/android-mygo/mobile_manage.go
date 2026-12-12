@@ -1,0 +1,143 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+func (c androidHomeConfig) canAdmin() bool {
+	return c.ManageUsersRole == "owner" || c.ManageUsersRole == "admin"
+}
+func (c androidHomeConfig) downloads() bool {
+	return c.CanManageOfflineDownload && c.EnableOfflineDownload && c.canAdmin()
+}
+func (a *app) manageUsers() {
+	cfg := a.mobileConfig.Peek()
+	if !cfg.canAdmin() {
+		ui.Text("没有管理权限")
+		return
+	}
+	type user struct {
+		Username, Role string
+		Banned         bool
+	}
+	type pageData struct {
+		Users             []user
+		Total, TotalPages int
+	}
+	draft, search, page, reload := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(1), ui.NewSignal(0)
+	submit := func() { page.Set(1); search.Set(strings.TrimSpace(draft.Peek())) }
+	ui.Column().Style(pageStyle).Children(func() {
+		ui.Row().Style(rowStyle).Children(func() {
+			ui.TextInput(draft).Placeholder("用户名").OnSubmit(submit).Style(equalCellStyle, s.MinHeight(44))
+			ui.Button("搜索").Style(touchStyle).OnClick(submit)
+		})
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Dynamic(func() {
+					n := page.Get()
+					reload.Get()
+					path := "/api/admin/users?" + url.Values{"page": {strconv.Itoa(n)}, "limit": {"20"}, "search": {search.Get()}}.Encode()
+					listPage(a, func(ctx context.Context, c *apiClient) ([]pageData, error) {
+						out, err := requestJSON[pageData](ctx, c, path)
+						return []pageData{out}, err
+					}, func() { reload.Set(reload.Peek() + 1) }, func(items []pageData) {
+						data := items[0]
+						ui.Text(fmt.Sprintf("共 %d 位用户", data.Total)).Style(mutedStyle)
+						for _, v := range data.Users {
+							ui.Row().Style(sectionStyle, s.Align(s.Center)).Children(func() {
+								label := v.Username + " · " + v.Role
+								if v.Banned {
+									label += " · 已禁用"
+								}
+								ui.Text(label).Style(equalCellStyle)
+								if v.Username != "" && (cfg.ManageUsersRole == "owner" || v.Role == "user" || v.Username == a.username.Peek()) {
+									ui.Button("设备").Style(touchStyle).OnClick(func() { a.router.Push("/admin/devices?username=" + url.QueryEscape(v.Username)) })
+								}
+							})
+						}
+						ui.Row().Style(rowStyle).Children(func() {
+							if n > 1 {
+								ui.Button("上一页").OnClick(func() { page.Set(n - 1) })
+							}
+							if n < data.TotalPages {
+								ui.Button("下一页").OnClick(func() { page.Set(n + 1) })
+							}
+						})
+					})
+				})
+			})
+		})
+	})
+}
+
+const offlinePath = "/api/offline-download"
+
+func (a *app) downloadButton(d *searchResult, index int) {
+	raw := d.Episodes[index]
+	lower := strings.ToLower(raw)
+	if !a.mobileConfig.Peek().downloads() || !isAllowedPlaybackURL(raw) || (!strings.Contains(lower, ".m3u8") && !strings.Contains(lower, "/m3u8/")) {
+		return
+	}
+	t := a.task()
+	confirm := ui.NewSignal(false)
+	title := fmt.Sprintf("%s_第%d集", d.Title, index+1)
+	ui.Button("离线下载").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
+	ui.AlertDialog(confirm, "下载到站点服务器", title, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "创建任务", OnClick: func() {
+		t.send("POST", offlinePath, map[string]any{"source": d.Source, "videoId": d.ID, "episodeIndex": index, "title": title, "m3u8Url": raw,
+			"metadata": map[string]any{"videoTitle": d.Title, "cover": d.Poster, "description": d.Desc, "year": d.Year, "totalEpisodes": len(d.Episodes)}}, "任务已创建", nil)
+	}})
+	t.feedback()
+}
+func (a *app) downloadList() {
+	if !a.mobileConfig.Peek().downloads() {
+		ui.Text("没有下载管理权限")
+		return
+	}
+	type job struct {
+		ID, Title, Status string
+		Progress          float64
+	}
+	t := a.task()
+	reload := ui.NewSignal(0)
+	refresh := func() { reload.Set(reload.Peek() + 1) }
+	ui.Column().Style(pageStyle).Children(func() {
+		ui.Button("刷新任务").Style(touchStyle).Disabled(t.busy).OnClick(refresh)
+		t.feedback()
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Dynamic(func() {
+					reload.Get()
+					listPage(a, func(ctx context.Context, c *apiClient) ([]job, error) {
+						out, err := requestJSON[struct{ Tasks []job }](ctx, c, offlinePath)
+						return out.Tasks, err
+					}, refresh, func(items []job) {
+						for _, v := range items {
+							ui.Column().Style(sectionStyle).Children(func() {
+								ui.Text(v.Title)
+								ui.Text(fmt.Sprintf("%s · %.1f%%", v.Status, v.Progress)).Style(mutedStyle)
+								if v.ID == "" {
+									return
+								}
+								path := offlinePath + "?taskId=" + url.QueryEscape(v.ID)
+								ui.Row().Style(rowStyle).Children(func() {
+									if v.Status == "error" || v.Status == "paused" {
+										ui.Button("重试").Disabled(t.busy).OnClick(func() { t.send("PUT", path+"&action=retry", nil, "已重试", refresh) })
+									}
+									confirm := ui.NewSignal(false)
+									ui.Button("删除任务").Disabled(t.busy).OnClick(func() { confirm.Set(true) })
+									ui.AlertDialog(confirm, "删除服务器任务及文件？", v.Title, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "删除", Destructive: true, OnClick: func() { t.send("DELETE", path, nil, "任务已删除", refresh) }})
+								})
+							})
+						}
+					})
+				})
+			})
+		})
+	})
+}

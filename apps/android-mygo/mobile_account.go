@@ -40,8 +40,11 @@ func (t mobileTask) send(method, path string, body any, success string, done fun
 	ctx, stop := context.WithTimeout(t.ctx, 20*time.Second)
 	t.a.runRequest(ctx, stop, func(ctx context.Context, c *apiClient) func() {
 		data, err := c.do(ctx, method, path, body)
-		var result struct{ OK, Success bool }
-		if err == nil && (json.Unmarshal(data, &result) != nil || (!result.OK && !result.Success)) {
+		var result struct {
+			OK, Success bool
+			Message     string
+		}
+		if err == nil && (json.Unmarshal(data, &result) != nil || (!result.OK && !result.Success && !(strings.HasPrefix(path, offlinePath) && result.Message != ""))) {
 			err = errors.New("站点未确认操作成功")
 		}
 		return func() {
@@ -216,12 +219,20 @@ type accountDevice struct {
 	CreatedAt, LastUsed int64
 }
 
-func (a *app) securityPage() {
+func (a *app) securityPage(target string) {
+	path := "/api/auth/devices"
+	query := ""
+	if target != "" {
+		path = "/api/admin/user-devices"
+		query = "?username=" + url.QueryEscape(target)
+	}
 	t := a.task()
 	reload := ui.NewSignal(0)
 	ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(10)).Children(func() {
-			if a.mobileConfig.Peek().ManageUsersRole != "owner" {
+			if target != "" {
+				ui.Text(target).Style(titleStyle)
+			} else if a.mobileConfig.Peek().ManageUsersRole != "owner" {
 				pw, again := ui.NewSignal(""), ui.NewSignal("")
 				ui.Text("修改密码").Style(titleStyle)
 				ui.Text("修改后其他设备将退出登录").Style(mutedStyle)
@@ -243,7 +254,7 @@ func (a *app) securityPage() {
 			ui.Dynamic(func() {
 				reload.Get()
 				listPage(a, func(ctx context.Context, c *apiClient) ([]accountDevice, error) {
-					out, err := requestJSON[struct{ Devices []accountDevice }](ctx, c, "/api/auth/devices")
+					out, err := requestJSON[struct{ Devices []accountDevice }](ctx, c, path+query)
 					return out.Devices, err
 				}, func() { reload.Set(reload.Peek() + 1) }, func(items []accountDevice) {
 					for _, d := range items {
@@ -267,7 +278,11 @@ func (a *app) securityPage() {
 							confirm := ui.NewSignal(false)
 							ui.Button("撤销登录").Disabled(t.busy).OnClick(func() { confirm.Set(true) })
 							ui.AlertDialog(confirm, "撤销登录", d.DeviceInfo, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "撤销", Destructive: true, OnClick: func() {
-								t.send("DELETE", "/api/auth/devices", map[string]string{"tokenId": d.TokenID}, "已撤销", func() { reload.Set(reload.Peek() + 1) })
+								body := map[string]string{"tokenId": d.TokenID}
+								if target != "" {
+									body["username"] = target
+								}
+								t.send("DELETE", path, body, "已撤销", func() { reload.Set(reload.Peek() + 1) })
 							}})
 						})
 					}

@@ -250,6 +250,7 @@ func (c *apiClient) vodURL(detail *searchResult, index int) string {
 }
 
 type liveItem struct {
+	TVGID string `json:"tvgId"`
 	Key   string `json:"key"`
 	Name  string `json:"name"`
 	Group string `json:"group"`
