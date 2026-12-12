@@ -33,6 +33,7 @@ class MoonAndroidPlugin : MyGoPlugin {
     // One visible official player owns the window override. Never write
     // Settings.System or keep a reference to a destroyed Activity.
     private var bufferKey = 0
+    private var activeRender = java.lang.ref.WeakReference<MoonRender>(null)
     private var levelOwner = -1L
     private var levelDrag = -1L
     private var levelStart = 0f
@@ -332,6 +333,17 @@ class MoonAndroidPlugin : MyGoPlugin {
                 }.getOrDefault(false))
                 return
             }
+            "renderVideo" -> {
+                reply.success(runCatching {
+                    val session = activeRender.get()
+                    if (session == null || session.key != args.optInt("key")) false
+                    else if (args.optString("kind") == "close") {
+                        session.close()
+                        true
+                    } else session.apply(args)
+                }.getOrDefault(false))
+                return
+            }
             "videoBuffer" -> {
                 val key = args.optInt("key")
                 if (key > bufferKey) runCatching {
@@ -339,9 +351,11 @@ class MoonAndroidPlugin : MyGoPlugin {
                     MoonMediaTracks.watchBuffer(activity.window.decorView) { _, percent ->
                         PluginHost.emit("moonandroid", "videoBuffer", JSONObject().put("key", key).put("percent", percent))
                     }
+                    activeRender.get()?.close()
+                    activeRender = java.lang.ref.WeakReference(MoonMediaTracks.bindRenderer(activity.window.decorView, key))
                     bufferKey = key
                 }
-                reply.success(null)
+                reply.success(bufferKey == key)
                 return
             }
             "videoLevel" -> {

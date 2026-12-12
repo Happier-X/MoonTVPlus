@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          expected="f3a7284b43c9d38a2d00a85c222533c980de538a"
+          expected="c149357969b96228433ac13e0a7c63c2a1a0d5b8"
           actual="$(git rev-parse HEAD:apps/client)"
           echo "HEAD=$(git rev-parse HEAD)"
           echo "apps/client tree = ${actual}"

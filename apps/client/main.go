@@ -920,6 +920,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		}
 		chrome.commentStyle = ui.NewSignal(prefs.Comments.normalized())
 		chrome.subtitleDelay = ui.NewSignal(int64(0))
+		if recovery != nil {
+			chrome.render = newPhoneRender(chrome.subtitleDelay)
+		}
 		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
 		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
 		if !detail.short && !client.scope.special(detail.Source) && prefs.autoComments(a.mobileConfig.Peek()) {
@@ -960,8 +963,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
 				a.phoneDownloadButton(*detail, index, false)
 				a.phoneDownloadButton(*detail, index, true)
-				a.projectionTools(chrome.subtitles, chrome.subtitleDelay)
+				a.projectionTools(chrome.subtitles, chrome.subtitleDelay, chrome.render)
 				a.audioButton()
+				chrome.render.controls()
 				a.videoEnhancement(selected)
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
 					a.skipPanel(detail, prefs, chrome.buffer)

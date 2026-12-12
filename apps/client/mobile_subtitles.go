@@ -95,7 +95,7 @@ func subtitleAt(cues []subtitleCue, ms int64) string {
 	return strings.Join(lines, "\n")
 }
 
-func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue], delay *ui.Signal[int64]) {
+func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue], delay *ui.Signal[int64], render *phoneRender) {
 	t := a.task()
 	run := func(method string) {
 		t.busy.Set(true)
@@ -109,6 +109,7 @@ func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue], delay *ui.Signal[i
 			}
 			err := mygo.Native(moonAndroidPlugin).Call(ctx, method, nil, dst)
 			parsed := parseSubtitles(raw)
+			script := advancedScript(raw)
 			return func() {
 				t.busy.Set(false)
 				if err != nil {
@@ -118,19 +119,26 @@ func (a *app) projectionTools(cues *ui.Signal[[]subtitleCue], delay *ui.Signal[i
 				if method != "pickSubtitle" || raw == "" {
 					return
 				}
-				if len(parsed) == 0 {
+				if len(parsed) == 0 && (script == "" || render == nil) {
 					t.status.Set("请选择 2 MB 内的 UTF-8 字幕（SRT / VTT / ASS）")
 					return
 				}
 				delay.Set(0)
+				render.setSubtitle(script)
 				cues.Set(parsed)
 			}
 		})
 	}
 	ui.Button("本地字幕").Style(touchStyle).Disabled(t.busy).OnClick(func() { run("pickSubtitle") })
-	ui.Show(func() bool { return len(cues.Get()) > 0 }, func() {
+	ui.Show(func() bool { return len(cues.Get()) > 0 || render != nil && render.script.Get() != "" }, func() {
+		if render != nil {
+			ui.Text(render.assStatus).Style(mutedStyle)
+			ui.Show(func() bool { return render.script.Get() != "" && len(cues.Get()) > 0 }, func() {
+				ui.Button("改用文字字幕").Style(touchStyle).OnClick(func() { render.setSubtitle("") })
+			})
+		}
 		subtitleTiming(delay)
-		ui.Button("关闭字幕").Style(touchStyle).OnClick(func() { cues.Set(nil) })
+		ui.Button("关闭字幕").Style(touchStyle).OnClick(func() { render.setSubtitle(""); cues.Set(nil) })
 	})
 	ui.Button("系统投屏").Style(touchStyle).Disabled(t.busy).OnClick(func() { run("castSettings") })
 	t.feedback()

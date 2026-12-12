@@ -12,6 +12,7 @@ import (
 )
 
 type androidPlayback struct {
+	render             *phoneRender
 	subtitleDelay      *ui.Signal[int64]
 	quick              int64
 	buffer             *episodeBuffer
@@ -201,7 +202,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			})
 		}
 		if chrome.subtitles != nil {
-			phoneSubtitles(chrome, state)
+			ui.Show(func() bool { return chrome.render == nil || !chrome.render.advanced.Get() }, func() { phoneSubtitles(chrome, state) })
 		}
 		if chrome.comments != nil {
 			if a.store != nil {

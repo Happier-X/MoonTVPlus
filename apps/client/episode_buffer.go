@@ -264,7 +264,8 @@ func (b *episodeBuffer) draw() {
 // Read the platform's own forward buffer without replacing its data source.
 var bufferGeneration int
 
-func watchVideoBuffer() (*ui.Signal[int], func()) {
+func watchVideoBuffer(render *phoneRender) (*ui.Signal[int], func()) {
+	view := ui.Current()
 	bufferGeneration++
 	key := bufferGeneration
 	percent := ui.NewSignal(-1)
@@ -275,12 +276,36 @@ func watchVideoBuffer() (*ui.Signal[int], func()) {
 			percent.Set(min(100, max(0, event.Percent)))
 		}
 	})
-	ui.OnCleanup(func() { stop(); off() })
+	ui.OnCleanup(func() { stop(); off(); render.release(key) })
 	return percent, func() {
 		go func() {
 			request, end := context.WithTimeout(ctx, 2*time.Second)
 			defer end()
-			_ = mygo.Native(moonAndroidPlugin).Call(request, "videoBuffer", map[string]int{"key": key}, nil)
+			// A prepared player can become ready before its 2dp staging view
+			// has been replaced by the visible TextureView.
+			for attempt := 0; attempt < 4; attempt++ {
+				if attempt > 0 {
+					select {
+					case <-request.Done():
+						return
+					case <-time.After(150 * time.Millisecond):
+					}
+				}
+				var ok bool
+				if mygo.Native(moonAndroidPlugin).Call(request, "videoBuffer", map[string]int{"key": key}, &ok) == nil && ok {
+					view.Post(func() {
+						if ctx.Err() == nil {
+							render.bind(key)
+						}
+					})
+					return
+				}
+			}
+			view.Post(func() {
+				if render != nil && ctx.Err() == nil {
+					render.unavailable()
+				}
+			})
 		}()
 	}
 }

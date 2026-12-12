@@ -36,6 +36,11 @@ final class MoonMediaTracks {
         return players.get(0);
     }
 
+    static MoonRender bindRenderer(View decor, int key) {
+        PlayerView active = current(decor);
+        return new MoonRender(key, active, active.getPlayer());
+    }
+
     static View activeVideo(View decor) {
         return current(decor);
     }

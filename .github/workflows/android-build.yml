@@ -98,6 +98,13 @@ jobs:
           "$tools/aapt" dump xmltree "dist/$name" AndroidManifest.xml > "$RUNNER_TEMP/moon-manifest.txt"
           grep -E 'android:supportsPictureInPicture.*0xffffffff' "$RUNNER_TEMP/moon-manifest.txt"
           grep -Fx "native-code: 'arm64-v8a' 'x86_64'" dist/APK-BADGING.txt
+          "$tools/zipalign" -c -P 16 4 "dist/$name"
+          unzip -Z1 "dist/$name" > "$RUNNER_TEMP/moon-apk-entries.txt"
+          for abi in arm64-v8a x86_64; do
+            for lib in libmygoapp.so libass.so libasskt.so libc++_shared.so; do
+              grep -Fx "lib/$abi/$lib" "$RUNNER_TEMP/moon-apk-entries.txt"
+            done
+          done
           if grep -q '^application-debuggable' dist/APK-BADGING.txt; then exit 1; fi
           "$tools/apksigner" verify --verbose --print-certs "dist/$name" | tee dist/APK-SIGNATURE.txt
           grep -Fx 'Signer #1 certificate SHA-256 digest: 31cd64c73b826f4cd7be5f9dcec12f9e331aadb4f94841626430d8010b2e7e8d' dist/APK-SIGNATURE.txt
