@@ -174,6 +174,9 @@ func (a *app) loginMethods() {
 		if cfg == nil {
 			return
 		}
+		if cfg.EnableOIDCLogin || cfg.LoginRequireTurnstile || cfg.EnableRegistration && cfg.RegistrationRequireTurnstile {
+			a.siteLoginMethods(cfg.EnableRegistration && cfg.RegistrationRequireTurnstile)
+		}
 		if cfg.LoginRequireTurnstile {
 			ui.Text("本站密码登录需要网页人机验证").Style(mutedStyle)
 		}

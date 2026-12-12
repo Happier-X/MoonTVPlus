@@ -112,6 +112,9 @@ func (a *app) androidWatchDetails(detail *searchResult, index int, choice androi
 						ui.Text("简介").Role(ui.RoleHeading).Level(3).Style(s.FontWeight(s.Bold))
 						ui.Text(desc).Style(mutedStyle)
 					}
+					if detail.DoubanID > 0 {
+						a.doubanInfo(fmt.Sprint(detail.DoubanID))
+					}
 				})
 			})
 		})

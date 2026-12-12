@@ -26,8 +26,9 @@ func (a *app) manageUsers() {
 		return
 	}
 	type user struct {
-		Username, Role string
-		Banned         bool
+		Username, Role    string
+		Tags, EnabledApis []string
+		Banned            bool
 	}
 	type pageData struct {
 		Users             []user
@@ -40,6 +41,7 @@ func (a *app) manageUsers() {
 		ui.Row().Style(rowStyle).Children(func() {
 			ui.TextInput(draft).Placeholder("用户名").OnSubmit(submit).Style(equalCellStyle, s.MinHeight(44))
 			ui.Button("搜索").Style(touchStyle).OnClick(submit)
+			ui.Button("站点与组").Style(touchStyle).OnClick(func() { a.router.Push("/admin/site") })
 		})
 		t.feedback()
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
@@ -66,6 +68,9 @@ func (a *app) manageUsers() {
 										ui.Button("设备").Style(touchStyle).OnClick(func() { a.router.Push("/admin/devices?username=" + url.QueryEscape(v.Username)) })
 									}
 								})
+								if canAssign(cfg.ManageUsersRole, a.username.Peek(), v.Role, v.Username) {
+									a.userAccess(v.Username, v.Tags, v.EnabledApis, func() { reload.Set(reload.Peek() + 1) })
+								}
 								actions := userActions(cfg.ManageUsersRole, a.username.Peek(), v.Role, v.Username, v.Banned)
 								if len(actions) > 0 {
 									ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {

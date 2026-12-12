@@ -212,6 +212,11 @@ func (a *app) signedInRoutes() {
 			err := scope.load(ctx, c)
 			return func() {
 				if err != nil {
+					if errors.Is(err, errSiteWarning) {
+						a.notice.Set(errSiteWarning.Error())
+						a.signedIn.Set(false)
+						return
+					}
 					a.specialCount.Set(-1)
 					return
 				}
@@ -259,6 +264,8 @@ func (a *app) signedInRoutes() {
 			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("通知中心", a.notificationPage) })
 		case runtime.GOOS == "android" && r.Match("/security"):
 			a.subpage("账号安全", func() { a.securityPage("") })
+		case runtime.GOOS == "android" && r.Match("/admin/site") && a.mobileConfig.Peek().canAdmin():
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("站点与用户组", a.adminSite) })
 		case runtime.GOOS == "android" && r.Match("/admin/users"):
 			a.subpage("用户管理", a.manageUsers)
 		case runtime.GOOS == "android" && r.Match("/admin/devices") && a.mobileConfig.Peek().canAdmin():
@@ -374,6 +381,12 @@ func (a *app) accountPage() {
 				})
 				if runtime.GOOS == "android" {
 					a.loginMethods()
+					ui.Show(func() bool { return a.notice.Get() == errSiteWarning.Error() }, func() {
+						ui.Column().Style(sectionStyle).Children(func() {
+							ui.Text("安全合规配置警告").Style(titleStyle, dangerStyle)
+							ui.Text("当前站点没有访问控制。请先配置站点密码，并限制未授权访问。")
+						})
+					})
 				}
 			})
 
@@ -1051,6 +1064,8 @@ func humanError(err error) string {
 		return ""
 	}
 	switch {
+	case errors.Is(err, errSiteWarning):
+		return errSiteWarning.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		return "站点响应超时，请检查站点地址与网络"
 	case errors.Is(err, errSessionExpired):

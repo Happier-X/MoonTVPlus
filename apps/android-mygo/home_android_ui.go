@@ -125,6 +125,7 @@ func (a *app) androidHomePreferences(status *ui.Signal[string]) {
 }
 
 type androidHomeConfig struct {
+	EnableComments                                                                                   bool
 	SiteName, TMDBImageBaseURL                                                                       string
 	CanWatchLive, AdvancedRecommendationEnabled                                                      bool
 	EnableSourceSearch                                                                               *bool

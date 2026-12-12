@@ -109,6 +109,24 @@ class MoonAndroidPlugin : MyGoPlugin {
         val activity = PluginHost.activity as? ComponentActivity
             ?: return reply.failure(PluginFailure("NoActivity", "No activity"))
         val intent = when (method) {
+            "siteLogin" -> {
+                val base = Uri.parse(args.optString("base"))
+                if (base.scheme != "https" || base.host.isNullOrEmpty() || base.userInfo != null ||
+                    !base.path.isNullOrEmpty() || base.query != null || base.fragment != null) {
+                    return reply.failure(PluginFailure("Invalid", "Invalid login origin"))
+                }
+                val path = args.optString("path")
+                if (path !in setOf("register", "login", "qr-login")) {
+                    return reply.failure(PluginFailure("Invalid", "Invalid login path"))
+                }
+                val target = base.buildUpon().appendPath(path)
+                if (path == "qr-login") {
+                    val token = args.optString("token")
+                    if (token.isBlank()) return reply.failure(PluginFailure("Invalid", "Missing session"))
+                    target.appendQueryParameter("token", token)
+                }
+                Intent(Intent.ACTION_VIEW, target.build()).addCategory(Intent.CATEGORY_BROWSABLE)
+            }
             "openLive" -> {
                 val url = Uri.parse(args.optString("url"))
                 if (url.scheme != "https" || url.host.isNullOrEmpty() || url.userInfo != null) {
@@ -155,7 +173,7 @@ class MoonAndroidPlugin : MyGoPlugin {
                 return
             }
             "pickSubtitle" -> return pickSubtitle(reply)
-            "castSettings", "telegram", "telegramBind", "openLive" -> return launchAction(method, args, reply)
+            "castSettings", "telegram", "telegramBind", "openLive", "siteLogin" -> return launchAction(method, args, reply)
             "navigateUp" -> return navigateUp(reply)
             "fullscreen" -> setFullscreen(args.optBoolean("enabled"))
             else -> return reply.failure(PluginFailure("NoMethod", method))

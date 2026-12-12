@@ -167,6 +167,8 @@ func newAPIClient(base, token string) *apiClient {
 	}
 }
 
+var errSiteWarning = errors.New("站点未配置访问控制，请联系管理员设置 PASSWORD 后重试")
+
 // Keep redirects on the configured host and prevent HTTPS downgrades.
 func newHTTPSClient() *http.Client {
 	return &http.Client{
@@ -177,6 +179,9 @@ func newHTTPSClient() *http.Client {
 			}
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return errors.New("站点重定向到了其他域名")
+			}
+			if req.URL.Path == "/warning" {
+				return errSiteWarning
 			}
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")
@@ -222,6 +227,14 @@ func (c *apiClient) login(ctx context.Context, username, password string) (login
 	var out loginResult
 	if err := json.Unmarshal(data, &out); err != nil {
 		return loginResult{}, fmt.Errorf("登录响应格式无效：%w", err)
+	}
+	if out.OK && out.Token == "" {
+		resp, err := c.open(ctx, "GET", "/", "text/html", nil)
+		if err == nil {
+			resp.Body.Close()
+		} else if errors.Is(err, errSiteWarning) {
+			return loginResult{}, errSiteWarning
+		}
 	}
 	return out, nil
 }
