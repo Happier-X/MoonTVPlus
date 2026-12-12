@@ -9,6 +9,8 @@ import (
 )
 
 type androidPlayback struct {
+	commentStyle       *ui.Signal[commentOptions]
+	swipe              func(ui.Touch)
 	subtitles          *ui.Signal[[]subtitleCue]
 	publish            func(time.Duration, bool, float64)
 	follow             *ui.Signal[roomVideo]
@@ -160,9 +162,10 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			})
 		}
 		if chrome.comments != nil {
-			ui.Show(func() bool { return len(chrome.comments.Get()) > 0 }, func() {
-				ui.Text(func() string { return commentsAt(chrome.comments.Get(), int(state.Get().Position/time.Second)) }).Style(s.Position(s.Absolute), s.Top(50), s.Left(10), s.Right(10), s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(videoInk), s.Background(s.RGBA(0, 0, 0, .32)), s.TextAlign(s.Center))
-			})
+			renderComments(state, chrome, rate)
+		}
+		if chrome.swipe != nil {
+			frame.OnTouch(chrome.swipe)
 		}
 		ui.ButtonBase().Style(videoOverlay).Label(func() string {
 			if visible.Get() {

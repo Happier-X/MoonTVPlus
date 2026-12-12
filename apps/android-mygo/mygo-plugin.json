@@ -2,7 +2,7 @@
   "mobile": {
     "id": "moonandroid",
     "android": {
-      "sources": ["MoonAndroidPlugin.kt", "MoonUpdate.kt"],
+      "sources": ["MoonAndroidPlugin.kt", "MoonUpdate.kt", "MoonMediaTracks.java"],
       "class": "MoonAndroidPlugin"
     }
   }

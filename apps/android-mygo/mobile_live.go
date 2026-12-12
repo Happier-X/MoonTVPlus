@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -87,11 +89,33 @@ func (a *app) webStream(platform, id string) {
 				default:
 					title := firstNonempty(v.Title, v.Name, id)
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Text(title).Style(titleStyle); ui.Text(v.Name).Style(mutedStyle) })
-					if strings.Contains(v.URL, "proxy.flv") || !isAllowedPlaybackURL(v.OriginalURL) {
+					flv := strings.Contains(v.URL, "proxy.flv")
+					if flv || !isAllowedPlaybackURL(v.OriginalURL) {
 						ui.Text("该房间仅提供 FLV 或不兼容的直播地址，当前系统播放器无法播放。").Style(mutedStyle)
 					} else {
 						// MediaPlayer cannot send the session cookie to the site's stream proxy.
 						a.playVideo(v.OriginalURL, true, title)
+					}
+					if shareableStream(a.api.base, v.OriginalURL) {
+						ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+							t := a.task()
+							confirm := ui.NewSignal(false)
+							ui.Button("用其他播放器打开").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
+							ui.AlertDialog(confirm, "打开直播", "所选应用将获得临时直播地址。请选择可信的播放器。", ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "选择播放器", OnClick: func() {
+								t.busy.Set(true)
+								ctx, cancel := context.WithTimeout(t.ctx, 8*time.Second)
+								a.runRequest(ctx, cancel, func(ctx context.Context, _ *apiClient) func() {
+									err := mygo.Native(moonAndroidPlugin).Call(ctx, "openLive", map[string]any{"url": v.OriginalURL, "flv": flv}, nil)
+									return func() {
+										t.busy.Set(false)
+										if err != nil {
+											t.status.Set("无法打开系统播放器选择器")
+										}
+									}
+								})
+							}})
+							t.feedback()
+						})
 					}
 				}
 				ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
@@ -125,4 +149,19 @@ func (a *app) epg(source, id string) {
 			})
 		})
 	})
+}
+
+func shareableStream(site, raw string) bool {
+	u, err := url.Parse(raw)
+	base, e := url.Parse(site)
+	if err != nil || e != nil || base.Hostname() == "" || u.Scheme != "https" || !isAllowedPlaybackURL(raw) || u.Fragment != "" || strings.Contains(raw, "\\") || strings.EqualFold(u.Hostname(), base.Hostname()) || privateHost(u.Hostname()) || !strings.Contains(u.Hostname(), ".") {
+		return false
+	}
+	for k := range u.Query() {
+		switch strings.ToLower(k) {
+		case "auth", "cookie", "authorization":
+			return false
+		}
+	}
+	return true
 }

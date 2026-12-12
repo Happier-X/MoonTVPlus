@@ -38,6 +38,40 @@ func (a *app) resumeShort(source, id string) {
 		}
 	})
 }
+func shortSwipe(index, count int, choose func(int)) func(ui.Touch) {
+	var id uint64
+	var active, blocked bool
+	return func(t ui.Touch) {
+		switch t.Phase {
+		case ui.TouchBegan:
+			if active {
+				blocked = true
+				return
+			}
+			active = true
+			blocked = false
+			id = t.ID
+		case ui.TouchCanceled:
+			if t.ID == id {
+				active = false
+			}
+		case ui.TouchEnded:
+			if !active || t.ID != id {
+				return
+			}
+			active = false
+			dx, dy := t.X-t.StartX, t.Y-t.StartY
+			if blocked || dy*dy < 72*72 || dy*dy < 4*dx*dx {
+				return
+			}
+			if dy < 0 && index+1 < count {
+				choose(index + 1)
+			} else if dy > 0 && index > 0 {
+				choose(index - 1)
+			}
+		}
+	}
+}
 
 func (a *app) shortControls(d *searchResult, index int, choice androidWatchChoices, pick func(bool), tools func()) {
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {

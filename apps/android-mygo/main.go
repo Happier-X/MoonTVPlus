@@ -704,6 +704,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			chrome.nextEpisode = func() { selectEpisode(index + 1) }
 		}
 		chrome.short = detail.short
+		if detail.short {
+			chrome.swipe = shortSwipe(index, len(detail.Episodes), selectEpisode)
+		}
+		chrome.commentStyle = ui.NewSignal(prefs.Comments.normalized())
 		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
 		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
 		selected := ui.NewSignal(media)
@@ -727,8 +731,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			}
 			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 				a.commentButton(detail, index, chrome.comments)
+				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
 				a.downloadButton(detail, index)
 				a.projectionTools(chrome.subtitles)
+				a.audioButton()
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
 					a.skipPanel(detail, prefs)
 				}

@@ -143,7 +143,10 @@ func (c *apiClient) comments(ctx context.Context, title string, index int) ([]ti
 	if json.Unmarshal(data, &matches) != nil || len(matches.Matches) == 0 || matches.Matches[0].EpisodeID <= 0 {
 		return nil, errors.New("没有匹配的弹幕")
 	}
-	out, err := requestJSON[struct{ Comments []struct{ P, M string } }](ctx, c, "/api/danmaku/comment?episodeId="+strconv.Itoa(matches.Matches[0].EpisodeID))
+	return c.episodeComments(ctx, matches.Matches[0].EpisodeID)
+}
+func (c *apiClient) episodeComments(ctx context.Context, id int) ([]timedComment, error) {
+	out, err := requestJSON[struct{ Comments []struct{ P, M string } }](ctx, c, "/api/danmaku/comment?episodeId="+strconv.Itoa(id))
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +159,9 @@ func (c *apiClient) comments(ctx context.Context, title string, index int) ([]ti
 		}
 	}
 	slices.SortStableFunc(items, func(a, b timedComment) int { return a.Second - b.Second })
+	if rules, err := requestJSON[struct{ Rules []commentRule }](ctx, c, "/api/danmaku-filter"); err == nil {
+		items = filterComments(items, rules.Rules)
+	}
 	if len(items) == 0 {
 		return nil, errors.New("当前分集暂无弹幕")
 	}
