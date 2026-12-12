@@ -140,7 +140,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		if runtime.GOOS == "android" {
 			if chrome.recovery != nil {
 				a.win.Update(func() {
-					chrome.recovery.fail("内嵌播放不可用", mygo.App.IsActive() &&
+					chrome.recovery.fail("内嵌播放不可用", a.playbackActive() &&
 						(chrome.picking == nil || !chrome.picking.Peek()))
 				})
 			}
@@ -160,7 +160,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	progress := ui.NewSignal(0.0)
 	wantPlay := ui.NewSignal(true)
 	scrubbing := ui.NewSignal(false)
-	active := mygo.App.IsActive()
+	active := a.playbackActive()
 	closed := false
 	var last videoState
 	var seekTimer *time.Timer
@@ -187,6 +187,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		ui.Watch(func() bool {
 			return scrubbing.Get() || !wantPlay.Get() || (chrome.picking != nil && chrome.picking.Get())
 		}, func(blocked, wasBlocked bool) {
+			if blocked {
+				chrome.buffer.drop()
+			}
 			if blocked || wasBlocked {
 				interrupt()
 			}
@@ -212,7 +215,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	// 缓冲与等待就绪期间同样算作要播；暂停、播完、失败、后台和离页都归还。
 	screenOwner := a.screen.claim()
 	keepAwake := func() {
-		if active && mygo.App.IsActive() && wantPlay.Get() && !state.Get().Ended &&
+		if !a.pipVisible() && active && mygo.App.IsActive() && wantPlay.Get() && !state.Get().Ended &&
 			problem.Get() == "" && (chrome.picking == nil || !chrome.picking.Get()) {
 			a.screen.hold(screenOwner, screenAwakeReason)
 			return
@@ -244,8 +247,26 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			player.SetRate(playbackRates[rate.Peek()])
 		}
 	}
+	if a.pip != nil {
+		ui.Watch(a.pip.shown.Get, func(on, _ bool) {
+			if closed {
+				return
+			}
+			active = a.playbackActive()
+			chrome.buffer.drop()
+			if !on && a.pip.stopped {
+				wantPlay.Set(false)
+			}
+			if !active {
+				interrupt()
+				checkpoint()
+			}
+			applyPlay()
+			keepAwake()
+		})
+	}
 	offInactive := mygo.App.OnDidResignActive(func() {
-		active = false
+		active = a.inPip()
 		interrupt()
 		chrome.buffer.drop()
 		if cancelMotion != nil {
@@ -265,7 +286,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		player.Seek(to)
 	}
 	eligible := func() bool {
-		return active && mygo.App.IsActive() && wantPlay.Peek() && !state.Peek().Ended &&
+		return active && a.playbackActive() && wantPlay.Peek() && !state.Peek().Ended &&
 			!scrubbing.Peek() && (chrome.picking == nil || !chrome.picking.Peek())
 	}
 	fail := func(reason string) {
@@ -465,7 +486,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			Checkpoint: seekComplete || current.Ended,
 		}
 		save(last)
-		if chrome.buffer != nil && active && !closed && !current.Ended && wantPlay.Peek() && !scrubbing.Peek() && chrome.buffered != nil {
+		if chrome.buffer != nil && active && !a.inPip() && !closed && !current.Ended && wantPlay.Peek() && !scrubbing.Peek() && (chrome.picking == nil || !chrome.picking.Peek()) && chrome.buffered != nil {
 			chrome.buffer.tick(a, current, chrome.buffered.Peek())
 		}
 		if chrome.publish != nil {

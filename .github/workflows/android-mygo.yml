@@ -70,7 +70,10 @@ jobs:
           : "${MYGO_ANDROID_KEYSTORE_PASSWORD:?Android release keystore password is required}"
           umask 077
           keystore=$(mktemp "$RUNNER_TEMP/mygo-release.XXXXXX.jks")
-          trap 'rm -f -- "$keystore"; git restore -- mygo.json' EXIT
+          export GRADLE_USER_HOME="$RUNNER_TEMP/moon-mygo-gradle"
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp android-transport.init.gradle "$GRADLE_USER_HOME/init.d/moon.gradle"
+          trap 'rm -f -- "$keystore" "$GRADLE_USER_HOME/init.d/moon.gradle"; git restore -- mygo.json' EXIT
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset ANDROID_KEYSTORE_BASE64
           jq --arg keystore "$keystore" --arg alias "$ANDROID_KEY_ALIAS" \
@@ -92,6 +95,8 @@ jobs:
           cp -- "$apk" "dist/$name"
           "$tools/aapt" dump badging "dist/$name" > dist/APK-BADGING.txt
           grep -F "package: name='com.moontvplus.phone' versionCode='$version_code' versionName='$version'" dist/APK-BADGING.txt
+          "$tools/aapt" dump xmltree "dist/$name" AndroidManifest.xml > "$RUNNER_TEMP/moon-manifest.txt"
+          grep -E 'android:supportsPictureInPicture.*0xffffffff' "$RUNNER_TEMP/moon-manifest.txt"
           grep -Fx "native-code: 'arm64-v8a' 'x86_64'" dist/APK-BADGING.txt
           if grep -q '^application-debuggable' dist/APK-BADGING.txt; then exit 1; fi
           "$tools/apksigner" verify --verbose --print-certs "dist/$name" | tee dist/APK-SIGNATURE.txt

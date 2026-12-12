@@ -3,3 +3,16 @@ if (System.getenv('ORG_GRADLE_PROJECT_mygoApplicationId') == 'com.moontvplus.myg
         System.getenv('MOONTV_GRADLE_OFFLINE') == '1') {
     gradle.startParameter.offline = true
 }
+
+// MyGo beta.8 writes a fresh manifest to the build directory before invoking
+// Gradle. Modify only our generated Activity, never the SDK or Gradle cache.
+def appId = System.getenv('ORG_GRADLE_PROJECT_mygoApplicationId')
+def generatedManifest = System.getenv('ORG_GRADLE_PROJECT_mygoManifest')
+if (generatedManifest && appId in ['com.moontvplus.phone', 'com.moontvplus.mygo.preview']) {
+    def manifest = new File(generatedManifest)
+    def xml = manifest.getText('UTF-8')
+    def host = 'android:name="dev.mygo.MyGoActivity"'
+    def pip = 'android:supportsPictureInPicture="true"'
+    if (xml.count(host) != 1) throw new GradleException('Unexpected MyGo activity manifest')
+    if (!xml.contains(pip)) manifest.setText(xml.replace(host, host + ' ' + pip), 'UTF-8')
+}

@@ -398,7 +398,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		disableAuto: a.store.loadSettings().DisableAutoSource,
 		loadSkip:    a.mobileConfig != nil && a.mobileConfig.Peek().StorageType != "" && a.mobileConfig.Peek().StorageType != "localstorage",
 		visible:     func() bool { return a.api == client && a.router.Location() == location },
-		active:      mygo.App.IsActive, post: a.win.Update,
+		active:      a.playbackActive, post: a.win.Update,
 		show:         func(v androidPlayAttempt) { view.Set(v) },
 		notify:       func(s string) { notice.Set(s) },
 		takePrepared: a.takePrepared,
@@ -445,7 +445,10 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 			}
 		})
 	}
-	ui.OnCleanup(mygo.App.OnDidResignActive(func() {
+	suspend := func() {
+		if a.inPip() {
+			return
+		}
 		if cancelManual != nil {
 			cancelManual()
 			manualSearching.Set(false)
@@ -455,8 +458,16 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		if !current.failed && current.detail == nil {
 			r.finish("已暂停加载，返回后可重试。")
 		}
-	}))
-	ui.Show(func() bool { return notice.Get() != "" }, func() {
+	}
+	ui.OnCleanup(mygo.App.OnDidResignActive(suspend))
+	if a.pip != nil {
+		ui.Watch(a.pip.shown.Get, func(on, _ bool) {
+			if !on && !mygo.App.IsActive() {
+				suspend()
+			}
+		})
+	}
+	ui.Show(func() bool { return notice.Get() != "" && !a.pipVisible() }, func() {
 		ui.Row().Style(rowStyle, s.Padding(4, 12)).Children(func() {
 			ui.Text(notice).Style(mutedStyle, s.Grow(1))
 			ui.Button("停止自动换源").Style(touchStyle).OnClick(func() {

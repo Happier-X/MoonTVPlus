@@ -70,6 +70,7 @@ func (a *app) playbackOptions(phone bool) {
 				cache.Set(next)
 			}
 		})
+		ui.Text("短剧共用下集预缓冲开关，当前集缓冲充足才会准备下一集。").Style(mutedStyle)
 		disabled := ui.NewSignal(prefs.DisableAutoSource)
 		ui.Button(func() string {
 			if disabled.Get() {

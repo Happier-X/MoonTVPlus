@@ -1,5 +1,10 @@
 package dev.mygo
 
+import android.app.PictureInPictureParams
+import android.content.pm.PackageManager
+import android.util.Rational
+import androidx.core.app.PictureInPictureModeChangedInfo
+import androidx.core.util.Consumer
 import android.content.pm.ActivityInfo
 import android.content.Intent
 import android.media.AudioManager
@@ -121,6 +126,39 @@ class MoonAndroidPlugin : MyGoPlugin {
         } else {
             activity.window.decorView.systemUiVisibility = if (enabled) 5894 else 0
         }
+    }
+
+    private fun pipAvailable(activity: ComponentActivity): Boolean {
+        return activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    // Keep observing while Go replaces the decoder or advances an episode.
+    private fun enterPip(key: Int): Boolean {
+        val activity = PluginHost.activity as? ComponentActivity ?: return false
+        if (!pipAvailable(activity) || activity.isInPictureInPictureMode ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        val aspect = MoonMediaTracks.videoAspect(activity.window.decorView)
+        val params = PictureInPictureParams.Builder().setAspectRatio(Rational(aspect, 1000)).build()
+        val observer = object : DefaultLifecycleObserver, Consumer<PictureInPictureModeChangedInfo> {
+            var ended = false
+            fun finish(stopped: Boolean) {
+                if (ended) return
+                ended = true
+                activity.removeOnPictureInPictureModeChangedListener(this)
+                activity.lifecycle.removeObserver(this)
+                PluginHost.emit("moonandroid", "pipExit", JSONObject().put("key", key).put("stopped", stopped))
+            }
+            override fun accept(info: PictureInPictureModeChangedInfo) {
+                if (!info.isInPictureInPictureMode) finish(false)
+            }
+            override fun onStop(owner: LifecycleOwner) = finish(true)
+            override fun onDestroy(owner: LifecycleOwner) = finish(true)
+        }
+        activity.addOnPictureInPictureModeChangedListener(observer)
+        activity.lifecycle.addObserver(observer)
+        if (runCatching { activity.enterPictureInPictureMode(params) }.getOrDefault(false)) return true
+        observer.finish(false)
+        return false
     }
 
     private fun saveVideoFrame(reply: PluginReply) {
@@ -314,6 +352,14 @@ class MoonAndroidPlugin : MyGoPlugin {
             }
             "calendarWeekday" -> {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
+                return
+            }
+            "pipAvailable" -> {
+                reply.success(runCatching { pipAvailable(PluginHost.activity as ComponentActivity) }.getOrDefault(false))
+                return
+            }
+            "enterPip" -> {
+                reply.success(runCatching { enterPip(args.getInt("key")) }.getOrDefault(false))
                 return
             }
             "saveVideoFrame" -> return saveVideoFrame(reply)

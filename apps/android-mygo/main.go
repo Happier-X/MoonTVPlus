@@ -46,6 +46,7 @@ type app struct {
 	unread          *ui.Signal[int]
 	inboxRevision   int
 	episodeHistory  *episodeHistory
+	pip             *phonePip
 	loginBackground *ui.Signal[string]
 	categories      *ui.Signal[[]customCategory]
 	specialCount    *ui.Signal[int]
@@ -216,6 +217,7 @@ func (a *app) signedInRoutes() {
 		ui.OnCleanup(func() { a.chats = nil; a.chatKeys = nil })
 		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
 		a.unread = ui.NewSignal(0)
+		a.bindPhonePip()
 		a.episodeHistory = newEpisodeHistory(a.store, a.api.base, a.username.Peek())
 		ui.OnCleanup(func() { a.episodeHistory = nil })
 		ui.Dynamic(func() {
@@ -768,7 +770,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		}
 		return nextVisible(index, len(detail.Episodes), episodes.hidden.Peek())
 	}
-	if runtime.GOOS == "android" && prefs.NextEpisodePreCache && !detail.short && detail.Source != "directplay" && !client.scope.special(detail.Source) && hasPlaybackEpisode(*detail, index+1) {
+	if runtime.GOOS == "android" && prefs.NextEpisodePreCache && detail.Source != "directplay" && !client.scope.special(detail.Source) && hasPlaybackEpisode(*detail, index+1) {
 		chrome.buffer = &episodeBuffer{view: ui.Current(), current: *detail, index: index, client: client, staged: ui.NewSignal[*preparedEpisode](nil)}
 	}
 	if chrome.buffer != nil {
@@ -783,7 +785,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		if target < 0 || target >= len(detail.Episodes) {
 			return
 		}
-		if target == index+1 {
+		if target == index+1 && episodes.resume(target) == 0 {
 			chrome.buffer.handoff(a)
 		}
 		picking.Set(false)

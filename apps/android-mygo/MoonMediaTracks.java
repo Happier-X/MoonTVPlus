@@ -36,6 +36,13 @@ final class MoonMediaTracks {
         return players.get(0);
     }
 
+    static int videoAspect(View decor) {
+        MediaPlayer player = current(decor).getPlayer();
+        int w = player.getVideoWidth(), h = player.getVideoHeight();
+        if (w <= 0 || h <= 0) throw new IllegalStateException("No video size");
+        return Math.max(420, Math.min(2380, (int) (w * 1000L / h)));
+    }
+
     static Bitmap captureFrame(View decor) {
         PlayerView view = current(decor);
         int width = view.getWidth(), height = view.getHeight();

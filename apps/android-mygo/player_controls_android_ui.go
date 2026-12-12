@@ -79,6 +79,9 @@ func (a *app) androidVideoHeader(chrome androidPlayback) {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Dynamic(func() s.Attr {
 			sz := size.Get()
 			pad := float32(0)
+			if a.showPipButton(chrome) {
+				pad += 48
+			}
 			if a.fullscreen.Get() {
 				pad += 48
 			}
@@ -186,6 +189,12 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 		// A clickable sibling adds a pointer cover to the native placement.
 		ui.WebView(view).Style(videoOverlay)
 		chrome.buffer.draw()
+		if a.pip != nil {
+			ui.Show(a.pip.failed, func() {
+				ui.Text("画中画不可用，请检查系统授权").Style(s.Position(s.Absolute), s.Top(50), s.Left(8), s.TextColor(videoInk), s.Background(s.Hex("#111827")))
+				ui.OnCleanup(viewContext.After(3*time.Second, func() { a.pip.failed.Set(false) }))
+			})
+		}
 		if chrome.subtitles != nil {
 			current := ui.NewMemo(func() string { return subtitleAt(chrome.subtitles.Get(), state.Get().Position.Milliseconds()) })
 			ui.Show(func() bool { return current.Get() != "" }, func() {
@@ -201,7 +210,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			}
 			return "显示播放控件"
 		})
-		a.pictureGestures(frame, surface, chrome, live, state, problem, progress, playing.Get, func() bool { return locked.Get() || rateOpen.Get() || scrubbing.Get() }, func() {
+		a.pictureGestures(frame, surface, chrome, live, state, problem, progress, playing.Get, func() bool { return a.pipVisible() || locked.Get() || rateOpen.Get() || scrubbing.Get() }, func() {
 			if visible.Peek() {
 				visible.Set(false)
 			} else {
@@ -213,7 +222,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 				playbackIconButton("解锁画面", playbackIcon("M5 10h14v11H5z M8 10V6a4 4 0 0 1 8 0v4 M12 14v3"), videoInk, func() { locked.Set(false); showControls() })
 			})
 		})
-		ui.Show(func() bool { return visible.Get() && !locked.Get() }, func() {
+		ui.Show(func() bool { return !a.pipVisible() && visible.Get() && !locked.Get() }, func() {
 			ui.Show(func() bool { return problem.Get() != "" }, func() {
 				ui.Box().Style(videoOverlay, s.Background(s.RGBA(0, 0, 0, .75)))
 			})
@@ -221,6 +230,11 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			ui.Show(func() bool { return problem.Get() == "" && state.Get().Ready }, func() {
 				size := viewContext.Size()
 				ui.Row().Style(s.Position(s.Absolute), s.Top(0), s.Right(6), s.Radius(20), s.Background(s.RGBA(0, 0, 0, .65))).Children(func() {
+					ui.Show(func() bool { return a.showPipButton(chrome) }, func() {
+						playbackIconButton("画中画", playbackIcon("M3 5h18v14H3z M11 11h8v6h-8z"), videoInk, func() {
+							a.enterPip()
+						})
+					})
 					ui.Show(func() bool { sz := size.Get(); return sz.Width >= 768 || sz.Width >= sz.Height }, func() { a.frameCaptureButton(capture) })
 					ui.Show(a.fullscreen, func() {
 						playbackIconButton("锁定画面", playbackIcon("M5 10h14v11H5z M8 10V6a4 4 0 0 1 8 0 M12 14v3"), videoInk, func() { locked.Set(true) })

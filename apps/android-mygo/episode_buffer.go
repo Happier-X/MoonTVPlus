@@ -62,7 +62,7 @@ func (p *preparedEpisode) release() {
 }
 func (p *preparedEpisode) matches(client *apiClient, item searchResult, index int) bool {
 	return p != nil && p.client == client && p.index == index && p.detail.Source == item.Source && p.detail.ID == item.ID &&
-		!item.short && !client.scope.special(item.Source) && p.player != nil && p.state.Ready && !p.state.Ended && !p.state.Playing && p.state.Error == "" && p.state.Duration > 0 && time.Now().Before(p.expires)
+		p.detail.short == item.short && !client.scope.special(item.Source) && p.player != nil && p.state.Ready && !p.state.Ended && !p.state.Playing && p.state.Error == "" && p.state.Duration > 0 && time.Now().Before(p.expires)
 }
 func (a *app) takePrepared(item searchResult, index int) *preparedEpisode {
 	p := a.prepared
@@ -142,6 +142,16 @@ func nearEpisodeEnd(position, duration time.Duration) bool {
 	return duration > 0 && position >= duration-duration/10 && position < duration
 }
 
+// A short drama can end before a 90% trigger could prepare anything. Give
+// it at most the last 15s, only after sustained playback and enough buffer.
+func preloadWindow(short bool, position, duration time.Duration, buffered int) bool {
+	if !short {
+		return nearEpisodeEnd(position, duration)
+	}
+	return position >= 3*time.Second && position < duration && position >= duration-duration/3 &&
+		duration-position <= 15*time.Second && buffered >= 95
+}
+
 // Only one non-playing TextureView. A URL alone does not prepare MyGo's
 // MediaPlayer. Keep its Surface attached and hand that exact player over.
 func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
@@ -153,7 +163,7 @@ func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
 	}
 	advancing := cur.Position > b.previous && b.previous > 0
 	b.previous = cur.Position
-	if !cur.Playing || !nearEpisodeEnd(cur.Position, cur.Duration) {
+	if !cur.Playing || !preloadWindow(b.current.short, cur.Position, cur.Duration, buffered) {
 		b.drop()
 		return
 	}
@@ -175,8 +185,17 @@ func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
 		if !wifiForVideo(work) {
 			return
 		}
-		d, err := client.episodeDetails(work, item, index, false)
-		if err != nil || !hasPlaybackEpisode(d, index) || !sameAndroidTitle(item, d) {
+		d := item
+		if !item.short {
+			var err error
+			d, err = client.episodeDetails(work, item, index, false)
+			if err != nil || !sameAndroidTitle(item, d) {
+				return
+			}
+		}
+		// Short episodes reuse the already loaded list, without invoking
+		// a source script or an additional resolver in the background.
+		if !hasPlaybackEpisode(d, index) {
 			return
 		}
 		d.Source, d.ID, d.skip = item.Source, item.ID, item.skip
@@ -185,7 +204,7 @@ func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
 			return
 		}
 		view.Post(func() {
-			if ctx.Err() != nil || a.api != client || !mygo.App.IsActive() {
+			if ctx.Err() != nil || a.api != client || !mygo.App.IsActive() || a.inPip() {
 				return
 			}
 			player, err := newPlatformPlayer(a.win, media)
