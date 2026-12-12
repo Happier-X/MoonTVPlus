@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -17,10 +18,22 @@ func (a *app) roomPage() {
 		return
 	}
 	reload := ui.NewSignal(0)
+	var session roomSession
+	retries := 0
 	ui.Dynamic(func() {
 		reload.Get()
 		ctx, stop := context.WithCancel(context.Background())
 		ui.OnCleanup(stop)
+		window := ui.Current()
+		var cancelTimer func()
+		ui.OnCleanup(func() {
+			if cancelTimer != nil {
+				cancelTimer()
+			}
+		})
+		var sid string
+		var request roomSession
+		members := ui.NewSignalFunc([]roomMember(nil), nil)
 		client := a.api
 		out := make(chan string, 32)
 		status := ui.NewSignal("连接观影室…")
@@ -39,6 +52,9 @@ func (a *app) roomPage() {
 		}
 		refresh := func() { send(roomFrame("room:list", "1")) }
 		leave := func() {
+			session = roomSession{}
+			request = roomSession{}
+			members.Set(nil)
 			room.Set(viewingRoom{})
 			video.Set(roomVideo{})
 			messages.Set(nil)
@@ -48,7 +64,18 @@ func (a *app) roomPage() {
 			refresh()
 		}
 		receive := func(frame string) {
-			if frame == "ready" {
+			if strings.HasPrefix(frame, "ready") {
+				var info struct{ SID string }
+				_ = json.Unmarshal([]byte(frame[5:]), &info)
+				sid = info.SID
+				if session.id != "" {
+					pending = true
+					request = session
+					status.Set("正在重新加入房间…")
+					send(request.join())
+					connected.Set(true)
+					return
+				}
 				connected.Set(true)
 				status.Set("")
 				refresh()
@@ -66,18 +93,39 @@ func (a *app) roomPage() {
 				pending = false
 				var result roomReply
 				if json.Unmarshal(data, &result) != nil || !result.Success || result.Room.ID == "" {
+					request = roomSession{}
+					session = roomSession{}
+					refresh()
 					status.Set(firstNonempty(result.Error, "进入房间失败"))
 					return
 				}
-				if result.Room.RoomType == "screen" {
+				if event == "join" && result.Room.ID != request.id || result.Room.RoomType == "screen" {
+					request = roomSession{}
+					session = roomSession{}
 					send(roomFrame("room:leave", ""))
-					status.Set("暂不支持屏幕共享房间")
+					status.Set("房间不匹配或不支持屏幕共享")
 					return
 				}
-				owner = event == "create"
+				owner = request.accept(event == "create", sid, result)
+				session = request
+				retries = 0
+				if event == "create" {
+					result.Members = []roomMember{{ID: result.Room.OwnerID, Name: request.user, IsOwner: true}}
+				}
+				members.Set(result.Members)
 				status.Set("")
-				room.Set(result.Room)
+				room.Set(result.Room.viewingRoom)
 				video.Set(result.Room.CurrentState)
+			case "room:member-joined":
+				var member roomMember
+				if json.Unmarshal(data, &member) == nil {
+					members.Set(changeMember(members.Peek(), member, false))
+				}
+			case "room:member-left":
+				var id string
+				if json.Unmarshal(data, &id) == nil {
+					members.Set(changeMember(members.Peek(), roomMember{ID: id}, true))
+				}
 			case "room:deleted":
 				leave()
 				status.Set("房间已关闭")
@@ -97,7 +145,7 @@ func (a *app) roomPage() {
 				if json.Unmarshal(data, &v.Time) == nil {
 					video.Set(v)
 				}
-			case "play:play", "play:pause":
+			case "play:play", "play:pause", "play:owner-left":
 				v.Playing = event == "play:play"
 				video.Set(v)
 			case "error":
@@ -118,17 +166,30 @@ func (a *app) roomPage() {
 					connected.Set(false)
 					disconnected.Set(true)
 					status.Set("观影室连接已断开")
+					if session.id != "" && retries < 3 {
+						delay := time.Second << retries
+						retries++
+						status.Set(fmt.Sprintf("连接中断，%d 秒后尝试重连（%d/3）", int(delay.Seconds()), retries))
+						cancelTimer = window.After(delay, func() {
+							if ctx.Err() == nil && client == a.api {
+								reload.Set(reload.Peek() + 1)
+							}
+						})
+					}
 				}
 			})
 		}()
 		ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
 			ui.Show(func() bool { return status.Get() != "" }, func() { ui.Text(status).Style(mutedStyle) })
-			ui.Show(disconnected, func() { ui.Button("重新连接").Style(touchStyle).OnClick(func() { reload.Set(reload.Peek() + 1) }) })
+			ui.Show(disconnected, func() {
+				ui.Button("重新连接").Style(touchStyle).OnClick(func() { retries = 0; reload.Set(reload.Peek() + 1) })
+			})
 			ui.Show(connected, func() {
 				ui.Dynamic(func() {
 					r := room.Get()
 					if r.ID == "" {
 						id, pw, name := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal("")
+						public := ui.NewSignal(false)
 						user := firstNonempty(a.username.Peek(), "访客")
 						enter := func(create bool) {
 							if pending {
@@ -142,15 +203,16 @@ func (a *app) roomPage() {
 								}
 								data["name"] = strings.TrimSpace(name.Peek())
 								data["roomType"] = "sync"
-								data["isPublic"] = false
+								data["isPublic"] = public.Peek()
+								request = roomSession{user: user, password: strings.TrimSpace(pw.Peek())}
 								send(roomFrame("room:create", "2", data))
 							} else {
 								if strings.TrimSpace(id.Peek()) == "" {
 									status.Set("请输入房间号")
 									return
 								}
-								data["roomId"] = strings.TrimSpace(id.Peek())
-								send(roomFrame("room:join", "3", data))
+								request = roomSession{id: strings.TrimSpace(id.Peek()), user: user, password: strings.TrimSpace(pw.Peek())}
+								send(request.join())
 							}
 							pending = true
 							status.Set("等待房间确认…")
@@ -164,8 +226,19 @@ func (a *app) roomPage() {
 								})
 								ui.Row().Style(rowStyle).Children(func() {
 									ui.TextInput(name).Placeholder("房间名称").Style(equalCellStyle, s.MinHeight(44))
-									ui.Button("创建私密房").Style(touchStyle).OnClick(func() { enter(true) })
+									ui.Button(func() string {
+										if public.Get() {
+											return "创建公开房"
+										}
+										return "创建私密房"
+									}).Style(touchStyle).OnClick(func() { enter(true) })
 								})
+								ui.Button(func() string {
+									if public.Get() {
+										return "出现在公开列表  ✓"
+									}
+									return "出现在公开列表  ○"
+								}).Style(touchStyle).OnClick(func() { public.Set(!public.Peek()) })
 								ui.Row().Style(rowStyle).Children(func() { ui.Text("公开房间").Style(titleStyle); ui.Button("刷新").OnClick(refresh) })
 								ui.Dynamic(func() {
 									if len(rooms.Get()) == 0 {
@@ -182,7 +255,15 @@ func (a *app) roomPage() {
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 						ui.Row().Style(rowStyle).Children(func() {
 							ui.Text(r.Name+" · "+r.ID).Style(equalCellStyle, s.SingleLine(true))
-							ui.Button("离开").Style(touchStyle).OnClick(func() { send(roomFrame("room:leave", "")); leave() })
+							ui.Button("复制房号").Style(touchStyle).OnClick(func() { mygo.Clipboard.WriteText(r.ID) })
+							exit := func() { send(roomFrame("room:leave", "")); leave() }
+							if owner {
+								confirm := ui.NewSignal(false)
+								ui.Button("解散").Style(touchStyle).OnClick(func() { confirm.Set(true) })
+								ui.AlertDialog(confirm, "解散房间", "所有成员都将退出当前房间。", ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "解散", Destructive: true, OnClick: exit})
+							} else {
+								ui.Button("离开").Style(touchStyle).OnClick(exit)
+							}
 						})
 					})
 					a.roomPlayer(video, owner, send)
@@ -201,11 +282,23 @@ func (a *app) roomPage() {
 						ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 								ui.Dynamic(func() {
+									names := []string{}
+									for _, m := range members.Get() {
+										name := m.Name
+										if m.IsOwner {
+											name += "（房主）"
+										}
+										names = append(names, name)
+									}
+									ui.Text(fmt.Sprintf("成员 %d · %s", len(names), strings.Join(names, "、"))).Style(mutedStyle)
+								})
+								ui.Dynamic(func() {
 									for _, msg := range messages.Get() {
 										ui.Text(msg.UserName + " · " + msg.Content)
 									}
 								})
 								if owner {
+									a.roomLivePicker(func(v roomVideo) { video.Set(v); send(roomFrame("live:change", "", v)) })
 									ui.Text("从观看历史选择影片").Style(titleStyle)
 									retry := ui.NewSignal(0)
 									ui.Dynamic(func() {
@@ -241,9 +334,19 @@ type roomMediaKey struct {
 }
 
 func (a *app) roomPlayer(video *ui.Signal[roomVideo], owner bool, send func(string)) {
-	key := ui.NewMemo(func() roomMediaKey { v := video.Get(); return roomMediaKey{v.Type, v.Source, v.ID, max(1, v.Episode)} })
+	key := ui.NewMemo(func() roomMediaKey {
+		v := video.Get()
+		if v.Type == "live" {
+			return roomMediaKey{Kind: v.Type, Source: v.ChannelURL, ID: v.ChannelID}
+		}
+		return roomMediaKey{v.Type, v.Source, v.ID, max(1, v.Episode)}
+	})
 	ui.Dynamic(func() {
 		k := key.Get()
+		if k.Kind == "live" {
+			a.roomLive(video.Peek())
+			return
+		}
 		if k.Kind == "" {
 			ui.Text("等待房主选片").Style(mutedStyle)
 			return

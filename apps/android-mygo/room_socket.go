@@ -12,25 +12,32 @@ import (
 )
 
 type roomVideo struct {
-	Type    string  `json:"type"`
-	Source  string  `json:"source"`
-	ID      string  `json:"videoId"`
-	Name    string  `json:"videoName"`
-	Year    string  `json:"videoYear"`
-	Episode int     `json:"episode"`
-	Time    float64 `json:"currentTime"`
-	Playing bool    `json:"isPlaying"`
-	Rate    float64 `json:"playbackRate"`
+	ChannelID   string  `json:"channelId,omitempty"`
+	ChannelName string  `json:"channelName,omitempty"`
+	ChannelURL  string  `json:"channelUrl,omitempty"`
+	Type        string  `json:"type"`
+	Source      string  `json:"source"`
+	ID          string  `json:"videoId"`
+	Name        string  `json:"videoName"`
+	Year        string  `json:"videoYear"`
+	Episode     int     `json:"episode"`
+	Time        float64 `json:"currentTime"`
+	Playing     bool    `json:"isPlaying"`
+	Rate        float64 `json:"playbackRate"`
 }
 type viewingRoom struct {
-	ID, Name, OwnerName, RoomType string
-	MemberCount                   int
-	CurrentState                  roomVideo
+	ID, Name, OwnerName, RoomType, OwnerID string
+	MemberCount                            int
+	CurrentState                           roomVideo
 }
 type roomReply struct {
 	Success bool
 	Error   string
-	Room    viewingRoom
+	Room    struct {
+		viewingRoom
+		OwnerToken string
+	}
+	Members []roomMember
 }
 type roomMessage struct{ UserName, Content string }
 
@@ -165,11 +172,58 @@ func (c *apiClient) runRoom(parent context.Context, cfg androidHomeConfig, out <
 					}
 				}
 			}()
-			receive("ready")
+			receive("ready" + frame[2:])
 		case strings.HasPrefix(frame, "44"), frame == "41", frame == "1":
 			return
 		case ready:
 			receive(frame)
 		}
 	}
+}
+
+type roomMember struct {
+	ID, Name string
+	IsOwner  bool
+}
+
+// Scope reconnection credentials to the current page and confirmed room.
+// A list or a regular join may include an ownerToken. Never adopt it.
+type roomSession struct {
+	id, user, password, token string
+}
+
+func (r *roomSession) accept(create bool, sid string, result roomReply) bool {
+	if create {
+		r.id = result.Room.ID
+		r.token = result.Room.OwnerToken
+		return true
+	}
+	if r.id != result.Room.ID || r.token == "" || sid == "" || sid != result.Room.OwnerID {
+		r.token = ""
+		return false
+	}
+	return true
+}
+func (r roomSession) join() string {
+	data := map[string]string{"roomId": r.id, "userName": r.user, "password": r.password}
+	if r.token != "" {
+		data["ownerToken"] = r.token
+	}
+	return roomFrame("room:join", "3", data)
+}
+
+func changeMember(list []roomMember, m roomMember, remove bool) []roomMember {
+	if m.ID == "" {
+		return list
+	}
+	next := make([]roomMember, 0, len(list)+1)
+	for _, v := range list {
+		if v.ID != m.ID && (remove || !m.IsOwner || !v.IsOwner) {
+			next = append(next, v)
+		}
+	}
+	if !remove {
+		next = append(next, m)
+	}
+	return next
 }

@@ -12,8 +12,8 @@ import (
 )
 
 type webChannel struct {
-	Name, Platform string
-	RoomID         string
+	Key, Name, Platform string
+	RoomID              string
 }
 
 func (a *app) webLive() {
@@ -65,11 +65,11 @@ func (a *app) webStream(platform, id string) {
 	ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
 		ui.Dynamic(func() {
 			reload.Get()
-			type stream struct{ Title, Name, OriginalURL, URL string }
-			state := ui.NewSignal[*stream](nil)
+
+			state := ui.NewSignal[*webStreamData](nil)
 			problem := ui.NewSignal("")
 			a.load(func(ctx context.Context, c *apiClient) func() {
-				out, err := requestJSON[stream](ctx, c, "/api/web-live/stream?"+url.Values{"platform": {platform}, "roomId": {id}}.Encode())
+				out, err := c.webStreamData(ctx, platform, id)
 				return func() {
 					if err != nil {
 						problem.Set(humanError(err))
@@ -164,4 +164,10 @@ func shareableStream(site, raw string) bool {
 		}
 	}
 	return true
+}
+
+type webStreamData struct{ Title, Name, OriginalURL, URL string }
+
+func (c *apiClient) webStreamData(ctx context.Context, platform, id string) (webStreamData, error) {
+	return requestJSON[webStreamData](ctx, c, "/api/web-live/stream?"+url.Values{"platform": {platform}, "roomId": {id}}.Encode())
 }
