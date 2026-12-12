@@ -199,12 +199,20 @@ func TestPhoneCatalogNarrow(t *testing.T) {
 			})
 		}, float32(w), float32(h))
 		tt.Advance(time.Second)
-		for label, expect := range map[string]float32{"切换浅色": 40, "首页": float32(w) / 5, "分类 时刻表": 52} {
+		for label, expect := range map[string]float32{"切换浅色": 40, "首页": float32(w) / 5} {
 			r, ok := tt.Find(label)
 			t.Logf("%d %s %.1f %.1f %.1f %.1f", w, label, r.X, r.Y, r.W, r.H)
 			if !ok || r.W < expect-1 || r.W > expect+1 || label == "切换浅色" && r.X != float32(w-104) {
 				t.Errorf("bounds %s %+v", label, r)
 			}
+		}
+		// The label uses the platform font. Check the actual text plus
+		// both 8dp insets and the viewport, independent of glyph metrics.
+		button, found := tt.Find("分类 时刻表")
+		text, visible := tt.Find("时刻表")
+		if !found || !visible || button.H != 24 || button.X < 32 || button.X+button.W > float32(w-32)+1 ||
+			text.X-button.X < 7 || button.X+button.W-text.X-text.W < 7 || button.W > text.W+18 {
+			t.Fatalf("category button %v text %v", button, text)
 		}
 		if r, ok := tt.Find("星期 周日"); !ok || r.X+r.W > float32(w-32)+1 {
 			t.Errorf("weekday clipped %+v", r)

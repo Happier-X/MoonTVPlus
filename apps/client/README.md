@@ -2,7 +2,7 @@
 
 本目录是 Android 手机端和 [Windows 客户端](WINDOWS.md) 共享的 Go 模块，使用 MyGo 框架。Android TV 和旧版手机工程各自独立。
 
-正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.53（versionCode 65）及既有发布证书。已安装 NSH 的用户首次启动新版客户端时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
+正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.54（versionCode 66）及既有发布证书。已安装 NSH 的用户首次启动新版客户端时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
 
 `release/android-client-*` 分支上的 GitHub Actions 使用正式密钥构建，核验包名、版本、ABI 和证书并上传构建产物。以下预览构建使用独立包名和调试签名。
 

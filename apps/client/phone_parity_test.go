@@ -96,6 +96,13 @@ func TestPhoneComparison(t *testing.T) {
 				if _, ok := tt.Find("地区筛选项"); ok || query() != "治愈" {
 					t.Fatal("back changed selection")
 				}
+				// The filter strip scrolls horizontally when fallback fonts
+				// make the last button extend past the viewport.
+				tt.Scroll(ui.Point{X: anchor.X + anchor.W/2, Y: anchor.Y + anchor.H/2}, 100, 0)
+				tt.Advance(time.Second)
+				if reset, found := tt.Find("重置"); !found || reset.X < 16 || reset.X+reset.W > float32(width-16)+1 {
+					t.Fatalf("reset outside filter strip after scrolling: %v", reset)
+				}
 				click("重置")
 				if query() != "all" {
 					t.Fatal(query())
