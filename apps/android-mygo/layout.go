@@ -42,6 +42,10 @@ func posterCard(title, meta, poster string, open func()) {
 }
 
 func mediaPosterCard(title, meta, poster string, aspectRatio float64, open func()) {
+	if runtime.GOOS == "android" {
+		homeCard(title, meta, poster, aspectRatio, open)
+		return
+	}
 	ui.ButtonBase().Label(title).Style(s.Width(s.Fill), s.Radius(8)).
 		OnClick(open).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {

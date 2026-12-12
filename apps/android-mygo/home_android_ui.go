@@ -124,26 +124,21 @@ func (a *app) androidHomePreferences(status *ui.Signal[string]) {
 }
 
 type androidHomeConfig struct {
-	SiteName, TMDBImageBaseURL                  string
-	CanWatchLive, AdvancedRecommendationEnabled bool
-	EnableSourceSearch                          *bool
+	SiteName, TMDBImageBaseURL                                                                       string
+	CanWatchLive, AdvancedRecommendationEnabled                                                      bool
+	EnableSourceSearch                                                                               *bool
+	CanWatchWebLive, AIEnabled, AIEnableHomepageEntry, AIEnableVideoCardEntry, AIEnablePlayPageEntry bool
+	Announcement, StorageType, ManageUsersRole                                                       string
+	EnableOfflineDownload, CanManageOfflineDownload                                                  bool
+	WatchRoom                                                                                        struct {
+		Enabled                       bool
+		ServerType, ExternalServerURL string
+	}
 }
 
 func (a *app) androidHomePage() {
-	config := ui.NewSignal(androidHomeConfig{})
+	config := a.mobileConfig
 	sourceSearch := ui.NewSignal(false)
-	tabWidth := func() int { width, _ := a.win.Size(); return max(56, width/5) }
-	navWidth := ui.NewSignal(tabWidth())
-	ui.OnCleanup(a.win.OnResize(func() { navWidth.Set(tabWidth()) }))
-	homeTabStyle := s.Of(s.Shrink(0), s.Dynamic(func() s.Attr { return s.Width(navWidth.Get()) }))
-	a.load(func(ctx context.Context, client *apiClient) func() {
-		out, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
-		return func() {
-			if err == nil {
-				config.Set(out)
-			}
-		}
-	})
 	a.load(func(ctx context.Context, client *apiClient) func() {
 		out, err := requestJSON[struct{ Sources []catalogOption }](ctx, client, sourceSearchEndpoint+"/sources")
 		return func() {
@@ -152,13 +147,7 @@ func (a *app) androidHomePage() {
 			}))
 		}
 	})
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Row().Style(rowStyle, s.Padding(8, 12), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
-			ui.Button("搜索").Style(touchStyle).OnClick(func() { a.notice.Set(""); a.router.Push("/search") })
-			ui.Text(func() string { return firstNonempty(config.Get().SiteName, "MoonTVPlus") }).
-				Role(ui.RoleHeading).Level(1).Style(brandStyle, s.FontSize(20), s.SingleLine(true), s.TextAlign(s.Center), s.Grow(1), s.MinWidth(0))
-			ui.Button("我的").Style(touchStyle).OnClick(func() { a.router.Push("/account") })
-		})
+	a.mobileBrowseShell("首页", func() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(24)).Children(func() {
 				ui.Row().Style(rowStyle, s.Wrap(true), s.Justify(s.End)).Children(func() {
@@ -178,18 +167,7 @@ func (a *app) androidHomePage() {
 				})
 			})
 		})
-		ui.Row().Role(ui.RoleScroll).Label("首页导航").Style(rowStyle, s.Overflow(s.ScrollX), s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
-			a.browseTabStyled("首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z", homeTabStyle)
-			for _, category := range browseCategories {
-				a.browseTabStyled(category.label, category.path(), category.icon, homeTabStyle)
-			}
-			ui.Show(func() bool { return config.Get().CanWatchLive }, func() {
-				a.browseTabStyled("电视直播", "/live", "M3 5h18v14H3z M10 9l5 3-5 3z", homeTabStyle)
-			})
-			ui.Show(func() bool { return config.Get().AdvancedRecommendationEnabled }, func() {
-				a.browseTabStyled("高级推荐", "/advanced", "M12 3l2.8 5.7 6.2 .9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z", homeTabStyle)
-			})
-		})
+
 	})
 }
 
@@ -284,7 +262,7 @@ func homeCard(title, meta, poster string, ratio float64, open func()) {
 					netimage.Image(poster, netimage.Options{MaxSide: 360}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(12))
 				}
 			})
-			ui.Text(title).Style(s.FontWeight(s.Bold), s.SingleLine(true))
+			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Bold), s.SingleLine(true))
 			if meta != "" {
 				ui.Text(meta).Style(mutedStyle, s.FontSize(12), s.SingleLine(true))
 			}

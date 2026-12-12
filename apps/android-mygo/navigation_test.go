@@ -50,7 +50,7 @@ func TestReplaceDetailWithSameIDRemountsSource(t *testing.T) {
 }
 
 func TestMobileTabsDoNotAddBackHistory(t *testing.T) {
-	a := &app{router: ui.NewRouter("/"), notice: ui.NewSignal("")}
+	a := &app{mobileConfig: ui.NewSignal(androidHomeConfig{CanWatchLive: true}), router: ui.NewRouter("/"), notice: ui.NewSignal("")}
 	tester := ui.NewTester(func() {
 		a.mobileBrowseShell("MoonTVPlus", func() {})
 	}, 420, 780)

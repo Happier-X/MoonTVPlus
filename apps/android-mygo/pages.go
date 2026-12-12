@@ -143,31 +143,6 @@ func (a *app) browseShell(title string, content func()) {
 	})
 }
 
-func (a *app) mobileBrowseShell(title string, content func()) {
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Row().Style(rowStyle, s.Padding(12), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
-			ui.Text(title).Style(brandStyle, s.FontSize(22), s.Grow(1), s.MinWidth(0))
-			ui.Button("搜索").Style(touchStyle).OnClick(func() {
-				a.notice.Set("")
-				a.router.Push("/search")
-			})
-			ui.Button("我的").Style(touchStyle).OnClick(func() { a.router.Push("/account") })
-		})
-		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(content)
-		ui.Row().Style(rowStyle, s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
-			a.browseTab("首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z")
-			for _, category := range browseCategories {
-				a.browseTab(category.label, category.path(), category.icon)
-			}
-			a.browseTab("电视直播", "/live", "M3 5h18v14H3z M10 9l5 3-5 3z")
-		})
-	})
-}
-
-func (a *app) browseTab(label, path, shape string) {
-	a.browseTabStyled(label, path, shape, equalCellStyle)
-}
-
 func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
 	icon := ui.MustParseSVG([]byte(fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="%s" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>`, shape)))
 	color := s.TextColor(func() s.Color {
@@ -363,10 +338,13 @@ func (a *app) homeNav() {
 		for _, link := range []struct{ title, path string }{
 			{"我的收藏", "/favorites"}, {"观看历史", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"}, {"高级推荐", "/advanced"}, {"短剧", "/shorts"},
 		} {
-			if runtime.GOOS == "android" && link.path == "/live" {
+			if runtime.GOOS == "android" && (link.path == "/live" || link.path == "/advanced") {
 				continue
 			}
 			ui.Button(link.title).Style(touchStyle).OnClick(func() { a.router.Push(link.path) })
+		}
+		if runtime.GOOS == "android" {
+			a.mobileExtras(nil)
 		}
 	})
 }
@@ -382,12 +360,13 @@ func listPage[T any](a *app, fetch func(context.Context, *apiClient) ([]T, error
 		data := result.Get()
 		switch {
 		case data == nil:
-			ui.Text("正在加载…").Style(mutedStyle)
+			ui.Row().Style(rowStyle, s.Justify(s.Center), s.Padding(20)).Children(func() { ui.Text("正在加载…").Style(mutedStyle) })
 		case data.err != nil:
 			ui.Text(humanError(data.err)).Style(dangerStyle)
 			ui.Button("重试").Style(touchStyle).OnClick(retry)
 		case len(data.items) == 0:
-			ui.Text("暂无内容").Style(mutedStyle)
+			ui.Text("暂无内容").Style(mutedStyle, s.Padding(20), s.AlignSelf(s.Center))
+			ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Center)).OnClick(retry)
 		default:
 			render(data.items)
 		}

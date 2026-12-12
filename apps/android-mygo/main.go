@@ -23,7 +23,7 @@ var (
 	mutedStyle   = s.TextColor(s.Palette.TextMuted)
 	dangerStyle  = s.TextColor(s.Palette.Danger)
 	rowStyle     = s.Of(s.Width(s.Fill), s.Gap(10), s.Align(s.Center))
-	touchStyle   = s.Of(s.MinHeight(48), s.Radius(24))
+	touchStyle   = s.Of(s.MinHeight(44), s.Radius(12))
 	brandStyle   = s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.TextColor(s.Hex("#27ae60")))
 	primaryStyle = s.Of(touchStyle, s.Radius(8), s.Width(s.Fill), s.Background(s.Hex("#15803d")), s.TextColor(s.Hex("#ffffff")))
 )
@@ -38,6 +38,7 @@ type app struct {
 	api            *apiClient
 	update         releaseUpdateUI
 	screen         screenAwake
+	mobileConfig   *ui.Signal[androidHomeConfig]
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
@@ -195,6 +196,15 @@ func (a *app) fullscreenBackShortcut(platform string) {
 
 func (a *app) signedInRoutes() {
 	if runtime.GOOS == "android" {
+		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
+		a.load(func(ctx context.Context, client *apiClient) func() {
+			cfg, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
+			return func() {
+				if err == nil {
+					a.mobileConfig.Set(cfg)
+				}
+			}
+		})
 		ui.OnCleanup(func() { a.setVideoFullscreen(false) })
 	}
 	a.router.View(func(r *ui.Route) {
