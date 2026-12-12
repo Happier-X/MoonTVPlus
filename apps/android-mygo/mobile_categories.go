@@ -106,6 +106,40 @@ func (a *app) customPage() {
 	})
 }
 
+// SearchPageClient counts distinct source names. For equal frequencies
+// the first non-empty episode count wins, in source order.
+func aggregateBadges(sources []searchResult, year string) phoneBadges {
+	names := map[string]bool{}
+	counts := map[int]int{}
+	for _, s := range sources {
+		if s.SourceName != "" {
+			names[s.SourceName] = true
+		}
+		if n := len(s.Episodes); n > 0 {
+			counts[n]++
+		}
+	}
+	// Older responses can carry only source keys. Keep the picker
+	// discoverable without counting a mixture of keys and display names.
+	if len(names) == 0 {
+		for _, s := range sources {
+			if s.Source != "" {
+				names[s.Source] = true
+			}
+		}
+	}
+	b := phoneBadges{year: year}
+	if len(names) > 0 {
+		b.source = fmt.Sprintf("%d 个片源", len(names))
+	}
+	for _, s := range sources {
+		if n := len(s.Episodes); counts[n] > counts[b.episodes] {
+			b.episodes = n
+		}
+	}
+	return b
+}
+
 func (a *app) mobileResults(matches, all []searchResult) {
 	type key struct{ title, year string }
 	group := func(v searchResult) key { return key{strings.ToLower(strings.TrimSpace(v.Title)), v.Year} }
@@ -124,7 +158,10 @@ func (a *app) mobileResults(matches, all []searchResult) {
 			a.resultCard(item)
 			return
 		}
-		homeCard(item.Title, fmt.Sprintf("%s · %d 个片源", item.Year, len(sources)), item.Poster, 2.0/3, func() { choices = sources; open.Set(true) }, a.holdCard(item, false, func() { choices = sources; open.Set(true) }))
+		pick := func() { choices = sources; open.Set(true) }
+		badges := aggregateBadges(sources, item.Year)
+		aggregate := searchResult{aggregate: true, Title: item.Title, Poster: item.Poster, Year: item.Year, Remarks: badges.source}
+		badges.card(item.Title, item.Year, item.Poster, 2.0/3, -1, pick, a.holdCard(aggregate, false, pick))
 	})
 	mobile.Sheet(open, mobile.SheetOptions{Label: "选择片源", Detents: []float32{.6, .9}}, func() {
 		if len(choices) == 0 {

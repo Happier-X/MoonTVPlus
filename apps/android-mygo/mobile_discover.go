@@ -66,30 +66,59 @@ func discoverFilters(kind string) func() url.Values {
 	fields = append(fields, field{"sort", "排序", []string{"综合排序", "近期热度", date, "高分优先"}})
 	ui.Text("筛选").Style(mutedStyle, s.FontSize(12))
 	selected := map[string]*ui.Signal[string]{}
-	open := ui.NewSignal(false)
-	active := ui.NewSignal(0)
 	ui.Row().Style(rowStyle, s.Overflow(s.ScrollX), s.Gap(4)).Children(func() {
-		for i, f := range fields {
+		for _, f := range fields {
+			open := ui.NewSignal(false)
 			v := ui.NewSignal(f.options[0])
 			selected[f.key] = v
-			ui.ButtonBase().Label(f.label).Style(s.Shrink(0), s.Padding(6), s.Radius(14), s.Dynamic(func() s.Attr {
-				if v.Get() != f.options[0] {
+			anchor := ui.ButtonBase().Label(f.label).Style(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(2), s.Shrink(0), s.Padding(2, 6), s.Radius(14), s.Dynamic(func() s.Attr {
+				if open.Get() || v.Get() != f.options[0] {
 					return s.Background(s.Palette.Background)
 				}
 				return s.Background(s.Palette.Surface)
-			})).OnClick(func() { active.Set(i); open.Set(true) }).Children(func() {
+			})).OnClick(func() { open.Set(!open.Peek()) }).Children(func() {
 				ui.Text(func() string {
 					if v.Get() == f.options[0] {
 						return f.label
 					}
 					return v.Get()
 				}).Style(s.FontSize(12), s.SingleLine(true), s.TextColor(func() s.Color {
-					if v.Get() != f.options[0] {
+					if open.Get() || v.Get() != f.options[0] {
 						return s.Palette.Accent
 					}
 					return s.Palette.Text
 				}))
+				ui.Icon(func() *ui.SVG {
+					if open.Get() {
+						return settingsChevronUp
+					}
+					return settingsChevronDown
+				}).Style(s.Width(10), s.Height(10), mutedStyle)
 			})
+			ui.PopoverBase(anchor, open, func(panel ui.Element) {
+				panel.Label(f.label+"筛选项").Style(s.Width(300), s.MaxHeight(260), s.Background(s.Palette.Surface), s.Radius(12), s.Padding(8), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+					ui.ScrollView().Style(s.Width(s.Fill), s.Shrink(1), s.MinHeight(0)).Children(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+							mobileGrid(f.options, 4, func(option string) {
+								ui.ButtonBase().Label(option).AccessSelected(func() bool { return v.Get() == option }).Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 8), s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Start), s.Radius(8), s.Dynamic(func() s.Attr {
+									if v.Get() == option {
+										return s.Background(s.Palette.Background)
+									}
+									return s.Background(s.Palette.Surface)
+								})).OnClick(func() { v.Set(option); open.Set(false) }).Children(func() {
+									ui.Text(option).Style(s.SingleLine(true), s.MaxWidth(s.Fill), s.FontSize(12), s.TextColor(func() s.Color {
+										if v.Get() == option {
+											return s.Palette.Accent
+										}
+										return s.Palette.Text
+									}))
+								})
+							})
+						})
+					})
+				})
+			}, ui.Placement{EdgeMargin: 16})
+
 		}
 		ui.ButtonBase().Label("重置").Style(s.Padding(6), s.Shrink(0)).OnClick(func() {
 			for _, f := range fields {
@@ -97,33 +126,6 @@ func discoverFilters(kind string) func() url.Values {
 			}
 		}).Children(func() {
 			ui.Icon(playbackIcon("M4 4v6h6 M4 10a8 8 0 1 1 1 7")).Style(s.Width(14), s.Height(14), mutedStyle)
-		})
-	})
-	ui.Dialog(open, func(panel ui.Element) {
-		f := fields[active.Peek()]
-		panel.Style(s.MaxWidth(340), s.Width(s.Fill), s.MaxHeight(s.Percent(75)), s.Padding(12), s.Gap(10)).Children(func() {
-			ui.Text(f.label).Style(titleStyle)
-			ui.ScrollView().Style(s.Width(s.Fill), s.Shrink(1), s.MinHeight(0)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					mobileGrid(f.options, 4, func(option string) {
-						v := selected[f.key]
-						ui.ButtonBase().Label(option).AccessSelected(func() bool { return v.Get() == option }).Style(s.Width(s.Fill), s.MinHeight(36), s.Padding(2), s.Align(s.Center), s.Justify(s.Center), s.Radius(8), s.Dynamic(func() s.Attr {
-							if v.Get() == option {
-								return s.Background(s.Palette.Background)
-							}
-							return s.Background(s.Palette.Surface)
-						})).OnClick(func() { v.Set(option); open.Set(false) }).Children(func() {
-							ui.Text(option).Style(s.FontSize(12), s.TextColor(func() s.Color {
-								if v.Get() == option {
-									return s.Palette.Accent
-								}
-								return s.Palette.Text
-							}))
-						})
-					})
-				})
-			})
-			ui.Button("关闭").OnClick(func() { open.Set(false) })
 		})
 	})
 	return func() url.Values {

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"time"
+
+	"github.com/egoist/mygo"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -27,6 +30,7 @@ type androidPlayback struct {
 	recovery           *androidRecoveryHooks
 	openFailureSources func()
 	nextEpisode        func()
+	canAdvance         func() bool
 }
 
 var (
@@ -71,7 +75,18 @@ func (a *app) androidVideoHeader(chrome androidPlayback) {
 		s.Align(s.Center), s.Padding(0, 8, 12, 4),
 		ui.GradientFill(ui.LinearGradient{From: s.RGBA(0, 0, 0, .92), To: s.RGBA(0, 0, 0, 0), Angle: 90})).Children(func() {
 		playbackIconButton("返回", upIcon, videoInk, func() { a.androidPlaybackBack(chrome.picking) })
-		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+		size := ui.Current().Size()
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Dynamic(func() s.Attr {
+			sz := size.Get()
+			pad := float32(0)
+			if a.fullscreen.Get() {
+				pad += 48
+			}
+			if sz.Width >= 768 || sz.Width >= sz.Height {
+				pad += 48
+			}
+			return s.Padding(0, pad, 0, 0)
+		})).Children(func() {
 			ui.Text(chrome.title).Style(s.TextColor(videoInk), s.SingleLine(true), s.FontWeight(s.Bold))
 			if chrome.episode != "" {
 				ui.Text(chrome.episode).Style(s.TextColor(videoInk), s.FontSize(12), s.SingleLine(true))
@@ -118,13 +133,20 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 	wantPlay, scrubbing *ui.Signal[bool], rate *ui.Signal[int],
 	openPicker, retry, togglePlay func(), changeRate func(int), seek func(), seekStep int64, jump func(int64)) {
 	visible := ui.NewSignal(true)
+	locked := ui.NewSignal(false)
+	capture := a.task()
+	ui.Effect(func() {
+		if !a.fullscreen.Get() || problem.Get() != "" {
+			locked.Set(false)
+		}
+	})
 	interaction := ui.NewSignal(0)
 	rateOpen := ui.NewSignal(false)
 	playing := ui.NewMemo(func() bool {
 		return state.Get().Playing && wantPlay.Get() && problem.Get() == ""
 	})
 	pinned := ui.NewMemo(func() bool {
-		return !playing.Get() || scrubbing.Get() || rateOpen.Get() ||
+		return !playing.Get() || scrubbing.Get() || rateOpen.Get() || capture.busy.Get() || capture.status.Get() != "" ||
 			(chrome.picking != nil && chrome.picking.Get())
 	})
 	showControls := func() {
@@ -135,7 +157,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 		pinned, fullscreen bool
 		interaction        int
 	}
-	context := ui.Current()
+	viewContext := ui.Current()
 	ui.Watch(func() controlsState {
 		return controlsState{pinned.Get(), a.fullscreen.Get(), interaction.Get()}
 	}, func(current, previous controlsState) {
@@ -143,7 +165,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			visible.Set(true)
 		}
 		if !current.pinned {
-			ui.OnCleanup(context.After(4*time.Second, func() { visible.Set(false) }))
+			ui.OnCleanup(viewContext.After(4*time.Second, func() { visible.Set(false) }))
 		}
 	})
 
@@ -179,18 +201,32 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			}
 			return "显示播放控件"
 		})
-		a.pictureGestures(frame, surface, chrome, live, state, problem, progress, playing.Get, func() bool { return rateOpen.Get() || scrubbing.Get() }, func() {
+		a.pictureGestures(frame, surface, chrome, live, state, problem, progress, playing.Get, func() bool { return locked.Get() || rateOpen.Get() || scrubbing.Get() }, func() {
 			if visible.Peek() {
 				visible.Set(false)
 			} else {
 				showControls()
 			}
 		}, func() { showControls(); togglePlay() }, seek)
-		ui.Show(visible, func() {
+		ui.Show(locked, func() {
+			ui.Box().Style(s.Position(s.Absolute), s.Left(10), s.Top(s.Percent(40)), s.Radius(24), s.Background(s.RGBA(0, 0, 0, .55))).Children(func() {
+				playbackIconButton("解锁画面", playbackIcon("M5 10h14v11H5z M8 10V6a4 4 0 0 1 8 0v4 M12 14v3"), videoInk, func() { locked.Set(false); showControls() })
+			})
+		})
+		ui.Show(func() bool { return visible.Get() && !locked.Get() }, func() {
 			ui.Show(func() bool { return problem.Get() != "" }, func() {
 				ui.Box().Style(videoOverlay, s.Background(s.RGBA(0, 0, 0, .75)))
 			})
 			a.androidVideoHeader(chrome)
+			ui.Show(func() bool { return problem.Get() == "" && state.Get().Ready }, func() {
+				size := viewContext.Size()
+				ui.Row().Style(s.Position(s.Absolute), s.Top(0), s.Right(6), s.Radius(20), s.Background(s.RGBA(0, 0, 0, .65))).Children(func() {
+					ui.Show(func() bool { sz := size.Get(); return sz.Width >= 768 || sz.Width >= sz.Height }, func() { a.frameCaptureButton(capture) })
+					ui.Show(a.fullscreen, func() {
+						playbackIconButton("锁定画面", playbackIcon("M5 10h14v11H5z M8 10V6a4 4 0 0 1 8 0 M12 14v3"), videoInk, func() { locked.Set(true) })
+					})
+				})
+			})
 			ui.Show(func() bool { return problem.Get() == "" }, func() {
 				ui.Column().Style(s.Position(s.Absolute), s.Bottom(0), s.Left(0), s.Right(0),
 					s.Padding(4, 12, 2), ui.GradientFill(ui.LinearGradient{
@@ -233,9 +269,9 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 							playbackIconButton("选集与换源", videoList, videoInk, func() { showControls(); openPicker() })
 						}
 						ui.Show(a.fullscreen, func() {
-							if chrome.nextEpisode != nil {
+							ui.Show(func() bool { return chrome.nextEpisode != nil && (chrome.canAdvance == nil || chrome.canAdvance()) }, func() {
 								playbackIconButton("下一集", videoNext, videoInk, chrome.nextEpisode)
-							}
+							})
 							playbackIconButton("退出全屏", videoCollapse, videoInk, func() { a.setVideoFullscreen(false) })
 						}, func() {
 							playbackIconButton("全屏", videoExpand, videoInk, func() { a.setVideoFullscreen(true) })
@@ -327,5 +363,31 @@ func androidProgressSlider(progress *ui.Signal[float64], scrubbing *ui.Signal[bo
 			buffered.Get()
 		}
 		slider.Repaint()
+	})
+}
+
+func (a *app) frameCaptureButton(t mobileTask) {
+	playbackIconButton("保存视频截图", playbackIcon("M3 7h4l2-3h6l2 3h4v13H3z M16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"), videoInk, func() {
+		if t.busy.Peek() {
+			return
+		}
+		t.busy.Set(true)
+		ctx, cancel := context.WithTimeout(t.ctx, 3*time.Minute)
+		a.runRequest(ctx, cancel, func(ctx context.Context, _ *apiClient) func() {
+			var saved bool
+			err := mygo.Native(moonAndroidPlugin).Call(ctx, "saveVideoFrame", nil, &saved)
+			return func() {
+				t.busy.Set(false)
+				if err != nil {
+					t.status.Set("无法保存截图")
+				} else if saved {
+					t.status.Set("截图已保存")
+				}
+			}
+		})
+	})
+	ui.Show(func() bool { return t.status.Get() != "" }, func() {
+		ui.Text(t.status.Get).Style(s.Position(s.Absolute), s.Top(48), s.Right(0), s.Padding(6), s.Background(s.Hex("#111827")), s.TextColor(videoInk), s.SingleLine(true), s.FontSize(12))
+		ui.OnCleanup(ui.Current().After(2*time.Second, func() { t.status.Set("") }))
 	})
 }

@@ -170,8 +170,7 @@ func (f siteField) option(value string) string {
 }
 
 func (a *app) siteFields(data adminSnapshot, t mobileTask, refresh func()) {
-	cfg := data.Config.SiteConfig
-	for _, section := range siteSections(data.Config.UserConfig.Tags) {
+	render := func(section siteSection, cfg map[string]json.RawMessage, theme bool) {
 		show := ui.NewSignal(false)
 		ui.Button(section.title).Style(touchStyle, s.Width(s.Fill)).Disabled(t.busy).OnClick(func() { show.Set(!show.Peek()) })
 		ui.Show(show, func() {
@@ -198,6 +197,10 @@ func (a *app) siteFields(data adminSnapshot, t mobileTask, refresh func()) {
 					})
 				} else {
 					ui.Text(f.label).Style(mutedStyle)
+					if f.kind == "lines" {
+						ui.TextArea(value).ReadOnly(t.busy).Label(f.label).Style(s.Width(s.Fill), s.Height(104))
+						continue
+					}
 					ui.TextInput(value).Password(f.kind == "secret").Autocorrect(false).ReadOnly(t.busy).Label(f.label).Style(s.Width(s.Fill), s.MinHeight(44))
 				}
 			}
@@ -219,8 +222,16 @@ func (a *app) siteFields(data adminSnapshot, t mobileTask, refresh func()) {
 					t.status.Set("没有修改")
 					return
 				}
-				a.saveSiteFields(data, t, refresh, values)
+				if theme {
+					a.applyAdminChange(data, t, refresh, "theme", values)
+				} else {
+					a.saveSiteFields(data, t, refresh, values)
+				}
 			})
 		})
 	}
+	for _, section := range siteSections(data.Config.UserConfig.Tags) {
+		render(section, data.Config.SiteConfig, false)
+	}
+	render(themeSection(), data.Config.ThemeConfig, true)
 }

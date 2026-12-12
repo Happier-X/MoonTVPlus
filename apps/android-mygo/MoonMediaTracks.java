@@ -1,5 +1,6 @@
 package dev.mygo;
 
+import android.graphics.Bitmap;
 import android.media.MediaPlayer;
 import android.view.View;
 import android.view.ViewGroup;
@@ -33,6 +34,17 @@ final class MoonMediaTracks {
         collect(decor, players);
         if (players.size() != 1) throw new IllegalStateException("No unique active player");
         return players.get(0);
+    }
+
+    static Bitmap captureFrame(View decor) {
+        PlayerView view = current(decor);
+        int width = view.getWidth(), height = view.getHeight();
+        if (!view.isAvailable() || height <= 0) throw new IllegalStateException("No frame");
+        // Bound the one-shot readback on high-density displays.
+        double scale = Math.min(1.0, 1920.0 / Math.max(width, height));
+        Bitmap frame = view.getBitmap(Math.max(1, (int)(width * scale)), Math.max(1, (int)(height * scale)));
+        if (frame == null) throw new IllegalStateException("No frame");
+        return frame;
     }
 
     static void watchBuffer(View decor, MediaPlayer.OnBufferingUpdateListener listener) {

@@ -13,7 +13,7 @@ import (
 const sourceSearchEndpoint = "/api/source-search"
 
 type catalogOption struct {
-	ID, Key, Name string
+	ID, Key, Name, PID, TypeID string
 }
 
 type shortDramaCatalog struct {
@@ -56,6 +56,8 @@ func catalogVideoPath(endpoint, source, category string, page int, shortDrama bo
 
 func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	source := ui.NewSignal("")
+	preferred := map[string]string{}
+	sourceFilter := ui.NewSignal("")
 	reload := ui.NewSignal(0)
 	// 源站寻片额外提供关键词搜索：draft 是输入框，keyword 是已提交的关键词。
 	searchable := endpoint == sourceSearchEndpoint
@@ -105,6 +107,11 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 							out.Sources = out.Data
 						}
 						return func() {
+							if a.mobileConfig != nil && shortDrama {
+								for _, v := range out.Sources {
+									preferred[v.Key] = v.TypeID
+								}
+							}
 							options.Set(&pageResult[catalogOption]{out.Sources, err})
 							if err == nil && len(out.Sources) > 0 {
 								source.Set(out.Sources[0].Key)
@@ -121,7 +128,25 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 						case len(result.items) == 0:
 							ui.Text("暂无可用来源").Style(mutedStyle)
 						default:
-							catalogOptions(result.items, source, false)
+							if a.mobileConfig != nil && searchable {
+								ui.TextInput(sourceFilter).Placeholder("按名称筛选来源").Label("筛选来源").Style(s.Width(s.Fill), s.MinHeight(40))
+								ui.Dynamic(func() {
+									q := strings.ToLower(strings.TrimSpace(sourceFilter.Get()))
+									var matches []catalogOption
+									for _, site := range result.items {
+										if strings.Contains(strings.ToLower(site.Name), q) {
+											matches = append(matches, site)
+										}
+									}
+									if len(matches) == 0 {
+										ui.Text("没有匹配的来源").Style(mutedStyle)
+										return
+									}
+									catalogOptions(matches, source, false)
+								})
+							} else {
+								catalogOptions(result.items, source, false)
+							}
 						}
 					})
 				})
@@ -135,11 +160,11 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 							a.sourceKeywordResults(endpoint, key, word, scroll, revision, leave)
 							return
 						}
-						a.catalogCategories(endpoint, key, shortDrama, scroll)
+						a.catalogCategories(endpoint, key, shortDrama, scroll, preferred[key])
 						return
 					}
 					if shortDrama {
-						a.catalogCategories(endpoint, key, shortDrama, scroll)
+						a.catalogCategories(endpoint, key, shortDrama, scroll, preferred[key])
 						return
 					}
 					a.catalogVideos(endpoint, key, "", false, scroll)
@@ -149,7 +174,7 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	})
 }
 
-func (a *app) catalogCategories(endpoint, source string, shortDrama bool, scroll *ui.ScrollState) {
+func (a *app) catalogCategories(endpoint, source string, shortDrama bool, scroll *ui.ScrollState, preferred string) {
 	reload := ui.NewSignal(0)
 	ui.Dynamic(func() {
 		reload.Get()
@@ -163,13 +188,20 @@ func (a *app) catalogCategories(endpoint, source string, shortDrama bool, scroll
 			}](ctx, client, endpoint+"/categories?source="+url.QueryEscape(source))
 			if !shortDrama {
 				out.Data = out.Categories
+			} else if err != nil && preferred != "" && !isSessionFailure(err) {
+				out.Data = []catalogOption{{ID: preferred, Name: "短剧"}}
+				err = nil
 			}
 			return func() {
 				if err != nil {
 					problem.Set(err)
 					return
 				}
-				selected.Set(out.initialCategory())
+				initial := out.initialCategory()
+				if a.mobileConfig != nil {
+					initial = phoneCategories(out.Data, preferred, shortDrama).selected
+				}
+				selected.Set(initial)
 				categories.Set(&out.shortDramaCatalog)
 			}
 		})
@@ -180,10 +212,14 @@ func (a *app) catalogCategories(endpoint, source string, shortDrama bool, scroll
 				a.catalogError(err, reload)
 			case data == nil:
 				ui.Text("正在加载分类…").Style(mutedStyle)
-			case selected.Get() == "":
+			case selected.Peek() == "":
 				ui.Text("暂无可用分类").Style(mutedStyle)
 			default:
-				catalogOptions(data.Data, selected, true)
+				if a.mobileConfig != nil {
+					phoneCategories(data.Data, preferred, shortDrama).render(selected)
+				} else {
+					catalogOptions(data.Data, selected, true)
+				}
 			}
 		})
 		ui.Dynamic(func() {

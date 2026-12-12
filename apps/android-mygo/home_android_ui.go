@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -125,6 +126,11 @@ func (a *app) androidHomePreferences(status *ui.Signal[string]) {
 }
 
 type androidHomeConfig struct {
+	TVModeEnabled                                                                                    bool
+	Version, HomeBackgroundImage, RateBadgeStyle                                                     string
+	AIDefaultMessageNoVideo, AIDefaultMessageWithVideo                                               string
+	DanmakuAutoLoadDefault                                                                           *bool
+	TvboxSubscribeEnabled                                                                            bool
 	externalRoomPending                                                                              bool
 	EnableComments                                                                                   bool
 	SiteName, TMDBImageBaseURL                                                                       string
@@ -218,15 +224,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 	case "hotDuanju":
 		homeOptional(a, "/api/duanju/recommends", func(items []searchResult) {
 			a.homeHeading(section.title, section.more)
-			homeShelf(section.title, 96, items, func(item searchResult) {
-				meta := firstNonempty(item.SourceName, item.Year)
-				if len(item.Episodes) > 1 {
-					meta = firstNonempty(item.Year, item.SourceName) + fmt.Sprintf(" · %d 集", len(item.Episodes))
-				}
-				item.short = true
-				open := func() { a.openShort(item) }
-				homeCard(item.Title, meta, item.Poster, 2.0/3, open, a.holdCard(item, false, open))
-			})
+			homeShelf(section.title, 96, items, a.shortCard)
 		})
 	case "upcomingContent":
 		homeOptional(a, "/api/tmdb/upcoming", func(items []upcomingTitle) {
@@ -241,7 +239,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 				if strings.HasPrefix(item.Poster, "/") {
 					poster = strings.TrimRight(firstNonempty(tmdbBase(), "https://image.tmdb.org"), "/") + "/t/p/w342" + item.Poster
 				}
-				a.discoveryCard(title, homeRating(item.Date, item.Rating), poster)
+				a.ratedCard(title, item.Date, poster, homeRating("", item.Rating))
 			})
 		})
 	default:
@@ -257,11 +255,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 					items = items[:min(20, len(items))]
 				}
 				homeShelf(section.title, 96, items, func(item recommendation) {
-					meta := item.Year
-					if item.Rate != "" {
-						meta = strings.TrimSpace(meta + "  ★ " + item.Rate)
-					}
-					a.discoveryCard(item.Title, meta, item.Poster)
+					a.ratedCard(item.Title, item.Year, item.Poster, item.Rate)
 				})
 			})
 		})
@@ -282,10 +276,74 @@ func (a *app) searchFromHome(title string) {
 }
 
 func homeCard(title, meta, poster string, ratio float64, open func(), hold ...func()) {
-	homeCardBody(title, meta, poster, ratio, -1, open, hold...)
+	phoneBadges{}.card(title, meta, poster, ratio, -1, open, hold...)
 }
-func homeCardBody(title, meta, poster string, ratio, progress float64, open func(), hold ...func()) {
-	button := ui.ButtonBase().Label(strings.TrimSpace(title+" "+meta)).Style(s.Width(s.Fill), s.Radius(12)).OnClick(open)
+
+type phoneBadges struct {
+	source, rating, style, year string
+	episodes, current           int
+}
+
+func (b phoneBadges) draw() {
+	// Keep both badges inside the cover, with a separate line for the subtitle.
+	top := ""
+	color := s.RGBA(0, 0, 0, .72)
+	if b.rating != "" && b.rating != "0" && b.rating != "暂无评分" {
+		top = "★ " + b.rating
+		color = s.Hex("#be185d")
+		if b.style == "flag" || b.style == "medal" {
+			n, _ := strconv.ParseFloat(b.rating, 64)
+			color = s.Hex("#047857")
+			if n >= 8 {
+				color = s.Hex("#a16207")
+			} else if n > 0 && n < 6.5 {
+				color = s.Hex("#475569")
+			}
+			if b.style == "medal" {
+				top = "● " + b.rating
+			}
+		}
+	} else if b.episodes > 1 {
+		top = fmt.Sprintf("共%d集", b.episodes)
+		if b.current > 0 {
+			top = fmt.Sprintf("%d/%d", b.current, b.episodes)
+		}
+	}
+	year := ""
+	if b.episodes > 1 && b.year != "" && b.year != "unknown" {
+		digits := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' {
+				return r
+			}
+			return -1
+		}, b.year)
+		if digits != "" {
+			digits = "0" + digits
+			year = digits[len(digits)-2:] + "年"
+		}
+	}
+	for _, badge := range []struct {
+		label string
+		edge  s.Attr
+		bg    s.Color
+	}{
+		{top, s.Top(4), color}, {year, s.Top(26), s.RGBA(0, 0, 0, .72)}, {b.source, s.Bottom(4), s.RGBA(0, 0, 0, .72)},
+	} {
+		if badge.label == "" {
+			continue
+		}
+		ui.Row().PassThrough(true).Style(s.Position(s.Absolute), badge.edge, s.Right(4), s.Left(4), s.Justify(s.End)).Children(func() {
+			ui.Text(badge.label).PassThrough(true).Style(s.MaxWidth(s.Fill), s.SingleLine(true), s.Radius(7), s.Padding(3, 5), s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(videoInk), s.Background(badge.bg))
+		})
+	}
+}
+
+func (b phoneBadges) card(title, meta, poster string, ratio, progress float64, open func(), hold ...func()) {
+	label := strings.TrimSpace(title + " " + meta)
+	if b.source != "" {
+		label = strings.Join(compactPlaybackMeta(label, b.source), " · ")
+	}
+	button := ui.ButtonBase().Label(label).Style(s.Width(s.Fill), s.Radius(12)).OnClick(open)
 	if len(hold) > 0 {
 		button.OnLongPress(hold[0])
 	}
@@ -295,6 +353,7 @@ func homeCardBody(title, meta, poster string, ratio, progress float64, open func
 				if isAllowedPlaybackURL(poster) {
 					netimage.Image(poster, netimage.Options{MaxSide: 360}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(12))
 				}
+				b.draw()
 			})
 			if progress >= 0 {
 				ui.ProgressBar(progress).Label("观看进度").Style(s.Width(s.Fill), s.Height(4))
@@ -334,6 +393,9 @@ func (a *app) siteAnnouncement() {
 	})
 }
 func (a *app) discoveryCard(title, meta, poster string) {
+	a.ratedCard(title, meta, poster, "")
+}
+func (a *app) ratedCard(title, meta, poster, rating string) {
 	open := func() { a.searchFromHome(title) }
-	homeCard(title, meta, poster, 2.0/3, open, a.holdCard(searchResult{Title: title, Poster: poster, Remarks: meta}, false, open))
+	phoneBadges{rating: strings.TrimPrefix(rating, "★ "), style: a.mobileConfig.Get().RateBadgeStyle}.card(title, meta, poster, 2.0/3, -1, open, a.holdCard(searchResult{Title: title, Poster: poster, Remarks: strings.TrimSpace(meta + " " + rating)}, false, open))
 }

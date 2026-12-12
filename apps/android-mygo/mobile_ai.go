@@ -297,7 +297,12 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 						ui.Dynamic(func() {
 							if len(history.Get()) == 0 {
-								ui.Text("输入片名、剧情或喜好，询问影片信息或获取推荐。").Style(mutedStyle)
+								cfg := a.mobileConfig.Get()
+								welcome := firstNonempty(cfg.AIDefaultMessageNoVideo, "输入片名、剧情或喜好，询问影片信息或获取推荐。")
+								if detail != nil {
+									welcome = strings.Replace(firstNonempty(cfg.AIDefaultMessageWithVideo, "想了解《{title}》的更多信息吗？我可以帮你查询剧情、演员、评价等。"), "{title}", detail.Title, 1)
+								}
+								ui.Text(welcome).Style(mutedStyle)
 								questions := []string{"推荐一些高分电影", "最近有什么新电影上映？"}
 								if detail != nil {
 									questions = []string{detail.Title + "讲的是什么故事？", detail.Title + "这部作品评价怎么样？", detail.Title + "有没有续集？"}

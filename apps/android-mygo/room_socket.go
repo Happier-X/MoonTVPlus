@@ -27,6 +27,7 @@ type roomVideo struct {
 	Rate        float64 `json:"playbackRate"`
 }
 type viewingRoom struct {
+	Description                            string
 	ID, Name, OwnerName, RoomType, OwnerID string
 	MemberCount                            int
 	CurrentState                           roomVideo

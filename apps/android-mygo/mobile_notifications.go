@@ -55,6 +55,10 @@ func (a *app) notificationPage() {
 				return []inbox{out}, err
 			}, refresh, func(items []inbox) {
 				box := items[0]
+				if a.unread != nil {
+					a.inboxRevision++
+					a.unread.Set(max(0, box.UnreadCount))
+				}
 				ui.Row().Style(rowStyle).Children(func() {
 					ui.Text(fmt.Sprintf("未读 %d", box.UnreadCount)).Style(equalCellStyle)
 					ui.Button("刷新").Style(touchStyle).Disabled(t.busy).OnClick(refresh)

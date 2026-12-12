@@ -17,7 +17,7 @@ func (a *app) openShort(item searchResult) {
 func (a *app) shortCard(item searchResult) {
 	item.short = true
 	open := func() { a.openShort(item) }
-	homeCard(item.Title, firstNonempty(item.Remarks, item.SourceName), item.Poster, 2.0/3, open, a.holdCard(item, false, open))
+	phoneBadges{year: item.Year, episodes: len(item.Episodes), source: item.SourceName}.card(item.Title, firstNonempty(item.Remarks, item.Year), item.Poster, 2.0/3, -1, open, a.holdCard(item, false, open))
 }
 
 func (a *app) resumeShort(source, id string) {
@@ -102,7 +102,7 @@ func (a *app) shortControls(d *searchResult, index int, choice androidWatchChoic
 					homeOptional(a, "/api/duanju/recommends", func(items []searchResult) {
 						ui.Text("更多短剧").Style(titleStyle)
 						mediaGrid(items, func(item searchResult) {
-							homeCard(item.Title, item.Remarks, item.Poster, 2.0/3, func() { more.Set(false); a.openShort(item) })
+							phoneBadges{year: item.Year, episodes: len(item.Episodes), source: item.SourceName}.card(item.Title, item.Remarks, item.Poster, 2.0/3, -1, func() { more.Set(false); a.openShort(item) })
 						})
 					})
 				})

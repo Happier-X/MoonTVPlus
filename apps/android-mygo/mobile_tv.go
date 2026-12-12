@@ -112,6 +112,7 @@ func (a *app) mobileTV(key, initial string) {
 					stop := func() { selected.Set(-1) }
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 						ui.Shortcut(0, ui.KeyBack, stop)
+						ui.Shortcut(0, ui.KeyEscape, stop)
 						ui.Row().Style(rowStyle).Children(func() {
 							ui.Text(ch.Name).Style(equalCellStyle, s.FontWeight(s.Bold), s.SingleLine(true))
 							if cfg.StorageType != "" && cfg.StorageType != "localstorage" && ch.ID != "" {
@@ -123,9 +124,10 @@ func (a *app) mobileTV(key, initial string) {
 					a.checkedTV(source, ch)
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 						ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Button("上一台").Style(touchStyle).Disabled(i == 0).OnClick(func() { selected.Set(i - 1) })
+							prev, next := adjacentChannels(channels, i, group.Get(), query.Get())
+							ui.Button("上一台").Style(touchStyle).Disabled(prev < 0).OnClick(func() { selected.Set(prev) })
 							ui.Button("频道列表").Style(touchStyle).OnClick(stop)
-							ui.Button("下一台").Style(touchStyle).Disabled(i == len(channels)-1).OnClick(func() { selected.Set(i + 1) })
+							ui.Button("下一台").Style(touchStyle).Disabled(next < 0).OnClick(func() { selected.Set(next) })
 						})
 						a.epg(source.Key, ch.TVGID)
 					})
@@ -192,4 +194,22 @@ func (a *app) checkedTV(source, ch liveItem) {
 			}
 		})
 	})
+}
+
+func adjacentChannels(items []liveItem, index int, group, query string) (int, int) {
+	prev, next := -1, -1
+	q := strings.ToLower(strings.TrimSpace(query))
+	for i, ch := range items {
+		if ch.URL == "" || group != "全部分组" && group != ch.Group || !strings.Contains(strings.ToLower(ch.Name+" "+ch.Group), q) {
+			continue
+		}
+		if i < index {
+			prev = i
+		}
+		if i > index {
+			next = i
+			break
+		}
+	}
+	return prev, next
 }

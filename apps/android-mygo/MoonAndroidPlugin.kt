@@ -123,6 +123,51 @@ class MoonAndroidPlugin : MyGoPlugin {
         }
     }
 
+    private fun saveVideoFrame(reply: PluginReply) {
+        val activity = PluginHost.activity as? ComponentActivity
+            ?: return reply.failure(PluginFailure("NoActivity", "No activity"))
+        val frame = runCatching { MoonMediaTracks.captureFrame(activity.window.decorView) }
+            .getOrNull() ?: return reply.failure(PluginFailure("NoFrame", "No active frame"))
+        val key = "moon-frame-" + UUID.randomUUID()
+        lateinit var launcher: androidx.activity.result.ActivityResultLauncher<String>
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                launcher.unregister()
+                frame.recycle()
+                reply.failure(PluginFailure("Cancelled", "Activity destroyed"))
+            }
+        }
+        fun detach() {
+            activity.lifecycle.removeObserver(observer)
+            launcher.unregister()
+        }
+        launcher = activity.activityResultRegistry.register(key, ActivityResultContracts.CreateDocument("image/png")) { uri ->
+            detach()
+            if (uri == null || uri.scheme != "content") {
+                frame.recycle()
+                reply.success(false)
+                return@register
+            }
+            Thread {
+                val saved = runCatching {
+                    requireNotNull(activity.contentResolver.openOutputStream(uri, "w")).use {
+                        check(frame.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                }
+                frame.recycle()
+                activity.runOnUiThread {
+                    saved.fold({ reply.success(true) }, { reply.failure(PluginFailure("Write", "Cannot save frame")) })
+                }
+            }.start()
+        }
+        activity.lifecycle.addObserver(observer)
+        runCatching { launcher.launch("MoonTVPlus-" + System.currentTimeMillis() + ".png") }.onFailure {
+            detach()
+            frame.recycle()
+            reply.failure(PluginFailure("Unavailable", "No document picker"))
+        }
+    }
+
     private fun pickSubtitle(reply: PluginReply) {
         val activity = PluginHost.activity as? ComponentActivity
             ?: return reply.failure(PluginFailure("NoActivity", "No activity"))
@@ -271,6 +316,7 @@ class MoonAndroidPlugin : MyGoPlugin {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
                 return
             }
+            "saveVideoFrame" -> return saveVideoFrame(reply)
             "pickSubtitle" -> return pickSubtitle(reply)
             "castSettings", "telegram", "telegramBind", "openLive", "siteLogin" -> return launchAction(method, args, reply)
             "navigateUp" -> return navigateUp(reply)

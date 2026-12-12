@@ -1,6 +1,6 @@
 # 手机端对照
 
-基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。最新记录见[第四轮对照](#第四轮对照)，每轮仅覆盖列出的变化。
+基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。最新记录见[第五轮对照](#第五轮对照)，每轮仅覆盖列出的变化。
 
 |编号与操作|移动网页来源|原生基线|差异与验证点|
 |---|---|---|---|
@@ -126,3 +126,34 @@
 - ego-browser 离线加载本仓 MobileHeader、ThemeToggle、MobileBottomNav、DoubanSelector、WeekdaySelector、MultiLevelSelector 及 Tailwind 样式，使用测试站点配置、路由、主题上下文、用户按钮等替身。390×844 与 320×700 均实测顶栏高 48，主题按钮分别位于 (286,4) 和 (216,4)，均为 40×40。底栏项为 78×56 和 64×56，时刻表按钮 52×24。实点深色、时刻表、番剧和治愈，网页输出 label=治愈、sort=T。只验组件，未连接站点，未对整页做像素比较。
 - 同尺寸 MyGo Tester 测得上述主题、底栏和时刻表按钮尺寸一致。390 宽播放框 390×219.4，详情末排单集宽 116.7，播放末排单集宽 127.3。TestPhoneRaster 和 TestPhoneCatalogNarrow 支持 MYGO_PHONE_CAPTURE 输出浅色首页与账号菜单、深色聚合选源、选集和两档时刻表。使用模拟数据、空封面及黑色画面框，未对接真实媒体。其余网页部分仅核对源码。
 - Go 1.27.5 的 go test -p 1 -timeout 45s -json ./... 共通过 152 项（含子测试），约 4 秒。go vet -p 1 ./... 约 10 秒，Windows go build -p 1 -o NUL . 约 4 秒，均通过。Android ARM64 Debug 完整构建约 90 秒，覆盖 Kotlin、Java 及官方插件。后续 Go 改动用 NDK 29、API 26 的 ARM64 共享库增量编译通过，约 19 秒。未做正式签名、混淆、设备或账号验收，未发版。
+
+## 第五轮对照
+
+基线为 main 的 cce52cf。PR #8 的 b7dae2e、798af3a、964549f 包含画面手势、下集预准备和当前播放保护，PR #9 的 a334c12 包含自动换源及续播保护。本轮沿用 MyGo 原生控件和官方播放器。仅改 apps/android-mygo，未改网站、Windows 端或版本号。下表按最初的 01–16 续记，右列保留下一轮可复核的差异。网页依据仍从 src 起算。
+
+|编号与网页依据|已落实和复查入口|待处理或待实测|
+|---|---|---|
+|01 MobileHeader、UserMenu、PageLayout|mobile_shell.go 保留主题直切，头像菜单增加角色、存储、通知及更新状态。常用操作在首屏，历史和其他原生入口折入更多。TestMobileMenuAccessAndBack 检查权限变化和返回|系统安全区、软键盘、系统主题跟随仍需设备。原生设置使用子页|
+|02 app/page、ContinueWatching、VideoCard|home_android_ui.go、phone_continue.go 按调用处区分 96 宽竖卡和 192 宽横卡，封面分别为 2∶3 和 3∶2。继续观看保留新增集数、进度和时间。热播短剧与短剧列表共用卡片，评分样式读取 RateBadgeStyle|原生奖牌、站点背景透明度和更新角标有样式差异，未复刻网页 CSS 动效及加载主题|
+|03 app/douban、DoubanSelector、MultiLevelSelector|mobile_discover.go 用 PopoverBase 锚定选择器，限宽 300、高 260，左右留 16，靠底向上展开。筛选栏横滚、选项纵滚，当前值高亮，选择收起、返回保留、重置联动。TestPhoneFilterEdge、TestPhoneCatalogNarrow|只测手机宽度。网页 sm 从 640、md 从 768 开始，未验平板重排和全部网络翻页|
+|04 SearchPageClient、VideoCard|mobile_categories.go 按非零集数出现频率取值，同票取先出现的值，来源名去重，全部缺名时退回来源键。mobile_actions.go 分开聚合选源、播放、查看详情、复制片名和搜索等长按动作。TestAggregateBadges、TestMobileAggregatedSourceSheet|原生动作表和网页浮层布局有别。未验远程海报、浏览器预告片或桌面悬停|
+|05 FavoritesPanel、VideoCard、app/play|pages.go、mobile_actions.go 用来源和 ID 对应历史与收藏，异步显示当前集/总集，直播保留独立入口。长按取消收藏需再次确认。TestFavoriteCardProgressAndHold 验证同 ID 不同源及长按不误播|资料、短评仍分面板。保留原生批量选择和移除，未向真实站点写入|
+|06 EpisodeSelector、app/play、lib/episode-filter|phone_episodes.go、watch_android_ui.go 对 TMDB/弹幕名字去掉占位集号，有实质名称自动列表，缺名回退，允许手动切换。SxxExx 分季或每 50 集分组，支持矫正、倒序、定位、屏蔽、全屏选集和换源。phone_progress.go 按站点账号隔离本机进度，最多 20 部、120 天。隐藏下集时停止对应预准备。TestPhoneMetadata、TestPhoneProgressIsolation、TestEpisodeFilteringPreservesIndices、TestPhoneEpisodeInnerScroll|弹幕自动匹配要求唯一同名。原生正则采用 Go 语法，屏蔽和矫正保存在本机。真实换源成功率、首帧、预准备命中和拖动延迟未测|
+|07 app/play、官方 VideoPlayerPlugin|player_controls_android_ui.go、MoonMediaTracks.java、MoonAndroidPlugin.kt 加入全屏锁定和横屏或宽度至少 768 的截图入口。只读取唯一就绪画面，排除微型预准备视图，最长边 1920，使用系统文件选择器存 PNG。TestPhonePlaybackLock、TestPictureGestures 和原有字幕轨道测试|未验真实截图、音轨、投屏、权限和系统解码。画中画、Anime4K、浏览器 HLS 分片控制及完整 ASS 效果未覆盖|
+|08 login、register、qr-login、oidc-register|mobile_login.go、mobile_account.go 在读取站点登录选项后使用站点背景，注册面板单独取背景，仅展示 HTTPS 图片。沿用扫码与角色隔离测试|冷启动未读取站点前无背景。OIDC、验证码及浏览器挑战未联调，未登录|
+|09 UserMenu、tv/TVRemotePanel、api/server-config|phone_menu.go、main.go 接通本地设置分组、背景与分集名开关、已发现的 Android 更新提示、未读数上限 99+。TVModeEnabled 控制遥控，TvboxSubscribeEnabled 独立控制订阅。方向键长按连发，切目标、取消和后台停止。localstorage 使用服务端 CanManageOfflineDownload 与总开关，保留无管理面板限制。TestPhoneRemote、TestPhoneDisplayAndMenu、TestLocalDownloadPermission|未连真实电视和通知服务。生态应用提供复制地址。网页 Web Push、浏览器专用设置及全部云同步字段未覆盖|
+|10 source-search、advanced-recommendation|site_catalog.go、phone_categories.go 按来源层级展示父子分类，切换父项同步子项，保留关键词搜索、翻页与旧请求取消。TestPhoneCategoryTree 和既有脚本解析测试|自定义脚本的全部浏览器运行环境未覆盖，未导入实际脚本|
+|11 api/ai/chat、首页及播放组件|mobile_ai.go 读取有片与无片的站点欢迎语，按当前标题替换占位。TestPhoneChatSheet 验证原生面板|未实际调用模型，聊天仍按会话保留|
+|12 duanju、duanju/play|mobile_short.go、site_catalog.go 按短剧来源默认分类和层级展示卡片，保留独立续播、竖滑切集和相关推荐。TestShortSwipeAndCancel、TestShortDramaInitialCategory|未实现相邻短剧双播放器预加载，未验真实短剧广告和视频流|
+|13 live|mobile_tv.go 在当前分组和搜索结果内切换上下台，忽略空地址，返回停止播放。TestPhoneLiveNavigation、TestPhoneLiveFavoriteAndPrecheck|实际节目表、测速、直播投屏与解码未验|
+|14 web-live|mobile_live.go 复核 CanWatchWebLive，增加房间和平台页签、平台房间计数、名称或房间号筛选与刷新。TestPhoneLiveNavigation|第三方平台鉴权、FLV 等流格式仍受平台限制|
+|15 watch-room、watch-room/screen|mobile_room.go、room_socket.go 分开创建、加入、公开房间，密码隔离，增加描述、长度校验和公开房间选择。保留房员控制限制。既有房间恢复、协议与手势测试通过|未联调内外部房间、双端同步、语音和屏幕共享。新增表单仅源码与编译检查|
+|16 admin、sp、warning、under|phone_admin_sources.go、phone_site.go 接入站点外观、视频源、电视源、网络直播和分类管理。修改前再读配置并检查角色、变动和确认，背景支持多行，保留未编辑字段。TestPhoneAdminChanges 使用内存快照。原有特殊来源与站点警告测试保留|未验证真实管理写入。脚本、邮件、AI、Telegram 管理及数据迁移等高级分区未完全移植|
+
+### 第五轮验证证据
+
+- ego-browser 使用当前仓库真实 TSX、React 及 Tailwind 离线渲染 DoubanSelector、MultiLevelSelector、WeekdaySelector、VideoCard、EpisodeSelector 和 UserMenu。路由、登录、站点配置、封面和依赖网络的面板使用替身，禁止页面联网。模拟 Redis 管理员、8 条未读、开启离线下载与 TV。320×700、390×844 各测浅色和深色。仅比较组件，未对整页逐像素验收。
+- 网页点击番剧、类型、治愈后得到 label=治愈。两宽触发器均为 48×20，下拉左上角分别为 (16,170)、(18,170)，尺寸 288×207、300×207。MyGo 同尺寸 TestPhoneComparison 下拉分别为 288×206、300×206，均在触发器底边 (16,139) 展开。两套夹具上方留白不同。地区返回不改选择，重置回 all。TestPhoneFilterEdge 在 320 宽的 y=619 触发，面板从 y=359 向上展开，滚动后选中澳大利亚。
+- 同一长标题、8.5 分、112 集、2025 年和超长来源。网页三列夹具卡面约 86×128、114×171，原生按可用宽度三等分，单行截断。网页与原生第 103 集在 101–112 组，切网格后倒序第 112 集按钮均 48×40，回调原始索引 111。原生长名行高 44，宽 288、358。切到 51–100 后点第 100 集返回 99，定位可回当前组。500 集夹具定位第 449 集，外层滚动由修正前 292 变为 0。
+- 网页用户菜单 224×406，点击设置进入本地设置。原生 320 宽实测菜单 (72,64) 224×432，显示 99+ 和模拟更新版本，登出可见。TestPhoneComparison、TestPhoneDisplayAndMenu 可设置 MYGO_PHONE_CAPTURE 到临时目录输出图像。播放锁定另测 700×320。Tester 使用空封面、模拟请求、临时存储和播放状态，未安装 APK、未连接设备、未提交真实数据。
+- Go 1.27.5 最终 go test -p 1 -timeout 60s -json ./... 通过 179 项（含子测试），约 3.1 秒。go vet -p 1 ./... 约 1.7 秒，go build -p 1 -o NUL . 约 4.7 秒。官方 MyGo Android ARM64 Debug 构建约 98.8 秒，生成调试 APK、AAB，覆盖 Java 和 Kotlin 桥接。此后仅 Go 代码调整，最终以 NDK 29、API 26、CGO、c-shared 复编 ARM64 共享库约 6.9 秒，均通过。未签正式包或触发发版。

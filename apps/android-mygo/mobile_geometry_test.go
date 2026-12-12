@@ -9,7 +9,7 @@ import (
 
 func TestMobileGeometry(t *testing.T) {
 	a := &app{mobileConfig: ui.NewSignal(androidHomeConfig{SiteName: "MoonTVPlus", StorageType: "redis", CanWatchLive: true, CanWatchWebLive: true, AdvancedRecommendationEnabled: true}), router: ui.NewRouter("/"), api: newAPIClient("https://site.example", ""), username: ui.NewSignal("用户"), notice: ui.NewSignal(""), fullscreen: ui.NewSignal(false)}
-	episodeWidth := float32(350.0 / 3)
+	episodeWidth := float32(40)
 	bounds := func(tt *ui.Tester, labels ...string) {
 		t.Helper()
 		for _, label := range labels {
@@ -38,6 +38,10 @@ func TestMobileGeometry(t *testing.T) {
 	}
 	tt.Advance(time.Second)
 	bounds(tt, "用户菜单")
+	if err := tt.Click("更多"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
 	bounds(tt, "我的收藏", "观看历史", "账号与设置", "账号安全")
 	tt.Close()
 	tt = ui.NewTester(func() {
@@ -64,7 +68,6 @@ func TestMobileGeometry(t *testing.T) {
 			androidEpisodeChoices(&searchResult{Episodes: []string{"a", "b", "c", "d"}}, 0, 0, 4, func(int) {})
 		})
 	}, 390, 844)
-	episodeWidth = 382.0 / 3
 	bounds(tt, "视频画面", "第 2 集", "第 4 集")
 	tt.Close()
 }

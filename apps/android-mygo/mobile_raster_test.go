@@ -72,7 +72,7 @@ func TestPhoneRaster(t *testing.T) {
 		t.Fatal(err)
 	}
 	capture(tt, "account")
-	if !tt.HasText("通知中心") || !tt.HasText("用户管理") {
+	if !tt.HasText("通知中心") || !tt.HasText("管理面板") {
 		t.Fatal("missing account entries")
 	}
 	search := ui.NewTester(func() {

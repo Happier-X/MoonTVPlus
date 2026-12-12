@@ -248,7 +248,7 @@ func TestReverseEpisodeMapping(t *testing.T) {
 	}
 	first, _ := tt.Find("第 4 集")
 	last, _ := tt.Find("第 1 集")
-	if first.Y >= last.Y || tt.Click("第 4 集") != nil || selected != 3 {
+	if first.Y != last.Y || first.X >= last.X || tt.Click("第 4 集") != nil || selected != 3 {
 		t.Fatal(first, last, selected)
 	}
 }

@@ -29,22 +29,26 @@ var (
 )
 
 type app struct {
-	prepared       *preparedEpisode
-	chats          map[string][]chatLine
-	chatKeys       []string
-	cards          cardActions
-	win            *mygo.Window
-	fullscreen     *ui.Signal[bool]
-	exitFullscreen func()
-	fullscreenCall <-chan struct{}
-	router         *ui.Router
-	store          sessionStore
-	api            *apiClient
-	update         releaseUpdateUI
-	screen         screenAwake
-	mobileConfig   *ui.Signal[androidHomeConfig]
-	categories     *ui.Signal[[]customCategory]
-	specialCount   *ui.Signal[int]
+	prepared        *preparedEpisode
+	chats           map[string][]chatLine
+	chatKeys        []string
+	cards           cardActions
+	win             *mygo.Window
+	fullscreen      *ui.Signal[bool]
+	exitFullscreen  func()
+	fullscreenCall  <-chan struct{}
+	router          *ui.Router
+	store           sessionStore
+	api             *apiClient
+	update          releaseUpdateUI
+	screen          screenAwake
+	mobileConfig    *ui.Signal[androidHomeConfig]
+	unread          *ui.Signal[int]
+	inboxRevision   int
+	episodeHistory  *episodeHistory
+	loginBackground *ui.Signal[string]
+	categories      *ui.Signal[[]customCategory]
+	specialCount    *ui.Signal[int]
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
@@ -211,6 +215,14 @@ func (a *app) signedInRoutes() {
 		a.chats = make(map[string][]chatLine)
 		ui.OnCleanup(func() { a.chats = nil; a.chatKeys = nil })
 		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
+		a.unread = ui.NewSignal(0)
+		a.episodeHistory = newEpisodeHistory(a.store, a.api.base, a.username.Peek())
+		ui.OnCleanup(func() { a.episodeHistory = nil })
+		ui.Dynamic(func() {
+			if a.mobileConfig.Get().hasInbox() {
+				a.loadUnread()
+			}
+		})
 		a.categories = ui.NewSignalFunc([]customCategory(nil), nil)
 		a.specialCount = ui.NewSignal(0)
 		scope := &sourceScope{}
@@ -285,6 +297,14 @@ func (a *app) signedInRoutes() {
 			a.customPage()
 		case r.Match("/browse/{kind}"):
 			a.browsePage(r.Param("kind"))
+		case runtime.GOOS == "android" && r.Match("/tv-access"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("电视访问", a.tvAccess) })
+		case runtime.GOOS == "android" && r.Match("/settings"):
+			a.androidPlaybackWhileVisible(r.Path(), func() {
+				a.subpage("本地设置", func() {
+					ui.ScrollView().Style(scrollBodyStyle).Children(func() { ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(10)).Children(a.phoneSettings) })
+				})
+			})
 		case runtime.GOOS == "android" && r.Match("/scan-login"):
 			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("扫码授权", a.scanLogin) })
 		case runtime.GOOS == "android" && r.Match("/notifications"):
@@ -385,6 +405,10 @@ func (a *app) accountPage() {
 }
 
 func (a *app) accountForm() {
+	if runtime.GOOS == "android" && !a.signedIn.Peek() {
+		a.loginBackground = ui.NewSignal("")
+		phoneBackground(a.loginBackground.Get)
+	}
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		form := ui.Column().Style(pageStyle)
 		if runtime.GOOS == "windows" {
@@ -508,7 +532,7 @@ func (a *app) resultCard(item searchResult) {
 	}
 	if a.mobileConfig != nil {
 		open := func() { a.openDetail(item.Source, item.ID) }
-		homeCard(item.Title, strings.Join(meta, " · "), item.Poster, 2.0/3, open, a.holdCard(item, false, open))
+		phoneBadges{source: item.SourceName, year: item.Year, episodes: len(item.Episodes)}.card(item.Title, strings.Join(compactPlaybackMeta(item.Year, item.Remarks), " · "), item.Poster, 2.0/3, -1, open, a.holdCard(item, false, open))
 		return
 	}
 	posterCard(item.Title, strings.Join(meta, " · "), item.Poster, func() {
@@ -623,9 +647,28 @@ func (a *app) detailBody(detail *searchResult) {
 				a.sourceChoices(detail, func(item searchResult) {
 					a.router.Replace(detailPath(item.Source, item.ID))
 				})
-				a.episodeGrid(detail, -1, func(index int) {
-					a.openPlayback(*detail, index, 0)
-				})
+				playIndex := func(index int) { a.openPlayback(*detail, index, 0) }
+				if a.mobileConfig != nil && len(detail.Episodes) > 0 {
+					v := a.phoneEpisodes(detail, -1, false)
+					last := ui.NewMemo(func() int { return resume.Get().Index - 1 })
+					ui.Dynamic(func() {
+						i := last.Get()
+						v.focus = i
+						if i >= 0 {
+							v.focusGroup(i)
+						}
+						v.render(detail, -1, func(target int) {
+							pos := v.resume(target)
+							if i == target && pos == 0 {
+								pos = resume.Peek().resumeSeconds()
+							}
+							a.openPlayback(*detail, target, pos)
+						}, false)
+					})
+					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() { a.correctionButton(detail, v) })
+				} else {
+					a.episodeGrid(detail, -1, playIndex)
+				}
 				if desc := plainDescription(detail.Desc); desc != "" {
 					ui.Column().Style(sectionStyle).Children(func() {
 						ui.Text("简介").Style(titleStyle)
@@ -715,10 +758,38 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		prefs.IntroSeconds = 0
 		prefs.OutroSeconds = 0
 	}
+	var episodes *phoneEpisodeView
+	if runtime.GOOS == "android" && detail.Source != "directplay" {
+		episodes = a.phoneEpisodes(detail, index, true)
+	}
+	nextIndex := func() int {
+		if episodes == nil {
+			return index + 1
+		}
+		return nextVisible(index, len(detail.Episodes), episodes.hidden.Peek())
+	}
 	if runtime.GOOS == "android" && prefs.NextEpisodePreCache && !detail.short && detail.Source != "directplay" && !client.scope.special(detail.Source) && hasPlaybackEpisode(*detail, index+1) {
 		chrome.buffer = &episodeBuffer{view: ui.Current(), current: *detail, index: index, client: client, staged: ui.NewSignal[*preparedEpisode](nil)}
 	}
-	next := func() { chrome.buffer.handoff(a); a.router.Replace(playResultPath(*detail, index+1, 0)) }
+	if chrome.buffer != nil {
+		ui.Effect(func() {
+			chrome.buffer.blocked = episodes.hidden.Get()[index+1]
+			if chrome.buffer.blocked {
+				chrome.buffer.drop()
+			}
+		})
+	}
+	selectEpisode := func(target int) {
+		if target < 0 || target >= len(detail.Episodes) {
+			return
+		}
+		if target == index+1 {
+			chrome.buffer.handoff(a)
+		}
+		picking.Set(false)
+		a.router.Replace(playResultPath(*detail, target, episodes.resume(target)))
+	}
+	next := func() { selectEpisode(nextIndex()) }
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
 	ui.OnCleanup(closePage)
@@ -811,13 +882,6 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	if media == "" {
 		media = client.vodURL(detail, index)
 	}
-	selectEpisode := func(target int) {
-		if target == index+1 {
-			chrome.buffer.handoff(a)
-		}
-		picking.Set(false)
-		a.router.Replace(playResultPath(*detail, target, 0))
-	}
 	chooseSource := func(item searchResult) {
 		picking.Set(false)
 		item.short = detail.short
@@ -830,7 +894,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		}
 		sourceTab := ui.NewSignal(len(detail.Episodes) <= 1)
 		pickerTab := ui.NewSignal(len(detail.Episodes) <= 1)
-		choice := androidWatchChoices{sources, sourceStatus, searching, findSources, selectEpisode, chooseSource}
+		choice := androidWatchChoices{episodes: episodes, sources: sources, status: sourceStatus, searching: searching, findSources: findSources, selectEpisode: selectEpisode, chooseSource: chooseSource}
 		openChoices := func(showSources bool) {
 			pickerTab.Set(showSources)
 			picking.Set(true)
@@ -840,7 +904,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		}
 		chrome.openFailureSources = func() { openChoices(true) }
 		if index+1 < len(detail.Episodes) {
-			chrome.nextEpisode = func() { selectEpisode(index + 1) }
+			chrome.nextEpisode = next
+			chrome.canAdvance = func() bool {
+				return nextVisible(index, len(detail.Episodes), episodes.hidden.Get()) < len(detail.Episodes)
+			}
 		}
 		chrome.short = detail.short
 		if detail.short {
@@ -869,6 +936,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				})
 			}
 			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+				a.correctionButton(detail, choice.episodes)
 				a.commentButton(detail, index, chrome.comments)
 				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
 				a.phoneDownloadButton(*detail, index, false)
@@ -975,7 +1043,16 @@ func (a *app) saveProgress(client *apiClient, detail *searchResult, index int, c
 		record.IsShort = true
 	}
 	source, id := detail.Source, detail.ID
+	var local func() error
+	if a.episodeHistory != nil && a.api == client && !client.scope.special(source) {
+		local = a.episodeHistory.checkpoint(progressIdentity(detail), index, current.PositionMS/1000)
+	}
 	write := client.queueHistoryMutation(func() error {
+		if local != nil {
+			if err := local(); err != nil {
+				log.Print("保存本机分集进度失败")
+			}
+		}
 		if client.currentToken() == "" {
 			return nil
 		}
@@ -1235,7 +1312,8 @@ func (a *app) phoneSettings() {
 		draw  func()
 	}{
 		{"外观", a.appearanceOptions},
-		{"通用与首页设置", a.syncPreferences},
+		{"通用设置", a.phoneDisplaySettings},
+		{"首页与云同步", a.syncPreferences},
 		{"播放设置", func() { a.playbackOptions(true) }},
 	} {
 		open := ui.NewSignal(group.label == "外观")
@@ -1253,6 +1331,9 @@ func (a *app) phoneSettings() {
 			})
 			ui.Show(open, group.draw)
 		})
+	}
+	if a.update.release != nil && previewLANHTTP != "1" && a.router.Path() == "/settings" {
+		ui.Column().Style(sectionStyle).Children(func() { ui.Text("应用更新").Style(titleStyle); a.releaseUpdateControls() })
 	}
 	a.specialSettings()
 }

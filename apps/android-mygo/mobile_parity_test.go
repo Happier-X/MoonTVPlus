@@ -21,7 +21,11 @@ func TestMobileMenuAccessAndBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
-	if !tt.HasText("我的收藏") || !tt.HasText("账号安全") || tt.HasText("用户管理") || tt.HasText("网络直播") || tt.HasText("高级推荐") {
+	if !tt.HasText("登出") || tt.HasText("观看历史") || tt.Click("更多") != nil {
+		t.Fatal(tt.Texts())
+	}
+	tt.Advance(time.Second)
+	if !tt.HasText("我的收藏") || !tt.HasText("账号安全") || tt.HasText("管理面板") || tt.HasText("网络直播") || tt.HasText("高级推荐") {
 		t.Fatal(tt.Texts())
 	}
 	c := cfg.Peek()
@@ -31,7 +35,7 @@ func TestMobileMenuAccessAndBack(t *testing.T) {
 	c.WatchRoom.Enabled = true
 	cfg.Set(c)
 	tt.Advance(time.Second)
-	if !tt.HasText("用户管理") || !tt.HasText("网络直播") || !tt.HasText("观影室") || tt.HasText("离线任务") {
+	if !tt.HasText("管理面板") || !tt.HasText("网络直播") || !tt.HasText("观影室") || tt.HasText("离线下载") {
 		t.Fatal(tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)

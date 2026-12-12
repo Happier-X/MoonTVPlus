@@ -79,6 +79,7 @@ func (a *app) takePrepared(item searchResult, index int) *preparedEpisode {
 }
 
 type episodeBuffer struct {
+	blocked  bool
 	view     *ui.Context
 	current  searchResult
 	index    int
@@ -144,6 +145,9 @@ func nearEpisodeEnd(position, duration time.Duration) bool {
 // Only one non-playing TextureView. A URL alone does not prepare MyGo's
 // MediaPlayer. Keep its Surface attached and hand that exact player over.
 func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
+	if b != nil && b.blocked {
+		return
+	}
 	if b == nil || cur.Ended {
 		return
 	}

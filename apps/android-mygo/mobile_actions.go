@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -15,13 +16,19 @@ type cardActions struct {
 	item    searchResult
 	action  func()
 	history bool
+	remove  func(func())
 }
 
 func (a *app) holdCard(item searchResult, history bool, open func()) func() {
+	return a.showCard(item, history, open, nil)
+}
+
+func (a *app) showCard(item searchResult, history bool, open func(), remove func(func())) func() {
 	return func() {
 		if a.cards.visible == nil {
 			return
 		}
+		a.cards.remove = remove
 		a.cards.item = item
 		a.cards.action = open
 		a.cards.history = history
@@ -47,8 +54,12 @@ func (a *app) cardActions() {
 				a.mediaRow(item.Title, strings.Join(compactPlaybackMeta(item.Year, searchSource(item), item.Remarks), " · "), item.Poster, nil)
 				if a.cards.history {
 					act("继续观看", a.cards.action)
+				} else if item.aggregate && a.cards.action != nil {
+					act("选择片源", a.cards.action)
 				}
-				if item.Source != "" && item.ID != "" && item.Source != "directplay" {
+				if item.live {
+					act("观看直播", a.cards.action)
+				} else if item.Source != "" && item.ID != "" && item.Source != "directplay" {
 					if !a.cards.history {
 						act("立即播放", func() {
 							if item.short {
@@ -59,9 +70,14 @@ func (a *app) cardActions() {
 						})
 					}
 					act("查看详情", func() { a.openDetail(item.Source, item.ID) })
-					a.favoriteButton(&item)
+					if a.cards.remove == nil {
+						a.favoriteButton(&item)
+					}
 				}
-				if item.Source != "directplay" && item.Title != "" {
+				if a.cards.remove != nil {
+					a.cards.remove(close)
+				}
+				if !item.live && item.Source != "directplay" && item.Title != "" {
 					if a.api == nil || !a.api.scope.special(item.Source) {
 						act("搜索片名", func() {
 							if a.router.Path() == "/search" {
@@ -163,4 +179,41 @@ func (a *app) libraryManagement(entries []libraryEntry, path, title string, relo
 			a.removeLibraryEntries("移除", "确定移除「"+e.Title+"」？", []string{key}, path, reload, busy)
 		})
 	}
+}
+
+// FavoritesPanel joins history by the full source+id key. Missing history
+// should never delay the covers or replace a favorite's own episode count.
+func (a *app) favoriteProgress(special bool) *ui.Signal[map[string]int] {
+	positions := ui.NewSignalFunc(map[string]int{}, nil)
+	ui.Dynamic(func() {
+		a.historyRevision.Get()
+		a.load(func(ctx context.Context, c *apiClient) func() {
+			entries, err := readScopedLibrary(ctx, c, playRecordsPath, false, special)
+			return func() {
+				if err == nil {
+					latest := map[string]int{}
+					for _, entry := range entries {
+						if entry.Index > 0 {
+							latest[entry.Source+"+"+entry.ID] = entry.Index
+						}
+					}
+					positions.Set(latest)
+				}
+			}
+		})
+	})
+	return positions
+}
+
+func (a *app) favoriteCard(e libraryEntry, positions *ui.Signal[map[string]int], open func(), remove func(func())) {
+	item := searchResult{Title: e.Title, Poster: e.Cover, ID: e.ID, Source: e.Source, SourceName: e.SourceName, Year: e.Year, Remarks: e.Remarks, live: e.Origin == "live"}
+	ui.Dynamic(func() {
+		b := phoneBadges{source: e.SourceName, year: e.Year, episodes: e.TotalEpisodes}
+		if item.live {
+			b.source = "直播 · " + b.source
+		} else {
+			b.current = positions.Get()[e.Source+"+"+e.ID]
+		}
+		b.card(e.Title, e.Remarks, e.Cover, 2.0/3, -1, open, a.showCard(item, false, open, remove))
+	})
 }

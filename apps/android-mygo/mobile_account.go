@@ -79,12 +79,17 @@ func (a *app) registration() {
 	mobile.Sheet(open, mobile.SheetOptions{Label: "注册", Detents: []float32{.85}}, func() {
 		base := a.siteURL.Peek()
 		client := newAPIClient(base, "")
+		bg := ui.NewSignal("")
+		phoneBackground(bg.Get)
 		t := a.task()
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(10)).Children(func() {
 				ui.Text("注册账号").Style(titleStyle)
 				ui.Text(base).Style(mutedStyle)
-				type config struct{ EnableRegistration, RequireRegistrationInviteCode, RegistrationRequireTurnstile bool }
+				type config struct {
+					RegisterBackgroundImage                                                         string
+					EnableRegistration, RequireRegistrationInviteCode, RegistrationRequireTurnstile bool
+				}
 				state := ui.NewSignal[*config](nil)
 				a.load(func(ctx context.Context, _ *apiClient) func() {
 					c, err := requestJSON[config](ctx, client, "/api/server-config")
@@ -93,6 +98,7 @@ func (a *app) registration() {
 							t.status.Set(humanError(err))
 							return
 						}
+						bg.Set(c.RegisterBackgroundImage)
 						state.Set(&c)
 					}
 				})

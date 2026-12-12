@@ -189,7 +189,7 @@ func (a *app) continueShelf(items []libraryEntry, counts *ui.Signal[map[string]i
 			e.TotalEpisodes = max(entry.TotalEpisodes, count.Get())
 			added := max(e.NewEpisodes, e.TotalEpisodes-entry.TotalEpisodes)
 			ui.Box().Style(s.Width(s.Fill)).Children(func() {
-				homeCardBody(e.Title, e.watchLabel(), e.Cover, 3.0/2, e.watchProgress(), open, a.holdCard(item, true, open))
+				phoneBadges{source: e.SourceName}.card(e.Title, e.watchLabel(), e.Cover, 3.0/2, e.watchProgress(), open, a.holdCard(item, true, open))
 				if added > 0 {
 					ui.Text(fmt.Sprintf("+%d", added)).PassThrough(true).Style(s.Position(s.Absolute), s.Right(2), s.Top(2), s.MinWidth(28), s.TextAlign(s.Center), s.Padding(6, 4), s.FontSize(11), s.FontWeight(s.Bold), s.TextColor(videoInk), s.Background(s.Hex("#0284c7")), s.Radius(14))
 				}

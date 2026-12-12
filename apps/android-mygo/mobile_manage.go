@@ -18,7 +18,9 @@ func (c androidHomeConfig) canAdmin() bool {
 }
 
 func (c androidHomeConfig) downloads() bool {
-	return c.CanManageOfflineDownload && c.EnableOfflineDownload && c.canAdmin()
+	// Local storage omits ManageUsersRole. The server still checks the signed
+	// account's owner/admin role when issuing CanManageOfflineDownload.
+	return c.CanManageOfflineDownload && c.EnableOfflineDownload && (c.canAdmin() || c.StorageType == "localstorage")
 }
 
 func (a *app) manageUsers() {

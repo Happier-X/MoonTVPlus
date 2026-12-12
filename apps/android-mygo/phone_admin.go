@@ -19,15 +19,22 @@ type adminGroup struct {
 	EnabledApis, Permissions []string
 }
 type adminSource struct {
-	Key, Name string
-	Disabled  bool
+	Key, Name, From               string
+	API, Detail, URL, UA, EPG     string
+	Type, Query, RoomID, Platform string
+	ProxyMode                     json.RawMessage
+	Weight                        float64
+	Disabled                      bool
 }
 type adminSnapshot struct {
 	Role   string
 	Config struct {
-		SiteConfig   map[string]json.RawMessage
-		SourceConfig []adminSource
-		UserConfig   struct{ Tags []adminGroup }
+		SiteConfig                                  map[string]json.RawMessage
+		SourceConfig                                []adminSource
+		LiveConfig, WebLiveConfig, CustomCategories []adminSource
+		ThemeConfig                                 map[string]json.RawMessage
+		WebLiveEnabled                              bool
+		UserConfig                                  struct{ Tags []adminGroup }
 	}
 }
 
@@ -144,6 +151,7 @@ func (a *app) adminSite() {
 					ui.Button("刷新").Disabled(t.busy).OnClick(refresh)
 				})
 				a.siteFields(data, t, refresh)
+				a.sourceSections(data, t, refresh)
 				ui.Text("用户组").Style(titleStyle)
 				editGroup := func(g adminGroup, adding bool) {
 					expanded := ui.NewSignal(false)

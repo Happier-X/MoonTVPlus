@@ -142,6 +142,7 @@ func phoneSeason(title string) int {
 }
 
 type phoneTMDB struct {
+	Backdrop                                                        string
 	TMDBID, MediaType, Title, Poster, Rating, ReleaseDate, Overview string
 	Genres                                                          []struct{ Name string }
 }

@@ -48,6 +48,7 @@ var (
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
 // 字段来源：src/lib/types.ts:228-258。
 type searchResult struct {
+	aggregate     bool
 	routeEpisode  string
 	qualities     []streamQuality
 	skip          *skipConfig
@@ -57,6 +58,7 @@ type searchResult struct {
 	Title         string   `json:"title"`
 	Poster        string   `json:"poster"`
 	Year          string   `json:"year"`
+	Class         string   `json:"class,omitempty"`
 	TypeName      string   `json:"type_name"`
 	Remarks       string   `json:"vod_remarks"`
 	Desc          string   `json:"desc"`

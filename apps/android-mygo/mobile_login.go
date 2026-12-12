@@ -137,11 +137,18 @@ func (a *app) telegramLogin() {
 }
 func (a *app) loginMethods() {
 	type options struct {
+		LoginBackgroundImage                                                                                          string
 		EnableRegistration, EnableTelegramLogin, RegistrationRequireTurnstile, LoginRequireTurnstile, EnableOIDCLogin bool
 	}
 	discovered := ui.NewSignal[*options](nil)
 	t := a.task()
-	ui.Watch(a.siteURL.Get, func(_, _ string) { discovered.Set(nil); t.status.Set("") })
+	ui.Watch(a.siteURL.Get, func(_, _ string) {
+		discovered.Set(nil)
+		t.status.Set("")
+		if a.loginBackground != nil {
+			a.loginBackground.Set("")
+		}
+	})
 	ui.Button("查看本站注册与登录方式").Style(touchStyle, s.Width(s.Fill)).Disabled(func() bool { return t.busy.Get() || a.busy.Get() }).OnClick(func() {
 		base, err := normalizeSiteURL(a.siteURL.Peek())
 		if err != nil || !strings.HasPrefix(base, "https://") {
@@ -163,6 +170,9 @@ func (a *app) loginMethods() {
 				if err != nil {
 					t.status.Set("无法读取登录方式，请重试")
 					return
+				}
+				if a.loginBackground != nil {
+					a.loginBackground.Set(cfg.LoginBackgroundImage)
 				}
 				discovered.Set(&cfg)
 			}

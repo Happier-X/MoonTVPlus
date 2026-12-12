@@ -24,6 +24,11 @@ const (
 )
 
 type settings struct {
+	EpisodeFilter        episodeFilter              `json:"episode_filter,omitzero"`
+	DisableBackdrop      bool                       `json:"tmdb_backdrop_disabled,omitempty"`
+	DisableEpisodeTitles bool                       `json:"disableEpisodeTitleFetch,omitempty"`
+	EpisodeCorrections   map[string]phoneCorrection `json:"episode_corrections,omitempty"`
+
 	SpecialSite          string         `json:"special_site,omitempty"`
 	SpecialUntil         int64          `json:"special_until,omitempty"`
 	Comments             commentOptions `json:"comments,omitzero"`

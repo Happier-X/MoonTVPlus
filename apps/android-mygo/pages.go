@@ -389,7 +389,7 @@ func (a *app) recommendationCard(item recommendation) {
 		meta = strings.TrimSpace(meta + "  ★ " + item.Rate)
 	}
 	if a.mobileConfig != nil {
-		a.discoveryCard(item.Title, meta, item.Poster)
+		a.ratedCard(item.Title, item.Year, item.Poster, item.Rate)
 		return
 	}
 	posterCard(item.Title, meta, item.Poster, func() {
@@ -496,7 +496,11 @@ func (a *app) scopedLibrary(favorite, special bool) {
 		a.backButton()
 		a.contentTitle(title)
 		filter := ui.NewSignal("")
+		var positions *ui.Signal[map[string]int]
 		if runtime.GOOS == "android" {
+			if favorite {
+				positions = a.favoriteProgress(special)
+			}
 			ui.TextInput(filter).Placeholder("搜索片名或来源").Label("筛选"+title).Style(s.Width(s.Fill), s.MinHeight(44))
 		}
 		ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Start)).Disabled(mutating).OnClick(func() { reload.Set(reload.Get() + 1) })
@@ -524,6 +528,24 @@ func (a *app) scopedLibrary(favorite, special bool) {
 							} else {
 								a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", visibleSelection(entries, nil), path, reload, mutating)
 							}
+							openEntry := func(entry libraryEntry) {
+								if entry.Origin == "live" {
+									a.router.Push("/live/channels?" + url.Values{"source": {strings.TrimPrefix(entry.Source, "live_")}, "channel": {strings.TrimPrefix(entry.ID, "live_")}}.Encode())
+								} else if favorite {
+									a.openDetail(entry.Source, entry.ID)
+								} else {
+									a.openHistoryEntry(entry)
+								}
+							}
+							if favorite && controls != nil {
+								mobileGrid(entries, 8, func(e libraryEntry) {
+									a.favoriteCard(e, positions, func() { openEntry(e) }, func(close func()) {
+										a.removeLibraryEntries("取消收藏", "确定移除「"+e.Title+"」？", []string{e.Source + "+" + e.ID}, path, reload, mutating, close)
+									})
+									controls(e)
+								})
+								return
+							}
 							for _, entry := range entries {
 								ui.Column().Style(sectionStyle).Children(func() {
 									meta := entry.SourceName
@@ -536,15 +558,7 @@ func (a *app) scopedLibrary(favorite, special bool) {
 											meta = entry.SourceName + " · " + meta
 										}
 									}
-									a.mediaRow(entry.Title, meta, entry.Cover, func() {
-										if entry.Origin == "live" {
-											a.router.Push("/live/channels?" + url.Values{"source": {strings.TrimPrefix(entry.Source, "live_")}, "channel": {strings.TrimPrefix(entry.ID, "live_")}}.Encode())
-										} else if favorite {
-											a.openDetail(entry.Source, entry.ID)
-										} else {
-											a.openHistoryEntry(entry)
-										}
-									})
+									a.mediaRow(entry.Title, meta, entry.Cover, func() { openEntry(entry) })
 									if !favorite && entry.TotalTime > 0 {
 										ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
 									}

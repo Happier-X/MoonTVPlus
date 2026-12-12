@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"strings"
 	"time"
@@ -17,10 +18,17 @@ type webChannel struct {
 }
 
 func (a *app) webLive() {
+	if !a.mobileConfig.Peek().CanWatchWebLive {
+		ui.Text("没有网络直播权限")
+		return
+	}
 	reload := ui.NewSignal(0)
 	filter, platform := ui.NewSignal(""), ui.NewSignal("全部平台")
 	ui.Column().Style(pageStyle).Children(func() {
-		ui.TextInput(filter).Placeholder("搜索直播间或房间号").Style(s.Width(s.Fill), s.MinHeight(44))
+		ui.Row().Style(rowStyle).Children(func() {
+			ui.TextInput(filter).Placeholder("搜索直播间或房间号").Style(equalCellStyle, s.MinHeight(44))
+			ui.Button("刷新").Style(touchStyle).OnClick(func() { platform.Set("全部平台"); reload.Set(reload.Peek() + 1) })
+		})
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Dynamic(func() {
@@ -28,31 +36,7 @@ func (a *app) webLive() {
 					listPage(a, func(ctx context.Context, c *apiClient) ([]webChannel, error) {
 						return requestJSON[[]webChannel](ctx, c, "/api/web-live/sources")
 					}, func() { reload.Set(reload.Peek() + 1) }, func(items []webChannel) {
-						labels := []string{"全部平台"}
-						seen := map[string]bool{}
-						for _, v := range items {
-							if !seen[v.Platform] {
-								labels = append(labels, v.Platform)
-								seen[v.Platform] = true
-							}
-						}
-						ui.Select(platform, labels).Label("直播平台").Style(touchStyle)
-						ui.Dynamic(func() {
-							found := false
-							q := strings.ToLower(strings.TrimSpace(filter.Get()))
-							for _, v := range items {
-								if platform.Get() != labels[0] && v.Platform != platform.Get() || !strings.Contains(strings.ToLower(v.Name+" "+v.RoomID), q) {
-									continue
-								}
-								found = true
-								ui.Button(v.Name+" · "+v.Platform+" "+v.RoomID).Style(touchStyle, s.Width(s.Fill), s.Justify(s.Start)).OnClick(func() {
-									a.router.Push("/web-live/watch?" + url.Values{"platform": {v.Platform}, "roomId": {v.RoomID}}.Encode())
-								})
-							}
-							if !found {
-								ui.Text("没有匹配的直播间").Style(mutedStyle)
-							}
-						})
+						a.webRooms(items, filter, platform)
 					})
 				})
 			})
@@ -61,6 +45,10 @@ func (a *app) webLive() {
 }
 
 func (a *app) webStream(platform, id string) {
+	if !a.mobileConfig.Peek().CanWatchWebLive {
+		ui.Text("没有网络直播权限")
+		return
+	}
 	reload := ui.NewSignal(0)
 	ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
 		ui.Dynamic(func() {
@@ -173,4 +161,48 @@ func (a *app) externalStream(raw string, flv bool) {
 			t.feedback()
 		})
 	}
+}
+
+func platformName(key string) string {
+	return firstNonempty(map[string]string{"huya": "虎牙", "bilibili": "哔哩哔哩", "douyin": "抖音"}[key], key)
+}
+func (a *app) webRooms(items []webChannel, filter, platform *ui.Signal[string]) {
+	tab := ui.NewSignal("直播间")
+	categoryStrip("网络直播", []string{"直播间", "平台"}, tab)
+	var keys []string
+	counts := map[string]int{}
+	for _, v := range items {
+		if counts[v.Platform] == 0 {
+			keys = append(keys, v.Platform)
+		}
+		counts[v.Platform]++
+	}
+	ui.Dynamic(func() {
+		if tab.Get() == "平台" {
+			for _, key := range keys {
+				ui.Button(fmt.Sprintf("%s · %d 个房间", platformName(key), counts[key])).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { platform.Set(key); tab.Set("直播间") })
+			}
+			return
+		}
+		if platform.Get() != "全部平台" {
+			ui.Button(platformName(platform.Get()) + " · 查看全部平台").Style(touchStyle).OnClick(func() { platform.Set("全部平台") })
+		}
+		q := strings.ToLower(strings.TrimSpace(filter.Get()))
+		found := false
+		for _, v := range items {
+			if platform.Get() != "全部平台" && platform.Get() != v.Platform || !strings.Contains(strings.ToLower(v.Name+" "+v.RoomID), q) {
+				continue
+			}
+			found = true
+			ui.ButtonBase().Label(v.Name + " " + v.RoomID).Style(sectionStyle).OnClick(func() {
+				a.router.Push("/web-live/watch?" + url.Values{"platform": {v.Platform}, "roomId": {v.RoomID}}.Encode())
+			}).Children(func() {
+				ui.Text(v.Name).Style(s.FontWeight(s.Bold), s.SingleLine(true), s.Width(s.Fill))
+				ui.Text(platformName(v.Platform)+" · "+v.RoomID).Style(mutedStyle, s.SingleLine(true))
+			})
+		}
+		if !found {
+			ui.Text("没有匹配的直播间").Style(mutedStyle)
+		}
+	})
 }

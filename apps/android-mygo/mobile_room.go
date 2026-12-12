@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -193,34 +195,48 @@ func (a *app) roomPage() {
 				ui.Dynamic(func() {
 					r := room.Get()
 					if r.ID == "" {
-						id, pw, name := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal("")
-						public := ui.NewSignal(false)
+						tab := ui.NewSignal("创建房间")
+						id, pw, joinPW, name, description := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal("")
+						public := ui.NewSignal(true)
 						screenRoom := ui.NewSignal(false)
 						user := firstNonempty(a.username.Peek(), "访客")
 						enter := func(create bool) {
 							if pending {
 								return
 							}
-							data := map[string]any{"userName": user, "password": strings.TrimSpace(pw.Peek())}
+							password := strings.TrimSpace(joinPW.Peek())
+							if create {
+								password = strings.TrimSpace(pw.Peek())
+							}
+							if utf8.RuneCountInString(password) > 20 {
+								status.Set("密码最多 20 个字符")
+								return
+							}
+							data := map[string]any{"userName": user, "password": password}
 							if create {
 								if strings.TrimSpace(name.Peek()) == "" {
 									status.Set("请输入房间名称")
 									return
 								}
+								if utf8.RuneCountInString(name.Peek()) > 50 || utf8.RuneCountInString(description.Peek()) > 200 {
+									status.Set("房间名最多 50 字，描述最多 200 字")
+									return
+								}
+								data["description"] = strings.TrimSpace(description.Peek())
 								data["name"] = strings.TrimSpace(name.Peek())
 								data["roomType"] = "sync"
 								if screenRoom.Peek() {
 									data["roomType"] = "screen"
 								}
 								data["isPublic"] = public.Peek()
-								request = roomSession{user: user, password: strings.TrimSpace(pw.Peek())}
+								request = roomSession{user: user, password: password}
 								send(roomFrame("room:create", "2", data))
 							} else {
 								if strings.TrimSpace(id.Peek()) == "" {
 									status.Set("请输入房间号")
 									return
 								}
-								request = roomSession{id: strings.TrimSpace(id.Peek()), user: user, password: strings.TrimSpace(pw.Peek())}
+								request = roomSession{id: strings.ToUpper(strings.TrimSpace(id.Peek())), user: user, password: password}
 								send(request.join())
 							}
 							pending = true
@@ -228,43 +244,54 @@ func (a *app) roomPage() {
 						}
 						ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-								ui.TextInput(pw).Password(true).Placeholder("房间密码（可选）").Style(s.Width(s.Fill), s.MinHeight(44))
-								ui.Row().Style(rowStyle).Children(func() {
-									ui.TextInput(id).Placeholder("房间号").Style(equalCellStyle, s.MinHeight(44))
-									ui.Button("加入").Style(touchStyle).OnClick(func() { enter(false) })
-								})
-								ui.Row().Style(rowStyle).Children(func() {
-									ui.TextInput(name).Placeholder("房间名称").Style(equalCellStyle, s.MinHeight(44))
-									ui.Button(func() string {
-										if public.Get() {
-											return "创建公开房"
-										}
-										return "创建私密房"
-									}).Style(touchStyle).OnClick(func() { enter(true) })
-								})
-								ui.Button(func() string {
-									if public.Get() {
-										return "出现在公开列表  ✓"
-									}
-									return "出现在公开列表  ○"
-								}).Style(touchStyle).OnClick(func() { public.Set(!public.Peek()) })
-								ui.Button(func() string {
-									if screenRoom.Get() {
-										return "房间类型 · 屏幕共享"
-									}
-									return "房间类型 · 同步播放"
-								}).Style(touchStyle).OnClick(func() { screenRoom.Set(!screenRoom.Peek()) })
-								ui.Row().Style(rowStyle).Children(func() { ui.Text("公开房间").Style(titleStyle); ui.Button("刷新").OnClick(refresh) })
+								categoryStrip("观影室", []string{"创建房间", "加入房间", "公开房间"}, tab)
 								ui.Dynamic(func() {
-									if len(rooms.Get()) == 0 {
-										ui.Text("暂无公开房间").Style(mutedStyle)
-									}
-									for _, item := range rooms.Get() {
-										label := item.Name
-										if item.RoomType == "screen" {
-											label = "共享 · " + label
-										}
-										ui.Button(fmt.Sprintf("%s · %s · %d 人", label, item.OwnerName, item.MemberCount)).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { id.Set(item.ID); enter(false) })
+									switch tab.Get() {
+									case "加入房间":
+										ui.TextInput(id).Placeholder("房间号").Label("房间号").Style(s.Width(s.Fill), s.MinHeight(44))
+										ui.TextInput(joinPW).Password(true).Placeholder("房间密码（可选）").Style(s.Width(s.Fill), s.MinHeight(44))
+										ui.Button("确认加入").Style(touchStyle, s.Width(s.Fill)).OnClick(func() { enter(false) })
+									case "创建房间":
+										ui.TextInput(description).Placeholder("房间描述（可选）").Style(s.Width(s.Fill), s.MinHeight(44))
+										ui.TextInput(pw).Password(true).Placeholder("房间密码（可选）").Style(s.Width(s.Fill), s.MinHeight(44))
+										ui.Row().Style(rowStyle).Children(func() {
+											ui.TextInput(name).Placeholder("房间名称").Style(equalCellStyle, s.MinHeight(44))
+											ui.Button(func() string {
+												if public.Get() {
+													return "创建公开房"
+												}
+												return "创建私密房"
+											}).Style(touchStyle).OnClick(func() { enter(true) })
+										})
+										ui.Button(func() string {
+											if public.Get() {
+												return "出现在公开列表  ✓"
+											}
+											return "出现在公开列表  ○"
+										}).Style(touchStyle).OnClick(func() { public.Set(!public.Peek()) })
+										ui.Button(func() string {
+											if screenRoom.Get() {
+												return "房间类型 · 屏幕共享"
+											}
+											return "房间类型 · 同步播放"
+										}).Style(touchStyle).OnClick(func() { screenRoom.Set(!screenRoom.Peek()) })
+									case "公开房间":
+										ui.Row().Style(rowStyle).Children(func() { ui.Text("公开房间").Style(titleStyle); ui.Button("刷新").OnClick(refresh) })
+										ui.Dynamic(func() {
+											if len(rooms.Get()) == 0 {
+												ui.Text("暂无公开房间").Style(mutedStyle)
+											}
+											for _, item := range rooms.Get() {
+												label := item.Name
+												if item.RoomType == "screen" {
+													label = "共享 · " + label
+												}
+												ui.Button(fmt.Sprintf("%s · %s · %d 人", label, item.OwnerName, item.MemberCount)).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { id.Set(item.ID); joinPW.Set(""); tab.Set("加入房间") })
+												if item.Description != "" {
+													ui.Text(item.Description).Style(mutedStyle)
+												}
+											}
+										})
 									}
 								})
 							})
@@ -273,7 +300,12 @@ func (a *app) roomPage() {
 					}
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 						ui.Row().Style(rowStyle).Children(func() {
-							ui.Text(r.Name+" · "+r.ID).Style(equalCellStyle, s.SingleLine(true))
+							ui.ButtonBase().Label("复制邀请链接").Style(equalCellStyle, s.MinHeight(44)).OnClick(func() {
+								mygo.Clipboard.WriteText(strings.TrimRight(a.api.base, "/") + "/watch-room?room=" + url.QueryEscape(r.ID))
+							}).Children(func() {
+								ui.Text(r.Name+" · "+r.ID).Style(s.MaxWidth(s.Fill), s.SingleLine(true))
+								ui.Text("复制邀请链接").Style(mutedStyle, s.FontSize(11))
+							})
 							ui.Button("复制房号").Style(touchStyle).OnClick(func() { mygo.Clipboard.WriteText(r.ID) })
 							exit := func() { send(roomFrame("room:leave", "")); leave() }
 							if owner {
@@ -305,6 +337,9 @@ func (a *app) roomPage() {
 						ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 								ui.Dynamic(func() {
+									if r.Description != "" {
+										ui.Text(r.Description).Style(mutedStyle)
+									}
 									names := []string{}
 									for _, m := range members.Get() {
 										name := m.Name
