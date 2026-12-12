@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -214,100 +213,36 @@ func mergeSiteFields(original, current map[string]json.RawMessage, values map[st
 	}
 	return current, nil
 }
-func (a *app) siteFields(data adminSnapshot, t mobileTask, refresh func()) {
-	show := ui.NewSignal(false)
-	ui.Button("名称、公告与浏览设置").Style(touchStyle, s.Width(s.Fill)).OnClick(func() { show.Set(!show.Peek()) })
-	ui.Show(show, func() {
-		fields := data.Config.SiteConfig
-		inputs := map[string]*ui.Signal[string]{}
-		toggles := map[string]*ui.Signal[bool]{}
-		for _, field := range []struct{ key, label string }{{"SiteName", "站点名称"}, {"Announcement", "公告"}, {"SearchDownstreamMaxPage", "搜索最大页数"}, {"SiteInterfaceCacheTime", "接口缓存秒数"}} {
-			value := configValue[string](fields, field.key)
-			if field.key != "SiteName" && field.key != "Announcement" {
-				value = strconv.Itoa(configValue[int](fields, field.key))
+func (a *app) saveSiteFields(data adminSnapshot, t mobileTask, refresh func(), values map[string]any) {
+	fields := data.Config.SiteConfig
+	t.busy.Set(true)
+	t.status.Set("")
+	ctx, cancel := context.WithTimeout(t.ctx, 20*time.Second)
+	a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
+		current, err := c.adminState(ctx, data.Role)
+		if err == nil {
+			var patch map[string]json.RawMessage
+			patch, err = mergeSiteFields(fields, current.Config.SiteConfig, values)
+			if err == nil {
+				err = validateSiteChanges(patch, values, current.Config.UserConfig.Tags)
 			}
-			signal := ui.NewSignal(value)
-			inputs[field.key] = signal
-			ui.Text(field.label).Style(mutedStyle)
-			ui.TextInput(signal).ReadOnly(t.busy).Style(s.Width(s.Fill), s.MinHeight(44))
+			if err == nil {
+				var b []byte
+				b, err = c.do(ctx, "POST", "/api/admin/site", patch)
+				var reply struct{ OK bool }
+				if err == nil && (json.Unmarshal(b, &reply) != nil || !reply.OK) {
+					err = errors.New("站点未确认修改")
+				}
+			}
 		}
-		for _, v := range []struct{ key, label string }{{"EnableComments", "豆瓣评论"}, {"FluidSearch", "流式搜索"}, {"DanmakuAutoLoadDefault", "默认加载弹幕"}, {"EnableRegistration", "用户注册"}} {
-			if _, ok := fields[v.key]; !ok {
-				continue
-			}
-			on := ui.NewSignal(configValue[bool](fields, v.key))
-			toggles[v.key] = on
-			ui.Button(func() string {
-				if on.Get() {
-					return v.label + " · 开"
-				}
-				return v.label + " · 关"
-			}).Style(touchStyle).Disabled(t.busy).OnClick(func() { on.Set(!on.Peek()) })
-		}
-		mode := ui.NewSignal(configValue[string](fields, "AnnouncementDisplayMode"))
-		ui.Button(func() string {
-			if mode.Get() == "every" {
-				return "每次显示公告"
-			}
-			return "更新后显示一次"
-		}).Style(touchStyle).Disabled(t.busy).OnClick(func() {
-			if mode.Peek() == "every" {
-				mode.Set("once")
-			} else {
-				mode.Set("every")
-			}
-		})
-		confirmedAdminAction(t, "保存站点配置", "保存当前站点设置？此操作会影响全站用户。", func() {
-			values := map[string]any{}
-			for key, input := range inputs {
-				if key == "SiteName" || key == "Announcement" {
-					values[key] = input.Peek()
-					continue
-				}
-				n, err := strconv.Atoi(strings.TrimSpace(input.Peek()))
-				if err != nil || n < 0 {
-					t.status.Set("页数和缓存秒数需为非负整数")
-					return
-				}
-				values[key] = n
-			}
-			if strings.TrimSpace(inputs["SiteName"].Peek()) == "" {
-				t.status.Set("站点名称不能为空")
+		return func() {
+			t.busy.Set(false)
+			if err != nil {
+				t.status.Set(humanError(err))
 				return
 			}
-			for key, on := range toggles {
-				values[key] = on.Peek()
-			}
-			if mode.Peek() != "" {
-				values["AnnouncementDisplayMode"] = mode.Peek()
-			}
-			t.busy.Set(true)
-			t.status.Set("")
-			ctx, cancel := context.WithTimeout(t.ctx, 20*time.Second)
-			a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
-				current, err := c.adminState(ctx, data.Role)
-				if err == nil {
-					var patch map[string]json.RawMessage
-					patch, err = mergeSiteFields(fields, current.Config.SiteConfig, values)
-					if err == nil {
-						var b []byte
-						b, err = c.do(ctx, "POST", "/api/admin/site", patch)
-						var reply struct{ OK bool }
-						if err == nil && (json.Unmarshal(b, &reply) != nil || !reply.OK) {
-							err = errors.New("站点未确认修改")
-						}
-					}
-				}
-				return func() {
-					t.busy.Set(false)
-					if err != nil {
-						t.status.Set(humanError(err))
-						return
-					}
-					t.status.Set("站点已更新")
-					refresh()
-				}
-			})
-		})
+			t.status.Set("站点已更新")
+			refresh()
+		}
 	})
 }

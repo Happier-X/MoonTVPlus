@@ -42,6 +42,52 @@ func TestSiteAuthorizationBoundary(t *testing.T) {
 		t.Fatal("missed warning")
 	}
 }
+
+func TestAdminSiteOptions(t *testing.T) {
+	groups := []adminGroup{{Name: "学生"}}
+	seen := map[string]siteField{}
+	for _, section := range siteSections(groups) {
+		for _, f := range section.fields {
+			if seen[f.key].key != "" {
+				t.Fatal("duplicate", f.key)
+			}
+			seen[f.key] = f
+			if f.kind == "select" && len(f.choices) < 2 {
+				t.Fatal("empty options", f.key)
+			}
+		}
+	}
+	check := func(cfg map[string]any, wantError bool) {
+		t.Helper()
+		raw, _ := json.Marshal(cfg)
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateSiteChanges(m, cfg, groups); (err != nil) != wantError {
+			t.Fatal("validation", err)
+		}
+	}
+	check(map[string]any{"EnableOIDCLogin": true}, true)
+	check(map[string]any{"OIDCTokenEndpoint": "http://example.org/api"}, true)
+	check(map[string]any{"OIDCTokenEndpoint": "https://example.org/api"}, false)
+	check(map[string]any{"OIDCMinTrustLevel": 5}, true)
+	check(map[string]any{"RegistrationRequireTurnstile": true, "TurnstileSiteKey": "public"}, true)
+	check(map[string]any{"LoginRequireTurnstile": true, "TurnstileSiteKey": "public", "TurnstileSecretKey": "example"}, false)
+	check(map[string]any{"RequireRegistrationInviteCode": true, "RegistrationInviteCode": " "}, true)
+	for _, v := range []string{"学生", "过期", ""} {
+		x, err := seen["DefaultUserTags"].parse(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(map[string]any{"DefaultUserTags": x}, v == "过期")
+	}
+	for _, key := range []string{"TurnstileSecretKey", "RegistrationInviteCode", "OIDCClientSecret", "TMDBApiKey", "DanmakuApiToken"} {
+		if seen[key].kind != "secret" {
+			t.Fatal("unmasked", key)
+		}
+	}
+}
 func TestAdminScopeAndMerge(t *testing.T) {
 	if canAssign("admin", "self", "admin", "other") || canAssign("admin", "self", "owner", "owner") || canAssign("user", "self", "user", "other") || !canAssign("admin", "self", "user", "other") || !canAssign("owner", "self", "admin", "other") {
 		t.Fatal("permissions")
