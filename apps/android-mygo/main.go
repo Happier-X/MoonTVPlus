@@ -289,7 +289,7 @@ func (a *app) signedInRoutes() {
 			r.Title("频道")
 			a.subpage("频道列表", func() {
 				if runtime.GOOS == "android" {
-					a.androidPlaybackWhileVisible(r.Path(), func() { a.livePage(r.Query("source")) })
+					a.androidPlaybackWhileVisible(r.Path(), func() { a.mobileTV(r.Query("source"), r.Query("channel")) })
 				} else {
 					a.livePage(r.Query("source"))
 				}

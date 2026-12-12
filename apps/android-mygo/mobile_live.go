@@ -96,27 +96,7 @@ func (a *app) webStream(platform, id string) {
 						// MediaPlayer cannot send the session cookie to the site's stream proxy.
 						a.playVideo(v.OriginalURL, true, title)
 					}
-					if shareableStream(a.api.base, v.OriginalURL) {
-						ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
-							t := a.task()
-							confirm := ui.NewSignal(false)
-							ui.Button("用其他播放器打开").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
-							ui.AlertDialog(confirm, "打开直播", "所选应用将获得临时直播地址。请选择可信的播放器。", ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "选择播放器", OnClick: func() {
-								t.busy.Set(true)
-								ctx, cancel := context.WithTimeout(t.ctx, 8*time.Second)
-								a.runRequest(ctx, cancel, func(ctx context.Context, _ *apiClient) func() {
-									err := mygo.Native(moonAndroidPlugin).Call(ctx, "openLive", map[string]any{"url": v.OriginalURL, "flv": flv}, nil)
-									return func() {
-										t.busy.Set(false)
-										if err != nil {
-											t.status.Set("无法打开系统播放器选择器")
-										}
-									}
-								})
-							}})
-							t.feedback()
-						})
-					}
+					a.externalStream(v.OriginalURL, flv)
 				}
 				ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 					ui.Button("刷新直播地址").Style(touchStyle).OnClick(func() { reload.Set(reload.Peek() + 1) })
@@ -170,4 +150,27 @@ type webStreamData struct{ Title, Name, OriginalURL, URL string }
 
 func (c *apiClient) webStreamData(ctx context.Context, platform, id string) (webStreamData, error) {
 	return requestJSON[webStreamData](ctx, c, "/api/web-live/stream?"+url.Values{"platform": {platform}, "roomId": {id}}.Encode())
+}
+func (a *app) externalStream(raw string, flv bool) {
+	if shareableStream(a.api.base, raw) {
+		ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+			t := a.task()
+			confirm := ui.NewSignal(false)
+			ui.Button("用其他播放器打开").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
+			ui.AlertDialog(confirm, "打开直播", "所选应用将获得临时直播地址。请选择可信的播放器。", ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "选择播放器", OnClick: func() {
+				t.busy.Set(true)
+				ctx, cancel := context.WithTimeout(t.ctx, 8*time.Second)
+				a.runRequest(ctx, cancel, func(ctx context.Context, _ *apiClient) func() {
+					err := mygo.Native(moonAndroidPlugin).Call(ctx, "openLive", map[string]any{"url": raw, "flv": flv}, nil)
+					return func() {
+						t.busy.Set(false)
+						if err != nil {
+							t.status.Set("无法打开系统播放器选择器")
+						}
+					}
+				})
+			}})
+			t.feedback()
+		})
+	}
 }

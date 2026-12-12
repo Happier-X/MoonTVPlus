@@ -51,6 +51,7 @@ type searchResult struct {
 	qualities     []streamQuality
 	skip          *skipConfig
 	short         bool
+	live          bool
 	ID            string   `json:"id"`
 	Title         string   `json:"title"`
 	Poster        string   `json:"poster"`

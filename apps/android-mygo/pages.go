@@ -520,11 +520,12 @@ func (a *app) libraryPage(favorite bool) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Dynamic(func() {
 					reload.Get()
+					includeLive := runtime.GOOS == "android" && favorite && a.mobileConfig.Get().CanWatchLive
 					if !favorite {
 						a.historyRevision.Get()
 					}
 					listPage(a, func(ctx context.Context, client *apiClient) ([]libraryEntry, error) {
-						return readLibrary(ctx, client, path)
+						return readAccountLibrary(ctx, client, path, includeLive)
 					}, func() { reload.Set(reload.Get() + 1) }, func(entries []libraryEntry) {
 						ui.Dynamic(func() {
 							q := strings.ToLower(strings.TrimSpace(filter.Get()))
@@ -542,6 +543,9 @@ func (a *app) libraryPage(favorite bool) {
 							for _, entry := range entries {
 								ui.Column().Style(sectionStyle).Children(func() {
 									meta := entry.SourceName
+									if entry.Origin == "live" {
+										meta = "直播 · " + meta
+									}
 									if !favorite {
 										meta = entry.watchLabel()
 										if entry.SourceName != "" {
@@ -549,7 +553,9 @@ func (a *app) libraryPage(favorite bool) {
 										}
 									}
 									a.mediaRow(entry.Title, meta, entry.Cover, func() {
-										if favorite {
+										if entry.Origin == "live" {
+											a.router.Push("/live/channels?" + url.Values{"source": {strings.TrimPrefix(entry.Source, "live_")}, "channel": {strings.TrimPrefix(entry.ID, "live_")}}.Encode())
+										} else if favorite {
 											a.openDetail(entry.Source, entry.ID)
 										} else {
 											a.openHistoryEntry(entry)
@@ -716,14 +722,9 @@ func (a *app) livePage(source string) {
 			})
 			a.playVideo(channel.URL, true, channel.Name)
 			stop := func() { selected.Set(liveItem{}) }
-			if runtime.GOOS == "android" {
-				ui.Shortcut(0, ui.KeyBack, stop)
-				ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Button("返回频道列表").Style(touchStyle).OnClick(stop); a.epg(source, channel.TVGID) })
-			} else {
-				ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
-					ui.Button("返回频道列表").Style(touchStyle).OnClick(stop)
-				})
-			}
+			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+				ui.Button("返回频道列表").Style(touchStyle).OnClick(stop)
+			})
 		})
 		ui.Show(func() bool { return selected.Get().URL == "" }, func() {
 			if source != "" {
@@ -736,20 +737,6 @@ func (a *app) livePage(source string) {
 						listPage(a, func(ctx context.Context, client *apiClient) ([]liveItem, error) {
 							return client.liveItems(ctx, source)
 						}, func() { reload.Set(reload.Get() + 1) }, func(items []liveItem) {
-							group := ui.NewSignal("全部分组")
-							if source != "" && runtime.GOOS == "android" {
-								groups := []string{"全部分组"}
-								seen := map[string]bool{"": true}
-								for _, v := range items {
-									if !seen[v.Group] {
-										seen[v.Group] = true
-										groups = append(groups, v.Group)
-									}
-								}
-								if len(groups) > 1 {
-									ui.Select(group, groups).Label("频道分组").Style(touchStyle)
-								}
-							}
 							ui.Dynamic(func() {
 								query := strings.ToLower(strings.TrimSpace(filter.Get()))
 								count := 0
@@ -758,7 +745,7 @@ func (a *app) livePage(source string) {
 										ui.Button(item.Name).Style(touchStyle, s.Width(s.Fill), s.Justify(s.Start)).OnClick(func() {
 											a.router.Push("/live/channels?source=" + url.QueryEscape(item.Key))
 										})
-									} else if item.URL != "" && (group.Get() == "全部分组" || item.Group == group.Get()) && strings.Contains(strings.ToLower(item.Name+" "+item.Group), query) {
+									} else if item.URL != "" && strings.Contains(strings.ToLower(item.Name+" "+item.Group), query) {
 										count++
 										ui.Button(strings.TrimSpace(item.Name+"  "+item.Group)).
 											Style(touchStyle, s.Width(s.Fill), s.Justify(s.Start)).OnClick(func() { selected.Set(item) })

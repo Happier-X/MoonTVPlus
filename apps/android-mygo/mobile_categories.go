@@ -98,7 +98,7 @@ func (a *app) mobileResults(matches, all []searchResult) {
 			a.resultCard(item)
 			return
 		}
-		homeCard(item.Title, fmt.Sprintf("%s · %d 个片源", item.Year, len(sources)), item.Poster, 2.0/3, func() { choices = sources; open.Set(true) })
+		homeCard(item.Title, fmt.Sprintf("%s · %d 个片源", item.Year, len(sources)), item.Poster, 2.0/3, func() { choices = sources; open.Set(true) }, a.holdCard(item, false, func() { choices = sources; open.Set(true) }))
 	})
 	mobile.Sheet(open, mobile.SheetOptions{Label: "选择片源", Detents: []float32{.6, .9}}, func() {
 		if len(choices) == 0 {
