@@ -42,6 +42,24 @@ func TestSiteAuthorizationBoundary(t *testing.T) {
 		t.Fatal("missed warning")
 	}
 }
+func TestPhoneTMDBEpisodes(t *testing.T) {
+	for title, want := range map[string]int{"片名 第 2 季": 2, "剧名 Season 3": 3, "标题 S04": 4, "片名": 1, "第0部": 1} {
+		if phoneSeason(title) != want {
+			t.Fatal(title)
+		}
+	}
+	c := newAPIClient("https://site.example", "")
+	c.http.Transport = updateRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.RequestURI() != "/api/tmdb/episodes?id=42&season=3" {
+			t.Fatal(r.URL)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"episodes":[{"episode_number":3,"name":"三"},{"episode_number":1,"name":"一"},{"episode_number":4,"name":"四"},{"episode_number":2,"name":" "}]}`))}, nil
+	})
+	episodes, err := c.phoneSeasonEpisodes(t.Context(), 42, 3, 3)
+	if err != nil || len(episodes) != 2 || episodes[0].Name != "一" || episodes[1].Number != 3 {
+		t.Fatal(episodes, err)
+	}
+}
 
 func TestAdminSiteOptions(t *testing.T) {
 	groups := []adminGroup{{Name: "学生"}}

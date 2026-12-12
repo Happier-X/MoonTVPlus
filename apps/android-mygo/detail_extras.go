@@ -48,6 +48,10 @@ func (a *app) detailExtras(detail *searchResult) {
 			a.searchNow()
 		})
 	}
+	if a.mobileConfig != nil {
+		a.tmdbSheet(detail, func(i int) { a.openPlayback(*detail, i, 0) })
+		return
+	}
 	a.optionalDetail("TMDB 补充资料", func(ctx context.Context, client *apiClient) ([]string, error) {
 		return client.tmdbDetail(ctx, detail)
 	}, nil)
