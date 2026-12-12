@@ -33,6 +33,9 @@ func (p settings) seekSeconds() int64 {
 
 func (a *app) playbackPreferences() {
 	ui.Text("播放设置").Style(titleStyle)
+	a.playbackOptions(runtime.GOOS == "android")
+}
+func (a *app) playbackOptions(phone bool) {
 	prefs := a.store.loadSettings()
 	problem := ui.NewSignal("")
 	save := func(change func(*settings)) bool {
@@ -54,7 +57,7 @@ func (a *app) playbackPreferences() {
 			autoNext.Set(next)
 		}
 	})
-	if runtime.GOOS == "android" {
+	if phone {
 		cache := ui.NewSignal(prefs.NextEpisodePreCache)
 		ui.Button(func() string {
 			if cache.Get() {

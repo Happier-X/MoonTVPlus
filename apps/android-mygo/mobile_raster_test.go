@@ -53,8 +53,12 @@ func TestPhoneRaster(t *testing.T) {
 		ui.Current().SetTheme(theme)
 		a.mobileBrowseShell("首页", func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 8), s.Gap(12)).Children(func() {
-				a.homeHeading("继续观看", "/history")
-				a.androidHomeContinueCards([]libraryEntry{{playRecord: playRecord{Title: "一段很长的影片标题，用于检查截断", Index: 3, TotalEpisodes: 10, PlayTime: 88.5, TotalTime: 151}}, {playRecord: playRecord{Title: "第二部", Index: 1, TotalEpisodes: 5, PlayTime: 3, TotalTime: 50}}})
+				ui.Row().Style(rowStyle, s.Gap(8), s.Justify(s.End)).Children(func() {
+					homeAction("直链播放", menuIconPaths["直链播放"], func() {})
+					homeAction("源站寻片", "M3 5h18 M3 12h9 M3 19h9 M16 10l6 5-6 5z", func() {})
+				})
+				a.continueHeading(ui.NewSignal(false), ui.NewSignal(false))
+				a.androidHomeContinueCards([]libraryEntry{{NewEpisodes: 2, playRecord: playRecord{Title: "一段很长的影片标题，用于检查截断", Index: 3, TotalEpisodes: 10, PlayTime: 88.5, TotalTime: 151}}, {playRecord: playRecord{Title: "第二部", Index: 1, TotalEpisodes: 5, PlayTime: 3, TotalTime: 50}}})
 				for _, name := range []string{"热门电影", "热门剧集"} {
 					a.homeHeading(name, "/browse/movie")
 					homeShelf(name, 96, []string{"片名", "较长的片名检查换行", "第三部", "第四部"}, func(title string) { homeCard(title, "2025 · 评分 8.5", "", 2.0/3, func() {}) })

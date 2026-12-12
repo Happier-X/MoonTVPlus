@@ -1,52 +1,101 @@
 package main
 
 import (
+	"github.com/egoist/mygo"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
+type phoneTab struct{ label, path, icon string }
+
+func phoneTabs(c androidHomeConfig, custom bool) []phoneTab {
+	tabs := []phoneTab{{"首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z"}}
+	for _, cat := range browseCategories {
+		tabs = append(tabs, phoneTab{cat.label, cat.path(), cat.icon})
+	}
+	for _, opt := range []struct {
+		enabled           bool
+		label, path, icon string
+	}{
+		{c.CanWatchLive, "电视直播", "/live", "M3 5h18v13H3z M10 9l5 3-5 3z M8 21h8"},
+		{c.CanWatchWebLive, "网络直播", "/web-live", menuIconPaths["网络直播"]},
+		{c.AdvancedRecommendationEnabled, "高级推荐", "/advanced", "M15 9a6 6 0 1 1-12 0 6 6 0 1 1 12 0 M21 15a6 6 0 1 1-12 0 6 6 0 1 1 12 0"},
+		{c.WatchRoom.Enabled, "观影室", "/watch-room", menuIconPaths["用户管理"]},
+		{custom, "自定义", "/custom", menuIconPaths["我的收藏"]},
+	} {
+		if opt.enabled {
+			tabs = append(tabs, phoneTab{opt.label, opt.path, opt.icon})
+		}
+	}
+	return tabs
+}
+
 func (a *app) mobileBrowseShell(title string, content func()) {
 	cfg := a.mobileConfig
 	menu := ui.NewSignal(false)
-	size := ui.Current().Size()
+	view := ui.Current()
+	size := view.Size()
+	nav := ui.NewScrollState()
+	tabs := func() []phoneTab { return phoneTabs(cfg.Get(), a.categories != nil && len(a.categories.Get()) > 0) }
+	ui.Effect(func() {
+		path := a.router.Path()
+		for i, tab := range tabs() {
+			if tab.path == path {
+				nav.ScrollTo(float32(max(0, i-4))*size.Get().Width/5, 0)
+				break
+			}
+		}
+	})
+	bars := func() bool { return a.fullscreen == nil || !a.fullscreen.Get() }
 	cell := s.Of(s.Shrink(0), s.Dynamic(func() s.Attr { return s.Width(size.Get().Width / 5) }))
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Row().Style(rowStyle, s.Height(48), s.Padding(0, 16), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
-			headerButton("搜索", searchGlyph, s.Palette.Text, func() { a.notice.Set(""); a.router.Push("/search") })
-			ui.ButtonBase().Label("返回首页").Style(equalCellStyle).OnClick(func() {
-				if a.router.Path() != "/" {
-					a.router.Replace("/")
-				}
-			}).Children(func() {
-				ui.Text(func() string { return firstNonempty(cfg.Get().SiteName, "MoonTVPlus") }).Role(ui.RoleHeading).Level(1).Style(brandStyle, s.TextColor(s.Palette.Accent), s.FontSize(24), s.SingleLine(true), s.TextAlign(s.Center), s.Width(s.Fill))
+		ui.Show(bars, func() {
+			ui.Row().Style(rowStyle, s.Gap(0), s.Height(48), s.Padding(0, 16), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
+				ui.Row().Style(s.Width(88), s.Gap(8)).Children(func() {
+					headerButton("搜索", searchGlyph, s.Palette.Text, func() {
+						if a.router.Path() != "/search" {
+							a.notice.Set("")
+							a.router.Push("/search")
+						}
+					})
+					if title == "电视直播" {
+						headerButton("返回上一级", upIcon, s.Palette.Text, func() {
+							if a.router.CanGoBack() {
+								a.router.Back()
+							} else {
+								a.router.Replace("/")
+							}
+						})
+					}
+				})
+				ui.ButtonBase().Label("返回首页").Style(equalCellStyle).OnClick(func() {
+					if a.router.Path() != "/" {
+						a.router.Replace("/")
+					}
+				}).Children(func() {
+					ui.Text(func() string { return firstNonempty(cfg.Get().SiteName, "MoonTVPlus") }).Role(ui.RoleHeading).Level(1).Style(brandStyle, s.TextColor(s.Palette.Accent), s.FontSize(24), s.SingleLine(true), s.TextAlign(s.Center), s.Width(s.Fill))
+				})
+				ui.Dynamic(func() {
+					if view.Theme().Dark {
+						headerButton("切换浅色", sunGlyph, s.Palette.Text, func() { a.setTheme(mygo.ThemeLight) })
+					} else {
+						headerButton("切换深色", moonGlyph, s.Palette.Text, func() { a.setTheme(mygo.ThemeDark) })
+					}
+				})
+				ui.Box().Style(s.Width(8))
+				headerButton("我的", accountGlyph, s.Palette.Accent, func() { menu.Set(true) })
 			})
-			headerButton("我的", accountGlyph, s.Palette.Accent, func() { menu.Set(true) })
 		})
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(content)
-		ui.Row().Role(ui.RoleScroll).Label(title+"导航").Style(rowStyle, s.Overflow(s.ScrollX), s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
-			a.browseTabStyled("首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z", cell)
-			for _, c := range browseCategories {
-				a.browseTabStyled(c.label, c.path(), c.icon, cell)
-			}
-			ui.Dynamic(func() {
-				c := cfg.Get()
-				if c.CanWatchLive {
-					a.browseTabStyled("电视直播", "/live", "M3 5h18v14H3z M10 9l5 3-5 3z", cell)
-				}
-				if c.CanWatchWebLive {
-					a.browseTabStyled("网络直播", "/web-live", "M2 12h20 M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20 M12 2q-9 10 0 20 9-10 0-20", cell)
-				}
-				if a.categories != nil && len(a.categories.Get()) > 0 {
-					a.browseTabStyled("自定义", "/custom", "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 17h7 M17 14v7", cell)
-				}
-				if c.WatchRoom.Enabled {
-					a.browseTabStyled("观影室", "/watch-room", "M3 4h18v13H3z M8 21h8 M12 17v4 M10 8l5 3-5 3z", cell)
-				}
-				if c.AdvancedRecommendationEnabled {
-					a.browseTabStyled("高级推荐", "/advanced", "M12 3l2.8 5.7 6.2 .9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z", cell)
-				}
+		ui.Show(bars, func() {
+			ui.Row().TrackScroll(nav).Role(ui.RoleScroll).Label(title+"导航").Style(rowStyle, s.Overflow(s.ScrollX), s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
+				ui.Dynamic(func() {
+					for _, t := range tabs() {
+						a.browseTabStyled(t.label, t.path, t.icon, cell)
+					}
+				})
 			})
 		})
 	})
@@ -86,7 +135,6 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 					link := func(name, path string) { menuAction(name, func() { menu.Set(false); a.router.Push(path) }) }
 					ui.Show(func() bool { c := cfg.Get(); return c.StorageType != "" && c.StorageType != "localstorage" }, func() { link("通知中心", "/notifications") })
 					link("我的收藏", "/favorites")
-					link("观看历史", "/history")
 					link("账号与设置", "/account")
 					a.mobileExtras(menu)
 					ui.Show(func() bool { return cfg.Get().Announcement != "" }, func() {
@@ -99,6 +147,8 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 	})
 }
 
+var sunGlyph = playbackIcon("M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0 M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1 1 M18 18l1 1 M5 19l1-1 M18 6l1-1")
+var moonGlyph = playbackIcon("M20.9 13.4A9 9 0 0 1 10.6 3.1 9 9 0 1 0 20.9 13.4Z")
 var accountGlyph = playbackIcon("M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M4 21v-2a6 5 0 0 1 6-5h4a6 5 0 0 1 6 5v2")
 var searchGlyph = playbackIcon("M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6")
 
@@ -135,7 +185,7 @@ func menuAction(name string, click func()) {
 	}
 	ui.ButtonBase().Label(name).Style(s.Width(s.Fill), s.MinHeight(40), s.Padding(0, 10), s.Radius(10)).OnClick(click).Children(func() {
 		ui.Row().Style(rowStyle).Children(func() {
-			ui.Icon(playbackIcon(path)).Style(s.Width(18), s.Height(18), mutedStyle)
+			ui.Icon(playbackIcon(path)).Style(s.Width(16), s.Height(16), mutedStyle)
 			ui.Text(name).Style(s.FontSize(14))
 		})
 	})
@@ -151,22 +201,23 @@ func (a *app) mobileExtras(menu *ui.Signal[bool]) {
 			}
 			ui.Button(name).Style(touchStyle).OnClick(func() { a.router.Push(path) })
 		}
-		if c.WatchRoom.Enabled {
-			link("观影室", "/watch-room")
-		}
-		if a.categories != nil && len(a.categories.Get()) > 0 {
-			link("自定义", "/custom")
-		}
-		if c.canAdmin() {
+		if c.canAdmin() && c.StorageType != "localstorage" {
 			link("用户管理", "/admin/users")
 		}
 		if c.downloads() {
 			link("离线任务", "/downloads")
 		}
 		if menu != nil {
+			link("观看历史", "/history")
 			link("本机下载", "/phone-downloads")
 			link("短剧", "/shorts")
 			link("直链播放", "/direct")
+		}
+		if c.WatchRoom.Enabled {
+			link("观影室", "/watch-room")
+		}
+		if a.categories != nil && len(a.categories.Get()) > 0 {
+			link("自定义", "/custom")
 		}
 		if strings.HasPrefix(a.api.base, "https://") {
 			link("扫码授权", "/scan-login")

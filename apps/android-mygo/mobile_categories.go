@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"slices"
 
 	"encoding/json"
 	"fmt"
@@ -72,18 +73,34 @@ func (a *app) customPage() {
 		}
 		labels := []string{}
 		for _, v := range items {
-			labels = append(labels, firstNonempty(v.Name, v.Query))
-		}
-		selected := ui.NewSignal(0)
-		ui.Row().Style(rowStyle, s.Overflow(s.ScrollX)).Children(func() {
-			for i, label := range labels {
-				ui.Button(label).Style(touchStyle, s.Shrink(0)).Disabled(func() bool { return selected.Get() == i }).OnClick(func() { selected.Set(i) })
+			label := "电影"
+			if v.Type == "tv" {
+				label = "电视剧"
 			}
-		})
+			if !slices.Contains(labels, label) {
+				labels = append(labels, label)
+			}
+		}
+		ui.Text("自定义").Style(titleStyle, s.FontSize(24))
+		ui.Text("来自豆瓣的精选内容").Style(mutedStyle)
+		kind := ui.NewSignal(labels[0])
+		categoryStrip("分类", labels, kind)
 		ui.Dynamic(func() {
-			item := items[selected.Get()]
-			a.doubanFeed(scroll, func(n int) string {
-				return "/api/douban?" + url.Values{"type": {item.Type}, "tag": {item.Query}, "pageSize": {"25"}, "pageStart": {strconv.Itoa(n)}}.Encode()
+			var names []string
+			var options []customCategory
+			for _, v := range items {
+				if (kind.Get() == "电视剧") == (v.Type == "tv") {
+					names = append(names, firstNonempty(v.Name, v.Query))
+					options = append(options, v)
+				}
+			}
+			selected := ui.NewSignal(names[0])
+			categoryStrip("类型", names, selected)
+			ui.Dynamic(func() {
+				item := options[slices.Index(names, selected.Get())]
+				a.doubanFeed(scroll, func(n int) string {
+					return "/api/douban?" + url.Values{"type": {item.Type}, "tag": {item.Query}, "pageSize": {"25"}, "pageStart": {strconv.Itoa(n)}}.Encode()
+				})
 			})
 		})
 	})

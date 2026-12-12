@@ -88,18 +88,18 @@ func (a *app) androidWatchDetails(detail *searchResult, index int, choice androi
 							playbackIconButton("下一集", videoNext, s.Palette.Text, func() { choice.selectEpisode(index + 1) })
 						}
 					})
-					tools()
 					watchChoiceTabs(detail, sourceTab, choice)
-					height := 224
+					height := 280
 					if len(detail.Episodes) <= 1 {
 						height = 146
 					}
 					ui.Column().Style(s.Width(s.Fill), s.Height(height), s.MinHeight(0)).Children(func() {
 						watchChoiceBody(detail, index, sourceTab, choice)
 					})
+					tools()
 				})
 				ui.Column().Style(sectionStyle).Children(func() {
-					ui.Text(detail.Title).Role(ui.RoleHeading).Level(2).Style(titleStyle)
+					ui.Text(detail.Title).Role(ui.RoleHeading).Level(2).Style(titleStyle, s.Width(s.Fill), s.FontSize(26), s.TextAlign(s.Center))
 					if meta := compactPlaybackMeta(detail.Year, detail.TypeName, detail.Remarks); len(meta) > 0 {
 						ui.Text(strings.Join(meta, " · ")).Style(mutedStyle)
 					}
@@ -172,18 +172,53 @@ func watchChoiceBody(detail *searchResult, index int, sourceTab *ui.Signal[bool]
 			})
 		})
 	}, func() {
-		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				androidEpisodeChoices(detail, index, 0, len(detail.Episodes), choice.selectEpisode)
-			})
-		})
+		episodeOrder(detail, index, choice.selectEpisode, true)
+	})
+}
+
+func episodeOrder(detail *searchResult, current int, open func(int), scroll bool) {
+	reverse := ui.NewSignal(false)
+	ui.Row().Style(rowStyle).Children(func() {
+		if !scroll {
+			ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle, equalCellStyle)
+		} else {
+			ui.Text(fmt.Sprintf("共 %d 集", len(detail.Episodes))).Style(mutedStyle, equalCellStyle)
+		}
+		ui.Button(func() string {
+			if reverse.Get() {
+				return "正序"
+			}
+			return "倒序"
+		}).Style(s.MinHeight(36)).OnClick(func() { reverse.Set(!reverse.Peek()) })
+	})
+	ui.Dynamic(func() {
+		desc := reverse.Get()
+		draw := func() { orderedEpisodes(detail, current, 0, len(detail.Episodes), open, desc) }
+		if !scroll {
+			draw()
+			return
+		}
+		pos := ui.NewScrollState()
+		row := current
+		if desc {
+			row = len(detail.Episodes) - 1 - current
+		}
+		pos.ScrollTo(0, float32(max(0, row/3-1)*50))
+		ui.ScrollView().TrackScroll(pos).Style(scrollBodyStyle).Children(func() { ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(draw) })
 	})
 }
 
 func androidEpisodeChoices(detail *searchResult, current, start, end int, selectEpisode func(int)) {
+	orderedEpisodes(detail, current, start, end, selectEpisode, false)
+}
+func orderedEpisodes(detail *searchResult, current, start, end int, selectEpisode func(int), reverse bool) {
 	for first := start; first < end; first += 3 {
 		ui.Row().Style(rowStyle, s.Gap(4)).Children(func() {
-			for index := first; index < min(first+3, end); index++ {
+			for slot := first; slot < min(first+3, end); slot++ {
+				index := slot
+				if reverse {
+					index = end - 1 - (slot - start)
+				}
 				ui.Column().Style(equalCellStyle).Children(func() {
 					label := episodeLabel(detail, index)
 					if index == current {
@@ -191,7 +226,7 @@ func androidEpisodeChoices(detail *searchResult, current, start, end int, select
 							ui.Text(label).Style(s.TextColor(s.Hex("#ffffff")), s.SingleLine(true), s.FontWeight(s.Bold), s.FontSize(14))
 						})
 					} else {
-						ui.Button(label).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { selectEpisode(index) })
+						ui.ButtonBase().Label(label).Style(touchStyle, s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(0, 6), s.Background(s.Palette.Background)).OnClick(func() { selectEpisode(index) }).Children(func() { ui.Text(label).Style(s.FontSize(14), s.MaxWidth(s.Fill), s.SingleLine(true)) })
 					}
 				})
 			}

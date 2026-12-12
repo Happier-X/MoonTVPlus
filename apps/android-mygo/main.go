@@ -160,6 +160,11 @@ func (a *app) bindSession(client *apiClient) {
 
 // view 是窗口的根视图：一个 Router，页面与控件都在 main.go 里。
 func (a *app) view() {
+	ui.Watch(a.theme.Get, func(mode, previous mygo.ThemeSource) {
+		if previous != "" && mode != previous {
+			mygo.Theme.SetSource(mode)
+		}
+	})
 	light := ui.LightTheme().WithAccent(s.Hex("#15803d"))
 	dark := ui.DarkTheme().WithAccent(s.Hex("#4ade80"))
 	light.Background = s.Hex("#f9fafb")
@@ -233,10 +238,26 @@ func (a *app) signedInRoutes() {
 		a.cardActions()
 		a.load(func(ctx context.Context, client *apiClient) func() {
 			cfg, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
+			external := cfg.WatchRoom.Enabled && cfg.WatchRoom.ServerType == "external"
+			if external {
+				cfg.WatchRoom.Enabled = false
+				cfg.externalRoomPending = true
+			}
 			return func() {
 				if err == nil {
 					a.mobileConfig.Set(cfg)
 				}
+			}
+		})
+		// External rooms are visible only after successful auth. Do not retain
+		// credentials in the navigation state or block the other tabs.
+		ui.Dynamic(func() {
+			cfg := a.mobileConfig.Get()
+			if cfg.WatchRoom.ServerType == "external" && !cfg.WatchRoom.Enabled && cfg.externalRoomPending {
+				a.load(func(ctx context.Context, c *apiClient) func() {
+					_, err := requestJSON[struct{}](ctx, c, "/api/watch-room-auth")
+					return func() { cfg.WatchRoom.Enabled = err == nil; cfg.externalRoomPending = false; a.mobileConfig.Set(cfg) }
+				})
 			}
 		})
 		ui.OnCleanup(func() { a.setVideoFullscreen(false) })
@@ -292,7 +313,11 @@ func (a *app) signedInRoutes() {
 			a.subpage("观看历史", func() { a.libraryPage(false) })
 		case r.Match("/search"):
 			r.Title("搜索")
-			a.subpage("搜索", a.searchPage)
+			if runtime.GOOS == "android" {
+				a.mobileBrowseShell("搜索", a.searchPage)
+			} else {
+				a.searchPage()
+			}
 		case r.Match("/detail/{source}/{id}"):
 			r.Title("详情")
 			a.subpage("详情", func() { a.detailPage(r.Param("id"), r.Param("source")) })
@@ -302,7 +327,12 @@ func (a *app) signedInRoutes() {
 		case r.Match("/tvbox"):
 			a.subpage("TVBox 订阅", a.tvboxPage)
 		case r.Match("/advanced"):
-			a.subpage("高级推荐", func() { a.siteCatalog("高级推荐", "/api/advanced-recommendation", false) })
+			advanced := func() { a.siteCatalog("高级推荐", "/api/advanced-recommendation", false) }
+			if runtime.GOOS == "android" {
+				a.mobileBrowseShell("高级推荐", advanced)
+			} else {
+				advanced()
+			}
 		case runtime.GOOS == "android" && r.Match("/source-search"):
 			a.subpage("源站寻片", func() { a.siteCatalog("源站寻片", sourceSearchEndpoint, false) })
 		case runtime.GOOS == "android" && r.Match("/short/{source}/{id}"):
@@ -311,9 +341,13 @@ func (a *app) signedInRoutes() {
 			a.subpage("短剧", func() { a.siteCatalog("短剧", "/api/duanju", true) })
 		case r.Match("/direct"):
 			r.Title("直链播放")
-			a.subpage("直链播放", a.directPage)
+			if runtime.GOOS == "android" {
+				a.androidPlaybackWhileVisible(r.Path(), func() { a.androidSubpage("直链播放", a.directPage) })
+			} else {
+				a.directPage()
+			}
 		case runtime.GOOS == "android" && r.Match("/watch-room"):
-			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("观影室", a.roomPage) })
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.mobileBrowseShell("观影室", a.roomPage) })
 		case runtime.GOOS == "android" && r.Match("/web-live"):
 			a.mobileBrowseShell("网络直播", a.webLive)
 		case runtime.GOOS == "android" && r.Match("/web-live/watch"):
@@ -364,15 +398,16 @@ func (a *app) accountForm() {
 					a.homeNav()
 					a.tvboxEntry()
 				})
-				ui.Text("本地设置").Style(titleStyle)
-				ui.Column().Style(sectionStyle).Children(a.preferences)
 				if runtime.GOOS == "android" {
-					a.specialSettings()
+					a.phoneSettings()
+				} else {
+					ui.Text("本地设置").Style(titleStyle)
+					ui.Column().Style(sectionStyle).Children(a.preferences)
+					ui.Column().Style(sectionStyle).Children(func() {
+						ui.Text("通用与首页设置").Style(titleStyle)
+						a.syncPreferences()
+					})
 				}
-				ui.Column().Style(sectionStyle).Children(func() {
-					ui.Text("通用与首页设置").Style(titleStyle)
-					a.syncPreferences()
-				})
 				ui.Button("退出登录").Style(touchStyle, s.Width(s.Fill)).OnClick(a.signOut)
 			}, func() {
 				ui.Text("MoonTVPlus").Style(brandStyle)
@@ -440,6 +475,16 @@ func (a *app) searchPage() {
 			})
 		}
 
+		if a.mobileConfig != nil {
+			ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+					a.searchHints(&onEdit)
+					a.noticeLine()
+					a.searchResultsView()
+				})
+			})
+			return
+		}
 		a.searchHints(&onEdit)
 		a.noticeLine()
 
@@ -550,7 +595,15 @@ func (a *app) detailBody(detail *searchResult) {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Gap(10)).Children(func() {
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-				a.mediaRow(detail.Title, strings.Join(meta, " · "), detail.Poster, nil)
+				if a.mobileConfig != nil {
+					ui.Text(detail.Title).Role(ui.RoleHeading).Level(1).Style(titleStyle, s.FontSize(26), s.TextAlign(s.Center), s.Width(s.Fill))
+					a.mediaRow(firstNonempty(detail.Remarks, fmt.Sprintf("共 %d 集", len(detail.Episodes))), strings.Join(meta, " · "), detail.Poster, nil)
+					ui.Show(func() bool { return resume.Get().Index > 0 }, func() {
+						ui.Text(func() string { return "上次看到  " + resume.Get().watchLabel() }).Style(mutedStyle, s.FontSize(13))
+					})
+				} else {
+					a.mediaRow(detail.Title, strings.Join(meta, " · "), detail.Poster, nil)
+				}
 				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 					if len(detail.Episodes) > 0 {
 						ui.PrimaryButton(func() string {
@@ -585,11 +638,11 @@ func (a *app) detailBody(detail *searchResult) {
 }
 
 func (a *app) episodeGrid(detail *searchResult, current int, open func(int)) {
-	ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
 	if a.mobileConfig != nil && len(detail.Episodes) > 0 {
-		androidEpisodeChoices(detail, current, 0, len(detail.Episodes), open)
+		episodeOrder(detail, current, open, false)
 		return
 	}
+	ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
 	if len(detail.Episodes) == 0 {
 		ui.Text("暂无可播放剧集").Style(mutedStyle)
 		return
@@ -1146,8 +1199,44 @@ func clock(ms int64) string {
 	return fmt.Sprintf("%02d:%02d", minutes, seconds)
 }
 
+func (a *app) phoneSettings() {
+	ui.Text("设置").Role(ui.RoleHeading).Level(2).Style(titleStyle)
+	for _, group := range []struct {
+		label string
+		draw  func()
+	}{
+		{"外观", a.appearanceOptions},
+		{"通用与首页设置", a.syncPreferences},
+		{"播放设置", func() { a.playbackOptions(true) }},
+	} {
+		open := ui.NewSignal(group.label == "外观")
+		ui.Column().Style(sectionStyle).Children(func() {
+			ui.ButtonBase().Label(group.label).Style(s.Width(s.Fill), s.MinHeight(40), s.Justify(s.Center)).OnClick(func() { open.Set(!open.Peek()) }).Children(func() {
+				ui.Row().Style(rowStyle).Children(func() {
+					ui.Text(group.label).Style(equalCellStyle, s.FontWeight(s.Bold), s.FontSize(16))
+					ui.Icon(func() *ui.SVG {
+						if open.Get() {
+							return settingsChevronUp
+						}
+						return settingsChevronDown
+					}).Style(s.Width(18), s.Height(18), mutedStyle)
+				})
+			})
+			ui.Show(open, group.draw)
+		})
+	}
+	a.specialSettings()
+}
+
+var settingsChevronUp = playbackIcon("M6 15l6-6 6 6")
+var settingsChevronDown = playbackIcon("M6 9l6 6 6-6")
+
 func (a *app) preferences() {
 	ui.Text("外观").Style(titleStyle)
+	a.appearanceOptions()
+	a.playbackPreferences()
+}
+func (a *app) appearanceOptions() {
 	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 		for _, option := range []struct {
 			mode  mygo.ThemeSource
@@ -1156,15 +1245,17 @@ func (a *app) preferences() {
 			{mygo.ThemeSystem, "跟随系统"}, {mygo.ThemeLight, "浅色"}, {mygo.ThemeDark, "深色"},
 		} {
 			ui.Button(option.label).Style(touchStyle).Disabled(func() bool { return a.theme.Get() == option.mode }).OnClick(func() {
-				mygo.Theme.SetSource(option.mode)
-				a.theme.Set(option.mode)
-				saved := a.store.loadSettings()
-				saved.Theme = string(option.mode)
-				a.notice.Set(humanError(a.store.saveSettings(saved)))
+				a.setTheme(option.mode)
 			})
 		}
 	})
-	a.playbackPreferences()
+}
+
+func (a *app) setTheme(mode mygo.ThemeSource) {
+	a.theme.Set(mode)
+	saved := a.store.loadSettings()
+	saved.Theme = string(mode)
+	a.notice.Set(humanError(a.store.saveSettings(saved)))
 }
 
 func (a *app) playPageStyle() s.Attr {
