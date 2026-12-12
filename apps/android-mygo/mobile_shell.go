@@ -4,6 +4,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
+	"strings"
 )
 
 func (a *app) mobileBrowseShell(title string, content func()) {
@@ -81,6 +82,12 @@ func (a *app) mobileExtras(menu *ui.Signal[bool]) {
 		if menu != nil {
 			link("短剧", "/shorts")
 			link("直链播放", "/direct")
+		}
+		if strings.HasPrefix(a.api.base, "https://") {
+			link("扫码授权", "/scan-login")
+		}
+		if c.StorageType != "" && c.StorageType != "localstorage" {
+			link("账号安全", "/security")
 		}
 		if c.CanWatchLive {
 			link("电视直播", "/live")

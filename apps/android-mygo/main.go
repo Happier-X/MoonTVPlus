@@ -214,6 +214,10 @@ func (a *app) signedInRoutes() {
 			a.homePage()
 		case r.Match("/browse/{kind}"):
 			a.browsePage(r.Param("kind"))
+		case runtime.GOOS == "android" && r.Match("/scan-login"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("扫码授权", a.scanLogin) })
+		case runtime.GOOS == "android" && r.Match("/security"):
+			a.subpage("账号安全", a.securityPage)
 		case r.Match("/account"):
 			r.Title("我的")
 			a.subpage("我的", a.accountPage)
@@ -300,6 +304,9 @@ func (a *app) accountPage() {
 				ui.PrimaryButton("登录").Style(primaryStyle).Disabled(a.busy).OnClick(func() {
 					a.signIn()
 				})
+				if runtime.GOOS == "android" {
+					a.registration()
+				}
 			})
 
 			if runtime.GOOS == "android" && previewLANHTTP != "1" {
