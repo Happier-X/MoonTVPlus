@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -140,26 +141,46 @@ func (a *app) hlsPicker(master string, selected *ui.Signal[string]) {
 // just a successful response to the playlist. No site session goes upstream.
 func liveSpeed(ctx context.Context, fetch movieFetch, raw string) string {
 	start := time.Now()
-	for depth := 0; depth < 2 && isPlaylist(raw); depth++ {
-		_, child, err := readVariants(ctx, fetch, raw)
+	for depth := 0; depth <= 2; depth++ {
+		resp, err := fetch(ctx, raw)
 		if err != nil {
 			return "不可用"
 		}
-		raw = child
+		if resp.StatusCode != 200 && resp.StatusCode != 206 {
+			resp.Body.Close()
+			return "不可用"
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+		resp.Body.Close()
+		if err != nil || len(body) == 0 {
+			return "不可用"
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(body), []byte("#EXTM3U")) {
+			base, err := url.Parse(raw)
+			if err != nil {
+				return "不可用"
+			}
+			if resp.Request != nil && resp.Request.URL != nil {
+				base = resp.Request.URL
+			}
+			if len(body) == 128<<10 && body[len(body)-1] != '\n' {
+				body = body[:bytes.LastIndexByte(body, '\n')+1]
+			}
+			_, child := phoneVariants(base, string(body))
+			if child == "" || child == raw {
+				return "不可用"
+			}
+			raw = child
+			continue
+		}
+		contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+		if isPlaylist(raw) || strings.Contains(contentType, "mpegurl") || strings.HasPrefix(contentType, "text/") || strings.Contains(contentType, "json") || bytes.HasPrefix(bytes.TrimSpace(body), []byte("<")) {
+			return "不可用"
+		}
+		elapsed := max(time.Since(start), time.Microsecond)
+		return fmt.Sprintf("%d ms · %d KB/s", elapsed.Milliseconds(), int64(float64(len(body))/1024/elapsed.Seconds()))
 	}
-	resp, err := fetch(ctx, raw)
-	if err != nil {
-		return "不可用"
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 && resp.StatusCode != 206 {
-		return "不可用"
-	}
-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 128<<10))
-	if n == 0 || err != nil {
-		return "不可用"
-	}
-	return fmt.Sprintf("%d ms · %d KB/s", time.Since(start).Milliseconds(), int64(float64(n)/1024/time.Since(start).Seconds()))
+	return "不可用"
 }
 
 func (a *app) liveSpeedControls(channels []liveItem, group, query *ui.Signal[string]) []*ui.Signal[string] {
@@ -167,13 +188,26 @@ func (a *app) liveSpeedControls(channels []liveItem, group, query *ui.Signal[str
 	for i := range results {
 		results[i] = ui.NewSignal("")
 	}
-	test := ui.NewSignal(a.store.loadSettings().LiveSpeed)
+	automatic := a.store.loadSettings().LiveSpeed
+	test := ui.NewSignal(automatic)
+	if automatic {
+		ui.Watch(group.Get, func(string, string) { test.Set(true) })
+	}
 	ui.Button(func() string {
 		if test.Get() {
 			return "停止分组测速"
 		}
 		return "测速当前分组"
-	}).Style(touchStyle).OnClick(func() { test.Set(!test.Peek()) })
+	}).Style(touchStyle).OnClick(func() {
+		if !test.Peek() {
+			for i, ch := range channels {
+				if group.Peek() == "全部分组" || ch.Group == group.Peek() {
+					results[i].Set("")
+				}
+			}
+		}
+		test.Set(!test.Peek())
+	})
 	active := ui.Current().WindowActive()
 	ui.Dynamic(func() {
 		if !test.Get() || !active.Get() {

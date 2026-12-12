@@ -83,6 +83,73 @@ type cloudSettings struct {
 	UpdatedAt *int64
 }
 
+// The server sends an explicit null for an empty backup. Missing keys may
+// mean an unrelated response and must never authorize overwriting a copy.
+func (c *cloudSettings) UnmarshalJSON(raw []byte) error {
+	type alias cloudSettings
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	if _, ok := fields["payload"]; !ok {
+		return errors.New("未收到云端副本，已取消上传")
+	}
+	return json.Unmarshal(raw, (*alias)(c))
+}
+
+// Keep metadata and positions of web-only modules while ordering the
+// Android modules within the remaining slots.
+func mergeHomeModules(raw string, modules []homeModule) (string, error) {
+	type entry map[string]json.RawMessage
+	var previous []entry
+	bad := errors.New("云端首页格式不兼容")
+	if raw != "" && (json.Unmarshal([]byte(raw), &previous) != nil || previous == nil) {
+		return "", bad
+	}
+	known := make(map[string]bool, len(modules))
+	for _, m := range modules {
+		known[m.ID] = true
+	}
+	fields := make(map[string]entry, len(previous))
+	var slots []entry
+	for _, old := range previous {
+		var id string
+		if json.Unmarshal(old["id"], &id) != nil || id == "" || fields[id] != nil {
+			return "", bad
+		}
+		fields[id] = old
+		if known[id] {
+			old = nil
+		}
+		slots = append(slots, old)
+	}
+	fill := func(m homeModule, index int) entry {
+		item := fields[m.ID]
+		if item == nil {
+			item = entry{}
+		}
+		item["id"], _ = json.Marshal(m.ID)
+		item["enabled"], _ = json.Marshal(m.Enabled)
+		item["order"], _ = json.Marshal(index)
+		if _, ok := item["name"]; !ok {
+			item["name"], _ = json.Marshal(m.Name)
+		}
+		return item
+	}
+	next := 0
+	for i, e := range slots {
+		if e == nil {
+			slots[i] = fill(modules[next], i)
+			next++
+		}
+	}
+	for _, m := range modules[next:] {
+		slots = append(slots, fill(m, len(slots)))
+	}
+	b, err := json.Marshal(slots)
+	return string(b), err
+}
+
 func mergePhoneSettings(current cloudSettings, p settings) (map[string]string, error) {
 	data := map[string]string{}
 	if v := current.Payload; v != nil {
@@ -108,27 +175,11 @@ func mergePhoneSettings(current cloudSettings, p settings) (map[string]string, e
 		data["disableAutoLoadDanmaku"] = strconv.FormatBool(*p.DisableDanmaku)
 	}
 	if len(p.HomeModules) > 0 {
-		modules := normalizeHomeModules(p.HomeModules)
-		if raw := data["homeModules"]; raw != "" {
-			var old []homeModule
-			if json.Unmarshal([]byte(raw), &old) != nil {
-				return nil, errors.New("云端首页格式不兼容")
-			}
-			for _, m := range old {
-				known := false
-				for _, section := range androidHomeSections {
-					if section.id == m.ID {
-						known = true
-						break
-					}
-				}
-				if !known {
-					modules = append(modules, m)
-				}
-			}
+		merged, err := mergeHomeModules(data["homeModules"], normalizeHomeModules(p.HomeModules))
+		if err != nil {
+			return nil, err
 		}
-		b, _ := json.Marshal(modules)
-		data["homeModules"] = string(b)
+		data["homeModules"] = merged
 	}
 	return data, nil
 }

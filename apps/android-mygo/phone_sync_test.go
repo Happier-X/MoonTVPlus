@@ -85,3 +85,40 @@ func TestPhoneStreamingChoices(t *testing.T) {
 		t.Fatal("comment cap")
 	}
 }
+
+func TestPhoneBackupPreservesMetadata(t *testing.T) {
+	var c cloudSettings
+	if json.Unmarshal([]byte("{}"), &c) == nil || json.Unmarshal([]byte("null"), &c) == nil {
+		t.Fatal("missing payload")
+	}
+	if err := json.Unmarshal([]byte("{\"payload\":null,\"updatedAt\":null}"), &c); err != nil {
+		t.Fatal(err)
+	}
+	x := []homeModule{{ID: "a", Enabled: true}, {ID: "b"}}
+	raw, err := mergeHomeModules(`[{"id":"b","label":"keep"},{"id":"extra","custom":123},{"id":"a","name":"original","nested":{"active":true}}]`, x)
+	var rows []map[string]any
+	if err != nil || json.Unmarshal([]byte(raw), &rows) != nil || len(rows) != 3 || rows[1]["custom"] != float64(123) || rows[2]["label"] != "keep" || rows[2]["order"] != float64(2) || rows[0]["enabled"] != true || rows[0]["name"] != "original" || rows[0]["nested"] == nil {
+		t.Fatal(raw, err)
+	}
+	for _, bad := range []string{"null", "[{}]", `[{"id":"a"},{"id":"a"}]`} {
+		if _, err := mergeHomeModules(bad, x); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}
+
+func TestPhoneStreamSniff(t *testing.T) {
+	responses := map[string]string{"https://example.com/channel": "#EXTM3U\nvariant", "https://example.com/variant": "#EXTM3U\nsegment", "https://example.com/segment": strings.Repeat("x", 4096)}
+	fetch := func(ctx context.Context, raw string) (*http.Response, error) {
+		return updateResponse(200, responses[raw]), nil
+	}
+	if !strings.Contains(liveSpeed(t.Context(), fetch, "https://example.com/channel"), "KB/s") {
+		t.Fatal("extensionless playlist")
+	}
+	for _, body := range []string{"<html>expired</html>", "#EXTM3U\nchannel", ""} {
+		responses["https://example.com/segment"] = body
+		if liveSpeed(t.Context(), fetch, "https://example.com/channel") != "不可用" {
+			t.Fatal(body)
+		}
+	}
+}
