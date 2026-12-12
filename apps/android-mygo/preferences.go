@@ -55,6 +55,18 @@ func (a *app) playbackPreferences() {
 		}
 	})
 	if runtime.GOOS == "android" {
+		cache := ui.NewSignal(prefs.NextEpisodePreCache)
+		ui.Button(func() string {
+			if cache.Get() {
+				return "下集预缓冲 · Wi-Fi"
+			}
+			return "下集预缓冲 · 关"
+		}).Style(touchStyle).OnClick(func() {
+			next := !cache.Peek()
+			if save(func(p *settings) { p.NextEpisodePreCache = next }) {
+				cache.Set(next)
+			}
+		})
 		disabled := ui.NewSignal(prefs.DisableAutoSource)
 		ui.Button(func() string {
 			if disabled.Get() {

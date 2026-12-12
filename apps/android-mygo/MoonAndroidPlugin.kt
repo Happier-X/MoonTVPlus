@@ -7,6 +7,8 @@ import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import android.provider.Settings
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -25,6 +27,7 @@ class MoonAndroidPlugin : MyGoPlugin {
 
     // One visible official player owns the window override. Never write
     // Settings.System or keep a reference to a destroyed Activity.
+    private var bufferKey = 0
     private var levelOwner = -1L
     private var levelDrag = -1L
     private var levelStart = 0f
@@ -234,6 +237,28 @@ class MoonAndroidPlugin : MyGoPlugin {
                 runCatching { MoonMediaTracks.audioTracks(activity.window.decorView, args) }
                     .onSuccess { reply.success(it) }
                     .onFailure { reply.failure(PluginFailure("NoTracks", "No active audio tracks")) }
+                return
+            }
+            "videoWifi" -> {
+                reply.success(runCatching {
+                    val cm = (PluginHost.activity as ComponentActivity).getSystemService(ConnectivityManager::class.java)
+                    val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                    caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                }.getOrDefault(false))
+                return
+            }
+            "videoBuffer" -> {
+                val key = args.optInt("key")
+                if (key > bufferKey) runCatching {
+                    val activity = PluginHost.activity as ComponentActivity
+                    MoonMediaTracks.watchBuffer(activity.window.decorView) { _, percent ->
+                        PluginHost.emit("moonandroid", "videoBuffer", JSONObject().put("key", key).put("percent", percent))
+                    }
+                    bufferKey = key
+                }
+                reply.success(null)
                 return
             }
             "videoLevel" -> {

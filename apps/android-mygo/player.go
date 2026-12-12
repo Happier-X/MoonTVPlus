@@ -117,7 +117,22 @@ func (a *app) playVerifiedMedia(episode string, position int64, prefs settings, 
 }
 
 func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool, rate *ui.Signal[int], openPicker func(), chrome androidPlayback, retry func(), save func(videoState)) {
-	player, err := newPlatformPlayer(a.win, episode)
+	var player *platformPlayer
+	var err error
+	var prepared platformVideoState
+	if chrome.recovery != nil && chrome.recovery.prepared != nil {
+		p := chrome.recovery.prepared
+		chrome.recovery.prepared = nil
+		if p.media == episode && p.state.Error == "" {
+			player, prepared = p.player, p.state
+			p.player = nil
+		} else {
+			p.release()
+		}
+	}
+	if player == nil {
+		player, err = newPlatformPlayer(a.win, episode)
+	}
 	if err != nil {
 		if runtime.GOOS == "android" {
 			if chrome.recovery != nil {
@@ -132,6 +147,10 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		ui.Text("内嵌播放不可用").Style(dangerStyle)
 		ui.Button("重试播放").Style(touchStyle).OnClick(retry)
 		return
+	}
+	var attachBuffer func()
+	if runtime.GOOS == "android" && !live && chrome.recovery != nil {
+		chrome.buffered, attachBuffer = watchVideoBuffer()
 	}
 	state := ui.NewSignal(platformVideoState{})
 	problem := ui.NewSignal("")
@@ -203,6 +222,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 	}
 	offInactive := mygo.App.OnDidResignActive(func() {
 		active = false
+		chrome.buffer.drop()
 		if cancelMotion != nil {
 			cancelMotion()
 		}
@@ -211,6 +231,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		checkpoint()
 	})
 	seek := func(to time.Duration) {
+		if to != state.Peek().Duration {
+			chrome.buffer.drop()
+		}
 		seekTarget = to
 		stall.since = time.Now()
 		seekDeadline = stall.since.Add(8 * time.Second)
@@ -240,6 +263,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 					}
 					current := state.Peek()
 					now := time.Now()
+					if chrome.buffer != nil && now.Sub(stall.since) > 2*time.Second {
+						chrome.buffer.drop()
+					}
 					if stall.expired(now, eligible() && (seekDeadline.IsZero() || !now.Before(seekDeadline))) {
 						reason := "播放进度长时间没有更新"
 						if !current.Ready {
@@ -290,7 +316,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			}
 		})
 	}
-	player.OnState(func(current platformVideoState) {
+	receive := func(current platformVideoState) {
 		if closed || problem.Peek() != "" {
 			return
 		}
@@ -319,6 +345,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			return
 		}
 		if !previous.Ready {
+			if attachBuffer != nil {
+				attachBuffer()
+			}
 			if chrome.recovery == nil {
 				startup.Stop()
 			}
@@ -385,6 +414,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			Checkpoint: seekComplete || current.Ended,
 		}
 		save(last)
+		if chrome.buffer != nil && active && !closed && !current.Ended && wantPlay.Peek() && !scrubbing.Peek() && chrome.buffered != nil {
+			chrome.buffer.tick(a, current, chrome.buffered.Peek())
+		}
 		if chrome.publish != nil {
 			speed := playbackRates[rate.Peek()]
 			if boosted {
@@ -397,8 +429,13 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			outroHandled = true
 			seek(current.Duration)
 		}
-	})
+	}
+	player.OnState(receive)
+	if prepared.Ready {
+		receive(prepared)
+	}
 	ui.OnCleanup(func() {
+		chrome.buffer.drop()
 		closed = true
 		startup.Stop()
 		if seekTimer != nil {
@@ -418,6 +455,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 				stall.since = time.Now()
 				applyPlay()
 				if !wantPlay.Peek() {
+					chrome.buffer.drop()
 					checkpoint()
 				}
 			},
@@ -495,6 +533,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 				wantPlay.Set(state.Peek().Ended || !wantPlay.Peek())
 				applyPlay()
 				if !wantPlay.Peek() {
+					chrome.buffer.drop()
 					checkpoint()
 				}
 			})

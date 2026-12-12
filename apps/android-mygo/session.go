@@ -37,6 +37,7 @@ type settings struct {
 	LastQuery            string         `json:"last_query"`
 	Theme                string         `json:"theme,omitempty"`
 	DisableAutoSource    bool           `json:"disable_auto_source,omitempty"`
+	NextEpisodePreCache  bool           `json:"next_episode_pre_cache,omitempty"`
 	AutoNext             bool           `json:"auto_next,omitempty"`
 	PlaybackSpeed        int            `json:"playback_speed,omitempty"`
 	SeekSeconds          int64          `json:"seek_seconds,omitempty"`

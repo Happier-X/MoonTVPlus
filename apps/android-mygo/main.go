@@ -29,6 +29,7 @@ var (
 )
 
 type app struct {
+	prepared       *preparedEpisode
 	chats          map[string][]chatLine
 	chatKeys       []string
 	cards          cardActions
@@ -658,7 +659,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		prefs.IntroSeconds = 0
 		prefs.OutroSeconds = 0
 	}
-	next := func() { a.router.Replace(playResultPath(*detail, index+1, 0)) }
+	if runtime.GOOS == "android" && prefs.NextEpisodePreCache && !detail.short && detail.Source != "directplay" && !client.scope.special(detail.Source) && hasPlaybackEpisode(*detail, index+1) {
+		chrome.buffer = &episodeBuffer{view: ui.Current(), current: *detail, index: index, client: client, staged: ui.NewSignal[*preparedEpisode](nil)}
+	}
+	next := func() { chrome.buffer.handoff(a); a.router.Replace(playResultPath(*detail, index+1, 0)) }
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
 	ui.OnCleanup(closePage)
@@ -728,6 +732,9 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		media = client.vodURL(detail, index)
 	}
 	selectEpisode := func(target int) {
+		if target == index+1 {
+			chrome.buffer.handoff(a)
+		}
 		picking.Set(false)
 		a.router.Replace(playResultPath(*detail, target, 0))
 	}
@@ -976,6 +983,8 @@ func (a *app) finishLogin(base, username string, result loginResult) {
 }
 
 func (a *app) signOut() {
+	a.prepared.release()
+	a.prepared = nil
 	if a.cancelSearch != nil {
 		a.cancelSearch()
 		a.cancelSearch = nil

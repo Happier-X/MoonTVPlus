@@ -9,6 +9,8 @@ import (
 )
 
 type androidPlayback struct {
+	buffer             *episodeBuffer
+	buffered           *ui.Signal[int]
 	boost              func(bool)
 	level              func(string, float64)
 	onBackground       func(func())
@@ -159,6 +161,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 		// The Android host composites the Go surface above this native texture.
 		// A clickable sibling adds a pointer cover to the native placement.
 		ui.WebView(view).Style(videoOverlay)
+		chrome.buffer.draw()
 		if chrome.subtitles != nil {
 			current := ui.NewMemo(func() string { return subtitleAt(chrome.subtitles.Get(), state.Get().Position.Milliseconds()) })
 			ui.Show(func() bool { return current.Get() != "" }, func() {
@@ -194,7 +197,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 					ui.Show(seekable.Get, func() {
 						ui.Row().Style(rowStyle, s.Gap(2)).Children(func() {
 							playbackIconButton(fmt.Sprintf("快退 %d 秒", seekStep), videoBackSeek, videoInk, func() { showControls(); jump(-seekStep) })
-							ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() { androidProgressSlider(progress, scrubbing, seek) })
+							ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() { androidProgressSlider(progress, scrubbing, seek, chrome.buffered) })
 							playbackIconButton(fmt.Sprintf("快进 %d 秒", seekStep), videoForwardSeek, videoInk, func() { showControls(); jump(seekStep) })
 						})
 					})
@@ -283,7 +286,7 @@ func playbackToggleButton(state *ui.Signal[platformVideoState], wantPlay *ui.Sig
 	})
 }
 
-func androidProgressSlider(progress *ui.Signal[float64], scrubbing *ui.Signal[bool], seek func()) {
+func androidProgressSlider(progress *ui.Signal[float64], scrubbing *ui.Signal[bool], seek func(), buffered *ui.Signal[int]) {
 	var start float64
 	slider := ui.SliderBase(progress, 0, 1).Label("播放进度").Style(s.Width(s.Fill), s.Height(44), s.Padding(0, 6))
 	slider.OnPointer(func(event ui.PointerEvent) {
@@ -316,5 +319,11 @@ func androidProgressSlider(progress *ui.Signal[float64], scrubbing *ui.Signal[bo
 		p.Fill(ui.Rect{X: x, Y: y - 2, W: fill, H: 4}, videoAccent, 2)
 		p.Fill(ui.Rect{X: x + fill - 5, Y: y - 5, W: 10, H: 10}, videoAccent, 5)
 	})
-	ui.Effect(func() { progress.Get(); slider.Repaint() })
+	ui.Effect(func() {
+		progress.Get()
+		if buffered != nil {
+			buffered.Get()
+		}
+		slider.Repaint()
+	})
 }

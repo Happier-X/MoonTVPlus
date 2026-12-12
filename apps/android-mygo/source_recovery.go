@@ -20,7 +20,8 @@ const (
 )
 
 type androidRecoveryHooks struct {
-	fail func(reason string, automatic bool)
+	prepared *preparedEpisode
+	fail     func(reason string, automatic bool)
 }
 
 type androidPlaybackStall struct {
@@ -100,6 +101,7 @@ func androidSourceCandidates(original searchResult, index int, items []searchRes
 }
 
 type androidPlayAttempt struct {
+	prepared   *preparedEpisode
 	detail     *searchResult
 	media      string
 	generation uint64
@@ -200,17 +202,18 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		view.Set(androidPlayAttempt{message: message})
 		ctx, cancel := context.WithCancel(page)
 		cancelWork = cancel
+		if generation == 1 && !alternate && !manualSource && position == 0 {
+			if p := a.takePrepared(item, index); p != nil {
+				identity = p.detail
+				view.Set(androidPlayAttempt{detail: &p.detail, media: p.media, generation: generation, prepared: p})
+				return
+			}
+		}
 		loadSkip := a.mobileConfig != nil && a.mobileConfig.Peek().StorageType != "" && a.mobileConfig.Peek().StorageType != "localstorage"
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
 			fresh, stopFresh := context.WithTimeout(ctx, androidSourceTimeout)
-			detail, err := client.detail(fresh, item.Source, item.ID, true)
-			if err == nil && item.Source != "directplay" {
-				err = client.resolveScript(fresh, &detail, index)
-				detail.short = original.short
-				if err == nil && !detail.short && loadSkip {
-					detail.skip = client.videoSkip(fresh, item.Source, item.ID)
-				}
-			}
+			item.short = original.short
+			detail, err := client.episodeDetails(fresh, item, index, loadSkip)
 			stopFresh()
 			// Older entries can lack route metadata. Cached details can identify
 			// the film even when a fresh episode request fails.
@@ -327,11 +330,13 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		current := view.Get()
 		if current.detail != nil {
 			generation := current.generation
-			hooks := &androidRecoveryHooks{fail: func(reason string, automatic bool) {
+			hooks := &androidRecoveryHooks{prepared: current.prepared, fail: func(reason string, automatic bool) {
 				if !valid(generation) {
 					return
 				}
-				if automatic {
+				if automatic && current.prepared != nil {
+					load(identity, false)
+				} else if automatic {
 					failed(*current.detail, reason)
 				} else {
 					notice.Set("")
