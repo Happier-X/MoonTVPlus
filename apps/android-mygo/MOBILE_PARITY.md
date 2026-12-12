@@ -85,7 +85,7 @@
 
 ## 第三轮对照
 
-基线 b15d2dc，以下覆盖已有记录中的过期判断。已实现的条目仍按具体证据区分代码、组件、编译和真实环境。发布条件为与移动网页的功能和界面差异关闭、真实验证、合入主线并核对远端。目前未进入发布。
+基线 b15d2dc，以下覆盖已有记录中的过期判断。已实现的条目仍按具体证据区分代码、组件、编译和真实环境。真实账号、网页与设备验收按用户最新要求跳过。以下记录不代表所有差异都已消除。
 
 |编号与网页依据|原生行为与提交|已验证|实际缺实现或外部依赖|
 |---|---|---|---|
@@ -103,3 +103,5 @@
 - 在 84410ad 后使用 Go 1.27.5 和 MyGo beta.8 本地构建 Android ARM64 非调试 release，耗时 154 秒。未提供正式签名密钥，使用本地回退签名。仅检查生成物，未发布。版本保持 1.9.52 / 64。
 - 对照该构建的 mapping.txt 和解出的 classes.dex。videoplayer 仍注册。MoonMediaTracks.audioTracks 被合并至 z.g.b，z.g.e 检查可见的 j4.p1（PlayerView）与就绪状态，读取 j4.p1.W。官方 seekTo 和 setPlaybackParams 也使用这一 MediaPlayer 字段。DEX 可追到 getTrackInfo、selectTrack、getSelectedTrack。类名只适用于此次构建。此证据覆盖 R8 后的链接，设备切换效果需实播。
 - APK 包含 libmygoapp.so、libjingle_peerconnection_so.so 和 org.webrtc.PeerConnectionFactory。MediaProjection 服务不导出，前台类型为 0x20。新增麦克风权限会影响无麦克风设备的分发筛选。后续关麦调整单独通过 :mygo:compileReleaseKotlin，30 秒，未重新打整包。
+- 37ce56b 后完成最终增量检查。go vet -p 1 . 用时 8 秒，Windows go build -p 1 -o NUL . 用时 3 秒，Android NDK 29、API 26 的 ARM64 共享库编译用时 14 秒。均通过。最近一次完整 R8 打包早于新增的选集、设置分区、AI、关麦和资料面板调整。测试用组件与模拟接口的结果不能证明多端真实服务已经互通。
+- 继续对照时还要检查 MobileHeader 的主题按钮、MobileBottomNav 可选项顺序、ContinueWatching 最近六条剧集的后台追更和首页清空、DoubanSelector 的时刻表与多级选项。其余未列出变化的项目沿用第二轮记录。
