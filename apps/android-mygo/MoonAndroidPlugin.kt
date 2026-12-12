@@ -354,6 +354,7 @@ class MoonAndroidPlugin : MyGoPlugin {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
                 return
             }
+            "backgroundInbox" -> return MoonInboxJob.call(args, reply)
             "enhanceVideo" -> {
                 val strength = args.optInt("strength", 0)
                 val activity = PluginHost.activity as? ComponentActivity

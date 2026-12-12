@@ -92,9 +92,9 @@ func (a *app) phoneDisplaySettings() {
 	if a.alerts != nil && a.mobileConfig.Peek().hasInbox() {
 		ui.Button(func() string {
 			if a.alerts.Get() {
-				return "系统通知 · 开"
+				return "前台未读提醒 · 开"
 			}
-			return "系统通知 · 关"
+			return "前台未读提醒 · 关"
 		}).Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
 			p := a.store.loadSettings()
 			p.PhoneNotifications = !a.alerts.Peek()
@@ -104,7 +104,8 @@ func (a *app) phoneDisplaySettings() {
 			}
 			a.alerts.Set(p.PhoneNotifications)
 		})
-		ui.Text("仅在应用可见时每分钟检查，系统通知只显示未读数量。").Style(mutedStyle)
+		ui.Text("应用可见时每分钟检查，系统通知只显示未读数量。").Style(mutedStyle)
+		a.backgroundInboxSettings()
 	}
 	toggle("保存电视直播记录", p.SaveLive, func(s *settings, b bool) { s.SaveLive = b })
 	toggle("直播分组自动测速", p.LiveSpeed, func(s *settings, b bool) { s.LiveSpeed = b })

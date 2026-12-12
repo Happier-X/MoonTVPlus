@@ -1163,6 +1163,7 @@ func (a *app) signOut() {
 	// Revoke only the captured Android session. Never retry with a new login.
 	if runtime.GOOS == "android" && a.api.currentToken() != "" {
 		session := newAPIClient(a.api.base, a.api.currentToken())
+		stopInboxJob()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()

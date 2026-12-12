@@ -338,9 +338,9 @@ func (a *app) adminMutation(data adminSnapshot, t mobileTask, refresh func(), ki
 }
 
 type scriptSummary struct {
-	ID, Name, Key string
-	Enabled       bool
-	UpdatedAt     int64
+	ID, Name, Key, Description, Version string
+	Enabled                             bool
+	UpdatedAt                           int64
 }
 
 func (c *apiClient) scriptSummaries(ctx context.Context) ([]scriptSummary, error) {
@@ -351,17 +351,73 @@ func (c *apiClient) scriptSummaries(ctx context.Context) ([]scriptSummary, error
 	}
 	return list.Items, nil
 }
+
+// The existing save endpoint requires the complete record. Re-read a disabled
+// entry and preserve its key and script verbatim. The UI only holds metadata.
+func (c *apiClient) scriptMetadata(ctx context.Context, expected scriptSummary, name, description string) (any, error) {
+	name, description = strings.TrimSpace(name), strings.TrimSpace(description)
+	if expected.Enabled || expected.ID == "" || expected.Key == "" || expected.UpdatedAt <= 0 || !strings.HasPrefix(c.base, "https://") {
+		return nil, staleAdmin
+	}
+	if name == "" || len([]rune(name)) > 100 || len([]rune(description)) > 1000 || strings.ContainsAny(name, "\r\n") {
+		return nil, errors.New("名称需为 1 至 100 个字符的单行文字，说明最多 1000 字")
+	}
+	if name == expected.Name && description == expected.Description {
+		return nil, errors.New("名称和说明没有变化")
+	}
+	list, e := requestJSON[struct {
+		Items []struct {
+			scriptSummary
+			Code string
+		}
+	}](ctx, c, "/api/admin/source-script")
+	if e != nil {
+		return nil, staleAdmin
+	}
+	for _, item := range list.Items {
+		if item.scriptSummary == expected && item.Code != "" {
+			return map[string]any{"action": "save", "id": item.ID, "key": item.Key, "name": name, "description": description, "enabled": false, "code": item.Code}, nil
+		}
+	}
+	return nil, staleAdmin
+}
+
+func (a *app) scriptMetadataEditor(data adminSnapshot, t mobileTask, refresh func(), item scriptSummary) {
+	edit := ui.NewSignal(false)
+	ui.Button("编辑名称和说明").Style(touchStyle).Disabled(t.busy).OnClick(func() { edit.Set(!edit.Peek()) })
+	ui.Show(edit, func() {
+		name, desc := ui.NewSignal(item.Name), ui.NewSignal(item.Description)
+		ui.TextInput(name).Label("脚本名称").Style(s.Width(s.Fill), s.MinHeight(44))
+		ui.TextInput(desc).Placeholder("说明").Label("脚本说明").Style(s.Width(s.Fill), s.MinHeight(44))
+		confirmedAdminAction(t, "保存脚本资料", "保存「"+item.Name+"」的名称和说明？站点将原样存回已有脚本并保持停用。", func() {
+			title, description := name.Peek(), desc.Peek()
+			a.adminMutation(data, t, refresh, "source-script", func(ctx context.Context, c *apiClient, _ adminSnapshot) (any, error) {
+				return c.scriptMetadata(ctx, item, title, description)
+			})
+		})
+	})
+}
+
 func (a *app) adminScripts(data adminSnapshot, t mobileTask, refresh func()) {
 	open := ui.NewSignal(false)
 	ui.Button("来源脚本管理").Style(touchStyle, s.Width(s.Fill)).OnClick(func() { open.Set(!open.Peek()) })
 	ui.Show(open, func() {
-		ui.Text("只管理站内已有脚本，仅启用自己审核过的可信来源。").Style(mutedStyle)
+		ui.Text("只管理站内已有脚本，仅启用自己审核过的可信来源。停用后可编辑名称和说明。").Style(mutedStyle)
 		listPage(a, func(ctx context.Context, c *apiClient) ([]scriptSummary, error) { return c.scriptSummaries(ctx) }, refresh, func(items []scriptSummary) {
 			for _, item := range items {
 				if item.ID == "" {
 					continue
 				}
-				ui.Text(item.Name + " · " + item.Key).Style(s.SingleLine(true))
+				ui.Text(item.Name+" · "+item.Key).Style(s.Width(s.Fill), s.FontWeight(s.Bold))
+				if item.Version != "" {
+					ui.Text("版本 " + item.Version).Style(mutedStyle)
+				}
+				if item.Description != "" {
+					ui.Text(item.Description).Style(mutedStyle)
+				}
+				if !item.Enabled {
+					a.scriptMetadataEditor(data, t, refresh, item)
+				}
 				ui.Row().Style(rowStyle).Children(func() {
 					label := "启用"
 					if item.Enabled {
