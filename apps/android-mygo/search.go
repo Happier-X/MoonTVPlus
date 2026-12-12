@@ -18,7 +18,17 @@ import (
 )
 
 func (c *apiClient) streamSearch(ctx context.Context, query string, onSource func([]searchResult)) error {
+	return c.streamScoped(ctx, query, false, onSource)
+}
+
+func (c *apiClient) streamScoped(ctx context.Context, query string, special bool, onSource func([]searchResult)) error {
 	path := "/api/search/ws?q=" + url.QueryEscape(query)
+	if special {
+		if !c.scope.enabled() {
+			return errSpecialDisabled
+		}
+		path += "&special=1"
+	}
 	token := c.currentToken()
 	response, err := c.open(ctx, http.MethodGet, path, "text/event-stream", nil)
 	if err != nil {
@@ -37,7 +47,7 @@ func (c *apiClient) streamSearch(ctx context.Context, query string, onSource fun
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed ||
 		(response.StatusCode == http.StatusOK && !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream")) {
-		results, err := c.search(ctx, query)
+		results, err := c.searchScoped(ctx, query, special)
 		if err == nil {
 			onSource(results)
 		}
@@ -46,7 +56,7 @@ func (c *apiClient) streamSearch(ctx context.Context, query string, onSource fun
 	if response.StatusCode != http.StatusOK {
 		return &apiError{Status: response.StatusCode, Message: http.StatusText(response.StatusCode)}
 	}
-	return readSearchStream(response.Body, func(items []searchResult) { onSource(c.scope.filter(items, false)) })
+	return readSearchStream(response.Body, func(items []searchResult) { onSource(c.scope.filter(items, special)) })
 }
 
 func readSearchStream(body io.Reader, onSource func([]searchResult)) error {

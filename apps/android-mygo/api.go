@@ -48,6 +48,7 @@ var (
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
 // 字段来源：src/lib/types.ts:228-258。
 type searchResult struct {
+	routeEpisode  string
 	qualities     []streamQuality
 	skip          *skipConfig
 	short         bool
@@ -267,6 +268,14 @@ func (c *apiClient) searchScoped(ctx context.Context, query string, special bool
 // detail 取详情；fresh 为真时走播放页专用的 /api/source-detail 并带 fresh=1，
 // 与网页一致，通过 fresh 参数绕过分集缓存。
 func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (searchResult, error) {
+	out, err := c.detailMetadata(ctx, source, id, fresh)
+	if err == nil && len(out.Episodes) == 0 {
+		return searchResult{}, errors.New("该片源没有可播放的分集")
+	}
+	return out, err
+}
+
+func (c *apiClient) detailMetadata(ctx context.Context, source, id string, fresh bool) (searchResult, error) {
 	if source == "directplay" {
 		return directPlaybackDetail(id)
 	}
@@ -288,9 +297,6 @@ func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (
 	var out searchResult
 	if err := json.Unmarshal(data, &out); err != nil {
 		return searchResult{}, fmt.Errorf("详情响应格式无效：%w", err)
-	}
-	if len(out.Episodes) == 0 {
-		return searchResult{}, errors.New("该片源没有可播放的分集")
 	}
 	return out, nil
 }

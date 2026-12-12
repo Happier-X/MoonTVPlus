@@ -61,8 +61,14 @@ func playResultPath(item searchResult, index int, position int64) string {
 	if item.short {
 		path += "&short=1"
 	}
-	if runtime.GOOS == "android" && item.Source != "directplay" && item.Title != "" && item.Year != "" {
+	if runtime.GOOS == "android" && item.Source != "directplay" && item.Title != "" {
 		path += "&title=" + url.QueryEscape(item.Title) + "&year=" + url.QueryEscape(item.Year)
+		if item.DoubanID > 0 {
+			path += fmt.Sprintf("&douban=%d", item.DoubanID)
+		}
+		if index >= 0 && index < len(item.EpisodeTitles) {
+			path += "&episodeLabel=" + url.QueryEscape(item.EpisodeTitles[index])
+		}
 	}
 	return path
 }
