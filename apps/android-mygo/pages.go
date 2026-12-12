@@ -501,7 +501,8 @@ func (a *app) animeCatalog() {
 	})
 }
 
-func (a *app) libraryPage(favorite bool) {
+func (a *app) libraryPage(favorite bool) { a.scopedLibrary(favorite, false) }
+func (a *app) scopedLibrary(favorite, special bool) {
 	path, title := playRecordsPath, "观看历史"
 	if favorite {
 		path, title = "/api/favorites", "我的收藏"
@@ -525,7 +526,7 @@ func (a *app) libraryPage(favorite bool) {
 						a.historyRevision.Get()
 					}
 					listPage(a, func(ctx context.Context, client *apiClient) ([]libraryEntry, error) {
-						return readAccountLibrary(ctx, client, path, includeLive)
+						return readScopedLibrary(ctx, client, path, includeLive && !special, special)
 					}, func() { reload.Set(reload.Get() + 1) }, func(entries []libraryEntry) {
 						ui.Dynamic(func() {
 							q := strings.ToLower(strings.TrimSpace(filter.Get()))

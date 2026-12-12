@@ -170,7 +170,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		cancelWork = cancel
 		title := identity.Title
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			items, err := client.search(ctx, title)
+			items, err := client.searchScoped(ctx, title, client.scope.special(original.Source))
 			return func() {
 				if !valid(generation) {
 					return
@@ -290,7 +290,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		ctx, cancel := context.WithTimeout(page, androidSourceTimeout)
 		title := identity.Title
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			items, err := client.search(ctx, title)
+			items, err := client.searchScoped(ctx, title, client.scope.special(original.Source))
 			return func() {
 				manualSearching.Set(false)
 				if err != nil {

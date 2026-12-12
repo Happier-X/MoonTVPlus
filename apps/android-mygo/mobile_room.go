@@ -361,7 +361,7 @@ func (a *app) roomPlayer(video *ui.Signal[roomVideo], owner bool, send func(stri
 		a.load(func(ctx context.Context, c *apiClient) func() {
 			d, err := c.detail(ctx, k.Source, k.ID, true)
 			media := "-"
-			if err == nil && hasPlaybackEpisode(d, index) && c.resolveScript(ctx, &d, index) == nil {
+			if err == nil && !c.scope.special(k.Source) && hasPlaybackEpisode(d, index) && c.resolveScript(ctx, &d, index) == nil {
 				media = c.vodURL(&d, index)
 			}
 			return func() { result.Set(media) }

@@ -24,6 +24,8 @@ const (
 )
 
 type settings struct {
+	SpecialSite          string         `json:"special_site,omitempty"`
+	SpecialUntil         int64          `json:"special_until,omitempty"`
 	Comments             commentOptions `json:"comments,omitzero"`
 	AnnouncementDigest   string         `json:"announcement_digest,omitempty"`
 	HomeModules          []homeModule   `json:"home_modules,omitempty"`

@@ -41,6 +41,7 @@ type app struct {
 	screen         screenAwake
 	mobileConfig   *ui.Signal[androidHomeConfig]
 	categories     *ui.Signal[[]customCategory]
+	specialCount   *ui.Signal[int]
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
@@ -200,13 +201,23 @@ func (a *app) signedInRoutes() {
 	if runtime.GOOS == "android" {
 		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
 		a.categories = ui.NewSignalFunc([]customCategory(nil), nil)
+		a.specialCount = ui.NewSignal(0)
+		scope := &sourceScope{}
+		prefs := a.store.loadSettings()
+		if prefs.SpecialSite == a.api.base {
+			scope.until.Store(prefs.SpecialUntil)
+		}
+		a.api.scope = scope
 		a.load(func(ctx context.Context, c *apiClient) func() {
-			data, err := c.do(ctx, "GET", "/", nil)
-			if err != nil {
-				return func() {}
+			err := scope.load(ctx, c)
+			return func() {
+				if err != nil {
+					a.specialCount.Set(-1)
+					return
+				}
+				a.categories.Set(scope.categories)
+				a.specialCount.Set(len(*scope.keys.Load()))
 			}
-			items := publicCategories(data)
-			return func() { a.categories.Set(items) }
 		})
 		a.siteAnnouncement()
 		a.cardActions()
@@ -225,6 +236,19 @@ func (a *app) signedInRoutes() {
 		case r.Match("/"):
 			r.Title("MoonTVPlus")
 			a.homePage()
+		case runtime.GOOS == "android" && r.Match("/under"):
+			a.subpage("特殊源", func() {
+				ui.Show(func() bool { return a.router.Path() == r.Path() && !a.api.scope.enabled() }, func() { ui.Text("特殊源已关闭") }, a.specialSearch)
+			})
+		case runtime.GOOS == "android" && (r.Match("/under/favorites") || r.Match("/under/history")):
+			favorite := r.Match("/under/favorites")
+			a.subpage("特殊源", func() {
+				if a.api.scope.enabled() {
+					a.scopedLibrary(favorite, true)
+				} else {
+					ui.Text("特殊源已关闭")
+				}
+			})
 		case runtime.GOOS == "android" && r.Match("/custom"):
 			a.customPage()
 		case r.Match("/browse/{kind}"):
@@ -318,6 +342,9 @@ func (a *app) accountPage() {
 				})
 				ui.Text("本地设置").Style(titleStyle)
 				ui.Column().Style(sectionStyle).Children(a.preferences)
+				if runtime.GOOS == "android" {
+					a.specialSettings()
+				}
 				ui.Column().Style(sectionStyle).Children(func() {
 					ui.Text("通用与首页设置").Style(titleStyle)
 					a.syncPreferences()
@@ -481,7 +508,7 @@ func (a *app) detailBody(detail *searchResult) {
 	ui.Dynamic(func() {
 		a.historyRevision.Get()
 		a.load(func(ctx context.Context, client *apiClient) func() {
-			entries, err := readLibrary(ctx, client, playRecordsPath)
+			entries, err := readScopedLibrary(ctx, client, playRecordsPath, false, client.scope.special(detail.Source))
 			return func() {
 				if err == nil {
 					for _, entry := range entries {
@@ -624,7 +651,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		sourceStatus.Set("正在查找可换片源…")
 		ctx, cancel := context.WithTimeout(page, 15*time.Second)
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			items, err := client.search(ctx, detail.Title)
+			items, err := client.searchScoped(ctx, detail.Title, client.scope.special(detail.Source))
 			return func() {
 				searching.Set(false)
 				if err != nil {

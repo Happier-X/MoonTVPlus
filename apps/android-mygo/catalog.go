@@ -170,6 +170,15 @@ func readLibrary(ctx context.Context, client *apiClient, path string) ([]library
 	return readAccountLibrary(ctx, client, path, false)
 }
 func readAccountLibrary(ctx context.Context, client *apiClient, path string, live bool) ([]libraryEntry, error) {
+	return readScopedLibrary(ctx, client, path, live, false)
+}
+func readScopedLibrary(ctx context.Context, client *apiClient, path string, live, special bool) ([]libraryEntry, error) {
+	if err := client.scope.load(ctx, client); err != nil {
+		return nil, err
+	}
+	if special && !client.scope.enabled() {
+		return nil, errSpecialDisabled
+	}
 	if path == playRecordsPath {
 		if err := client.waitHistoryMutations(ctx); err != nil {
 			return nil, err
@@ -182,7 +191,7 @@ func readAccountLibrary(ctx context.Context, client *apiClient, path string, liv
 	entries := make([]libraryEntry, 0, len(records))
 	for key, entry := range records {
 		source, id, ok := strings.Cut(key, "+")
-		if ok && source != "" && id != "" && entry != nil && (entry.Origin != "live" || live && path == "/api/favorites" && validChannelKey(source, id)) {
+		if ok && source != "" && id != "" && entry != nil && client.scope.special(source) == special && (entry.Origin != "live" || live && path == "/api/favorites" && validChannelKey(source, id)) {
 			entry.Source, entry.ID = source, id
 			entries = append(entries, *entry)
 		}

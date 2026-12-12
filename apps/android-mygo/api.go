@@ -117,6 +117,7 @@ func isSessionFailure(err error) bool {
 }
 
 type apiClient struct {
+	scope       *sourceScope
 	base        string
 	http        *http.Client
 	mu          sync.RWMutex
@@ -226,7 +227,18 @@ func (c *apiClient) login(ctx context.Context, username, password string) (login
 }
 
 func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/search?q="+url.QueryEscape(query), nil)
+	return c.searchScoped(ctx, query, false)
+}
+
+func (c *apiClient) searchScoped(ctx context.Context, query string, special bool) ([]searchResult, error) {
+	path := "/api/search?q=" + url.QueryEscape(query)
+	if special {
+		if !c.scope.enabled() {
+			return nil, errSpecialDisabled
+		}
+		path += "&special=1"
+	}
+	data, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +248,7 @@ func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, e
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("搜索响应格式无效：%w", err)
 	}
-	return out.Results, nil
+	return c.scope.filter(out.Results, special), nil
 }
 
 // detail 取详情；fresh 为真时走播放页专用的 /api/source-detail 并带 fresh=1，
@@ -249,6 +261,12 @@ func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (
 	if fresh {
 		path = "/api/source-detail?source=" + url.QueryEscape(source) +
 			"&id=" + url.QueryEscape(id) + "&fresh=1"
+	}
+	if c.scope.special(source) {
+		if !c.scope.enabled() {
+			return searchResult{}, errSpecialDisabled
+		}
+		path += "&special=1"
 	}
 	data, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
@@ -360,6 +378,9 @@ func (c *apiClient) open(ctx context.Context, method, path, accept string, in an
 		req.Header.Set("Cookie", "auth="+token)
 	}
 
+	if req.URL.Query().Get("special") == "1" && c.scope.enabled() {
+		req.AddCookie(&http.Cookie{Name: "special_source", Value: "1"})
+	}
 	if path == "/api/ai/chat" {
 		// Use the chat context for the entire stream, including slow generation.
 		client := *c.http

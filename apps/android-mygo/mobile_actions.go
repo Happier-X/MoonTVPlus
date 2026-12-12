@@ -62,14 +62,16 @@ func (a *app) cardActions() {
 					a.favoriteButton(&item)
 				}
 				if item.Source != "directplay" && item.Title != "" {
-					act("搜索片名", func() {
-						if a.router.Path() == "/search" {
-							a.query.Set(item.Title)
-							a.searchNow()
-						} else {
-							a.searchFromHome(item.Title)
-						}
-					})
+					if a.api == nil || !a.api.scope.special(item.Source) {
+						act("搜索片名", func() {
+							if a.router.Path() == "/search" {
+								a.query.Set(item.Title)
+								a.searchNow()
+							} else {
+								a.searchFromHome(item.Title)
+							}
+						})
+					}
 					act("复制片名", func() { mygo.Clipboard.WriteText(item.Title) })
 					a.aiButton(&item, 0)
 				}

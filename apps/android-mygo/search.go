@@ -46,7 +46,7 @@ func (c *apiClient) streamSearch(ctx context.Context, query string, onSource fun
 	if response.StatusCode != http.StatusOK {
 		return &apiError{Status: response.StatusCode, Message: http.StatusText(response.StatusCode)}
 	}
-	return readSearchStream(response.Body, onSource)
+	return readSearchStream(response.Body, func(items []searchResult) { onSource(c.scope.filter(items, false)) })
 }
 
 func readSearchStream(body io.Reader, onSource func([]searchResult)) error {
