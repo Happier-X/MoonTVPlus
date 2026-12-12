@@ -264,7 +264,7 @@ func (b *episodeBuffer) draw() {
 // Read the platform's own forward buffer without replacing its data source.
 var bufferGeneration int
 
-func watchVideoBuffer(render *phoneRender) (*ui.Signal[int], func()) {
+func watchVideoBuffer(render *phoneRender, live bool) (*ui.Signal[int], func()) {
 	view := ui.Current()
 	bufferGeneration++
 	key := bufferGeneration
@@ -292,7 +292,7 @@ func watchVideoBuffer(render *phoneRender) (*ui.Signal[int], func()) {
 					}
 				}
 				var ok bool
-				if mygo.Native(moonAndroidPlugin).Call(request, "videoBuffer", map[string]int{"key": key}, &ok) == nil && ok {
+				if mygo.Native(moonAndroidPlugin).Call(request, "videoBuffer", map[string]any{"key": key, "live": live}, &ok) == nil && ok {
 					view.Post(func() {
 						if ctx.Err() == nil {
 							render.bind(key)

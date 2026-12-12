@@ -152,8 +152,8 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		return
 	}
 	var attachBuffer func()
-	if runtime.GOOS == "android" && !live && chrome.recovery != nil {
-		chrome.buffered, attachBuffer = watchVideoBuffer(chrome.render)
+	if runtime.GOOS == "android" && (chrome.render != nil || !live && chrome.recovery != nil) {
+		chrome.buffered, attachBuffer = watchVideoBuffer(chrome.render, live)
 	}
 	state := ui.NewSignal(platformVideoState{})
 	problem := ui.NewSignal("")
@@ -398,11 +398,11 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			return
 		}
 		if !previous.Ready {
+			if attachBuffer != nil {
+				attachBuffer()
+				attachBuffer = nil
+			}
 			if chrome.recovery != nil {
-				if attachBuffer != nil {
-					attachBuffer()
-					attachBuffer = nil
-				}
 				stall.reset(time.Now(), current.Position, buffered())
 			}
 			if chrome.recovery == nil {

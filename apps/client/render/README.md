@@ -23,3 +23,11 @@ python render/verify.py --egl <ANGLE目录> --out <输出目录>
 ```
 
 脚本生成 384×216 线条和几何图，降至 192×108 后执行与客户端相同的顶点和 CNN 着色器，对照双线性放大。检查不同像素数、两模型差异及相对原图 PSNR，保留 PNG。另用 FFmpeg/libass 对 [合成字幕](fixture.ass) 按固定时间取样，比较矢量中心、旋转跨度、淡入、分段高亮、消失及重复取样。此项是参考渲染，未执行 Android JNI。硬件解码、外部纹理、音画同步、暂停恢复、全屏与画中画切换、字幕字体和持续负载仍需 Android 设备验证。
+
+## 网页六档和设备预算
+
+从仓库锁定的 anime4k-webgpu 1.0.0 提取七组卷积的原始矩阵和偏置。执行 `python render/generate_web.py <anime4k-webgpu 包目录>` 可核验包内 index.js 摘要并生成 MoonWeights.kt。使用五种 GLES 内核按层装载参数，边缘采样限制在图内。全档先做横纵亮度上限和高光限制。A 与 B 分别先用 CNNVL 和 CNNSoftVL 修复，再用 CNNx2VL 放大。C 走 DenoiseCNNx2VL。AA 在缩小前加 CNNM，BB 和 CA 在缩小后分别加 CNNSoftM 和 CNNM。1.5× 缩到目标尺寸，3× 缩到向上取整的半幅。3× 和 4× 最后追加 CNNx2M。
+
+原生管线复用空闲同尺寸纹理，分配前按可用内存、内存等级、最大边长和采样器数量筛选。360p 2× 估算基础三档约 51 MiB，增强档约 108 MiB。低内存设备上限 48 MiB，其他设备上限 160 MiB。2.5 秒窗口内渲染占用超过 90% 或连续八帧超过 80 ms 触发降级。轻量 S 和 M 固定为 2×。
+
+在 apps/client 用 kotlinc 编译 MoonAnime.kt、MoonWeights.kt、MoonCnnShaders.kt 和 render/CheckAnime.kt，执行入口 dev.mygo.CheckAnimeKt 并传入输出目录。接着运行 `python -B render/verify_modes.py --graphs <输出目录> --out <图片目录> --egl <ANGLE目录>`，检查实际阶段顺序、倍率、奇数宽高和像素差异。Linux 省略 --egl。

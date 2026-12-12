@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -57,5 +58,43 @@ func TestPhoneRenderEvents(t *testing.T) {
 	r.receive(renderEvent{3, 4, "ass", "ready"})
 	if r.advanced.Peek() || r.script.Peek() != "" || r.assStatus.Peek() != "" {
 		t.Fatal("closed session resurrected")
+	}
+}
+
+func TestAnimeMobilePresets(t *testing.T) {
+	if mode, scale := animePrefs(settings{AnimeMode: "X", AnimeScale: 2.25}); mode != "A" || scale != 4 {
+		t.Fatal(mode, scale)
+	}
+	for _, width := range []float32{320, 390} {
+		store := &deviceStore{dir: t.TempDir()}
+		if err := store.saveSettings(settings{NextEpisodePreCache: true}); err != nil {
+			t.Fatal(err)
+		}
+		var r *phoneRender
+		tt := ui.NewTester(func() {
+			if width == 320 {
+				ui.Current().SetTheme(ui.DarkTheme())
+			} else {
+				ui.Current().SetTheme(ui.LightTheme())
+			}
+			r = newPhoneRender(ui.NewSignal(int64(0)), store, store.loadSettings())
+			r.liveMenu(ui.NewSignal(false))
+		}, width, 740)
+		for _, label := range []string{"直播超分", "CA 最高质量", "3×"} {
+			if err := tt.Click(label); err != nil {
+				t.Fatal(width, label, err, tt.Texts())
+			}
+			tt.Advance(time.Second)
+		}
+		saved := store.loadSettings()
+		if !saved.NextEpisodePreCache || saved.AnimeMode != "CA" || saved.AnimeScale != 3 || r.mode.Peek() != "" {
+			t.Fatal(width, saved)
+		}
+		tt.KeyPress(0, ui.KeyEscape)
+		tt.Advance(time.Second)
+		if tt.HasText("启用所选模式") {
+			t.Fatal("live menu still open")
+		}
+		tt.Close()
 	}
 }

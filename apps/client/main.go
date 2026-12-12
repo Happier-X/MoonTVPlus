@@ -921,7 +921,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		chrome.commentStyle = ui.NewSignal(prefs.Comments.normalized())
 		chrome.subtitleDelay = ui.NewSignal(int64(0))
 		if recovery != nil {
-			chrome.render = newPhoneRender(chrome.subtitleDelay)
+			chrome.render = newPhoneRender(chrome.subtitleDelay, a.store, prefs)
 		}
 		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
 		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
@@ -1046,7 +1046,14 @@ func matchingPlaybackSources(detail searchResult, index int, items []searchResul
 func (a *app) playVideo(episode string, live bool, title string) {
 	prefs := a.store.loadSettings()
 	prefs.IntroSeconds, prefs.OutroSeconds = 0, 0
-	a.playVideoWithSettings(episode, 0, prefs, live, nil, androidPlayback{title: title}, func(videoState) {})
+	chrome := androidPlayback{title: title}
+	if live && runtime.GOOS == "android" {
+		chrome.render = newPhoneRender(ui.NewSignal(int64(0)), a.store, prefs)
+	}
+	a.playVideoWithSettings(episode, 0, prefs, live, nil, chrome, func(videoState) {})
+	if chrome.render != nil {
+		chrome.render.liveMenu(a.fullscreen)
+	}
 }
 
 func (a *app) saveProgress(client *apiClient, detail *searchResult, index int, current videoState) {

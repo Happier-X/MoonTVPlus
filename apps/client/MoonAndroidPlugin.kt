@@ -348,7 +348,7 @@ class MoonAndroidPlugin : MyGoPlugin {
                 val key = args.optInt("key")
                 if (key > bufferKey) runCatching {
                     val activity = PluginHost.activity as ComponentActivity
-                    MoonMediaTracks.watchBuffer(activity.window.decorView) { _, percent ->
+                    if (!args.optBoolean("live")) MoonMediaTracks.watchBuffer(activity.window.decorView) { _, percent ->
                         PluginHost.emit("moonandroid", "videoBuffer", JSONObject().put("key", key).put("percent", percent))
                     }
                     activeRender.get()?.close()

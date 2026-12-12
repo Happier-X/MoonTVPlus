@@ -1,5 +1,6 @@
 package dev.mygo
 
+import android.app.ActivityManager
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.HandlerThread
@@ -63,15 +64,16 @@ internal class MoonRender(
             "gpu" -> if (seq > gpuSeq) {
                 gpuSeq = seq
                 val mode = args.optString("mode")
+                val scale = args.optInt("scale2", 4)
                 val start: () -> Unit = {
                     if (!closed && gpuSeq == seq) {
                         val w = runCatching { player.videoWidth }.getOrDefault(0)
                         val h = runCatching { player.videoHeight }.getOrDefault(0)
-                        val limit = if (mode == "S") 1280*720 else 960*540
+                        val limit = if (mode == "M") 960*540 else 1280*720
                         when {
                             mode.isEmpty() -> report("gpu", seq, "off")
-                            mode != "S" && mode != "M" -> report("gpu", seq, "fallback")
-                            w <= 0 || h <= 0 || w.toLong()*h > limit || maxOf(w,h) > 1920 ->
+                            mode !in MoonAnime.MODES && mode != "S" && mode != "M" -> report("gpu", seq, "fallback")
+                            w < 4 || h < 4 || w.toLong()*h > limit || maxOf(w,h) > 1920 ->
                                 report("gpu", seq, "size")
                             !view.isAvailable || !view.isHardwareAccelerated -> report("gpu", seq, "fallback")
                             else -> {
@@ -79,7 +81,7 @@ internal class MoonRender(
                                     if (!closed && seq == gpuSeq) report("gpu", seq, result)
                                 }
                                 upscale = pipe
-                                pipe.start(mode)
+                                pipe.start(mode, scale)
                             }
                         }
                     }
@@ -120,6 +122,8 @@ private class MoonUpscale(
     @Volatile private var closing = false
     @Volatile private var lastFrame = 0L
     private var slow = 0
+    private var windowStart = 0L
+    private var busy = 0L
     private var connected = false
     private var frameWaiting = false
     private val watchdog = object : Runnable {
@@ -148,19 +152,39 @@ private class MoonUpscale(
             gpu!!.render()
             if (lastFrame == 0L) main.post { if (!closing) report("ready") }
             lastFrame = now()
-            slow = if (lastFrame-start > 80) slow+1 else 0
+            val elapsed = lastFrame-start
+            slow = if (elapsed > 80) slow+1 else 0
+            if (windowStart == 0L) windowStart = start
+            busy += elapsed
             if (slow >= 8) main.post { fail() }
+            if (lastFrame-windowStart >= 2500) {
+                if (busy*10 > (lastFrame-windowStart)*9) main.post { fail() }
+                busy = 0L
+                windowStart = lastFrame
+            }
         } catch (_: Throwable) {
             main.post { fail() }
         }
     }
 
-    fun start(mode: String) {
+    fun start(mode: String, scale: Int) {
         worker.post {
             try {
-                val gl = MoonGpu(width, height)
+                val plan = MoonAnime(width, height, mode, scale)
+                val manager = checkNotNull(view.context.getSystemService(ActivityManager::class.java))
+                val info = ActivityManager.MemoryInfo()
+                manager.getMemoryInfo(info)
+                // Leave room for the player, subtitles and the prepared episode.
+                val cap = if (manager.isLowRamDevice) 48L else 160L
+                val budget = minOf(cap shl 20, manager.memoryClass.toLong() shl 19,
+                    (info.availMem-info.threshold)/6)
+                if (info.lowMemory || plan.bytes > budget) {
+                    main.post { if (!closing) stop { report("budget") } }
+                    return@post
+                }
+                val gl = MoonGpu(plan)
                 gpu = gl
-                val source = gl.prepare(mode) { draw() }
+                val source = gl.prepare(budget, { closing }) { draw() }
                 main.post redirect@{
                     if (closing) return@redirect
                     val target = output

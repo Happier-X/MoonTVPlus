@@ -4,6 +4,7 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,6 +12,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 )
 
 //go:embed render/NOTICES.txt
@@ -19,6 +21,10 @@ var renderNotices string
 // Native sessions are owned by a single ready player, not by its URL.
 // Sequence numbers also reject late shader compilation or subtitle events.
 type phoneRender struct {
+	store                      sessionStore
+	preset                     *ui.Signal[string]
+	scale2                     *ui.Signal[int]
+	saveProblem                *ui.Signal[string]
 	key                        int
 	failed                     bool
 	seq                        map[string]int
@@ -35,9 +41,10 @@ type renderEvent struct {
 	Kind, Result string
 }
 
-func newPhoneRender(delay *ui.Signal[int64]) *phoneRender {
+func newPhoneRender(delay *ui.Signal[int64], store sessionStore, prefs settings) *phoneRender {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &phoneRender{seq: map[string]int{}, mode: ui.NewSignal(""), gpuStatus: ui.NewSignal(""), assStatus: ui.NewSignal(""),
+	mode, scale := animePrefs(prefs)
+	r := &phoneRender{store: store, preset: ui.NewSignal(mode), scale2: ui.NewSignal(scale), saveProblem: ui.NewSignal(""), seq: map[string]int{}, mode: ui.NewSignal(""), gpuStatus: ui.NewSignal(""), assStatus: ui.NewSignal(""),
 		advanced: ui.NewSignal(false), script: ui.NewSignal(""), delay: delay, ctx: ctx, view: ui.Current()}
 	off := mygo.Native(moonAndroidPlugin).On("renderState", func(raw []byte) {
 		var e renderEvent
@@ -78,13 +85,19 @@ func (r *phoneRender) receive(e renderEvent) {
 	case "gpu":
 		switch e.Result {
 		case "ready":
-			r.gpuStatus.Set("Anime4K CNN ×2 " + r.mode.Peek() + " · 已启用")
+			r.gpuStatus.Set(fmt.Sprintf("Anime4K %s · %g× 已启用", r.mode.Peek(), float64(r.multiplier())/2))
 		case "off":
 			r.gpuStatus.Set("")
 		case "size":
 			r.mode.Set("")
 			r.gpuStatus.Set("片源超过该模型的尺寸限制，保持原画")
 		default:
+			if webMode(r.mode.Peek()) {
+				r.mode.Set("S")
+				r.gpuStatus.Set("当前档位超出设备能力，尝试轻量 S 2×")
+				r.send("gpu")
+				return
+			}
 			r.mode.Set("")
 			r.gpuStatus.Set("超分不可用或帧率过低，已回到原画")
 		}
@@ -111,6 +124,7 @@ func (r *phoneRender) send(kind string) {
 		args["delay"] = r.delay.Peek()
 	case "gpu":
 		args["mode"] = r.mode.Peek()
+		args["scale2"] = r.multiplier()
 	}
 	go func() {
 		ctx, stop := context.WithTimeout(r.ctx, 5*time.Second)
@@ -185,24 +199,7 @@ func (r *phoneRender) controls() {
 	if r == nil {
 		return
 	}
-	ui.Text("Anime4K CNN 2× 超分").Style(titleStyle)
-	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-		for _, item := range []struct{ label, mode string }{{"关闭超分", ""}, {"轻量 S", "S"}, {"标准 M", "M"}} {
-			ui.Button(item.label).Style(touchStyle).Disabled(func() bool { return r.mode.Get() == item.mode }).OnClick(func() {
-				if r.failed {
-					return
-				}
-				if r.key == 0 {
-					r.gpuStatus.Set("请等待播放器就绪")
-					return
-				}
-				r.mode.Set(item.mode)
-				r.gpuStatus.Set("正在切换渲染…")
-				r.send("gpu")
-			})
-		}
-	})
-	ui.Text("S 适合 720p 及以下，M 适合 540p 及以下。耗电增加，过载将自动恢复原画。").Style(mutedStyle)
+	r.animeControls()
 	ui.Text(r.gpuStatus).Style(mutedStyle)
 	showLicense := ui.NewSignal(false)
 	ui.Button("渲染组件许可").Style(touchStyle).OnClick(func() { showLicense.Set(!showLicense.Peek()) })
@@ -210,5 +207,102 @@ func (r *phoneRender) controls() {
 		for _, section := range strings.Split(renderNotices, "\n\n") {
 			ui.Text(section).Style(mutedStyle)
 		}
+	})
+}
+
+var animeModes = []struct{ key, label string }{
+	{"A", "A 快速"}, {"B", "B 平衡"}, {"C", "C 质量"},
+	{"AA", "AA 增强快速"}, {"BB", "BB 增强平衡"}, {"CA", "CA 最高质量"},
+}
+
+func webMode(mode string) bool {
+	for _, item := range animeModes {
+		if mode == item.key {
+			return true
+		}
+	}
+	return false
+}
+
+func animePrefs(p settings) (string, int) {
+	mode := p.AnimeMode
+	if !webMode(mode) {
+		mode = "A"
+	}
+	switch p.AnimeScale {
+	case 1.5, 2, 3, 4:
+		return mode, int(p.AnimeScale * 2)
+	}
+	return mode, 4
+}
+
+func (r *phoneRender) multiplier() int {
+	if webMode(r.mode.Peek()) {
+		return r.scale2.Peek()
+	}
+	return 4
+}
+
+func (r *phoneRender) switchGPU(mode string) {
+	if r.failed {
+		return
+	}
+	if r.key == 0 && mode != "" {
+		r.gpuStatus.Set("请等待播放器就绪")
+		return
+	}
+	r.mode.Set(mode)
+	r.gpuStatus.Set("正在切换渲染…")
+	r.send("gpu")
+}
+
+func (r *phoneRender) preference(mode string, scale int) {
+	p := r.store.loadSettings()
+	p.AnimeMode, p.AnimeScale = mode, float64(scale)/2
+	r.preset.Set(mode)
+	r.scale2.Set(scale)
+	r.saveProblem.Set("")
+	if r.store.saveSettings(p) != nil {
+		r.saveProblem.Set("偏好保存失败，本次播放仍可使用")
+	}
+	if webMode(r.mode.Peek()) {
+		r.switchGPU(mode)
+	}
+}
+
+func (r *phoneRender) animeControls() {
+	ui.Text("Anime4K 超分").Style(titleStyle)
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		ui.Button("启用所选模式").Style(touchStyle).Disabled(func() bool { return webMode(r.mode.Get()) }).OnClick(func() { r.switchGPU(r.preset.Peek()) })
+		ui.Button("关闭超分").Style(touchStyle).Disabled(func() bool { return r.mode.Get() == "" }).OnClick(func() { r.switchGPU("") })
+	})
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		for _, item := range animeModes {
+			ui.Button(item.label).Style(touchStyle).Disabled(func() bool { return r.preset.Get() == item.key }).OnClick(func() { r.preference(item.key, r.scale2.Peek()) })
+		}
+	})
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		for _, scale := range []int{3, 4, 6, 8} {
+			ui.Button(fmt.Sprintf("%g×", float64(scale)/2)).Style(touchStyle).Disabled(func() bool { return r.scale2.Get() == scale }).OnClick(func() { r.preference(r.preset.Peek(), scale) })
+		}
+	})
+	ui.Text(r.saveProblem).Style(mutedStyle)
+	ui.Text("点播和直播共用模式与倍率，新播放默认关闭。高负载时尝试轻量 S，再回到原画。").Style(mutedStyle)
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		for _, item := range []struct{ key, label string }{{"S", "轻量 S 2×"}, {"M", "标准 M 2×"}} {
+			ui.Button(item.label).Style(touchStyle).Disabled(func() bool { return r.mode.Get() == item.key }).OnClick(func() { r.switchGPU(item.key) })
+		}
+	})
+}
+
+func (r *phoneRender) liveMenu(full *ui.Signal[bool]) {
+	open := ui.NewSignal(false)
+	ui.Show(func() bool { return !full.Get() }, func() {
+		ui.Button("直播超分").Style(touchStyle).OnClick(func() { open.Set(true) })
+	})
+	mobile.Sheet(open, mobile.SheetOptions{Label: "直播超分", Detents: []float32{.78, .95}}, func() {
+		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(10)).Children(r.controls)
+		})
 	})
 }

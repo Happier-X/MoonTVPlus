@@ -10,6 +10,8 @@
         "MoonRender.kt",
         "MoonCnnShaders.kt",
         "MoonGpu.kt",
+        "MoonAnime.kt",
+        "MoonWeights.kt",
         "MoonAss.kt",
         "MoonInboxJob.kt",
         "MoonRoom.kt",
