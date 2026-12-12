@@ -1,6 +1,6 @@
 # 手机端对照
 
-基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。当前状态见[第二轮对照](#第二轮对照)。
+基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。最新记录见[第三轮对照](#第三轮对照)，每轮仅覆盖列出的变化。
 
 |编号与操作|移动网页来源|原生基线|差异与验证点|
 |---|---|---|---|
@@ -82,3 +82,24 @@
 - Android ARM64 Debug 完整构建用时 59 秒。检查 APK 的 arm64-v8a 库与 DEX 中的 VideoPlayerPlugin、PlayerView、MoonMediaTracks、audioTracks、selectTrack、getSelectedTrack、openLive、telegramBind。最后一批 Go 样式改动用 NDK 29、Android API 26 增量编译 ARM64 共享库，用时 10 秒。没有再次打包、签正式包或测试 R8。
 - 390×844 的 MyGo Tester 实测顶部按钮 40×40、底栏每项 78×56、用户菜单左上角 (142,64) 且宽 224、搜索卡宽 114、详情末行单集宽 116.7、播放末行单集宽 127.3、画面框 390×219.4。对照网页 h-12、w-10、w-56、top-16、right-6 和 20vw 等样式。mobile_raster_test.go 在测试进程绘制浅色首页及账号菜单、深色聚合选源及选集。可将 MYGO_PHONE_CAPTURE 指向已有目录保存四张图。用例使用空封面和测试文本，黑框只检查尺寸。未运行真实网站、浏览器、模拟器或真机，未做同源数据截图对比。
 - 真机优先验收顺序为同站点同账号的首页与菜单、聚合搜索与返回、换源及多轨播放、短剧滑动、扫码和权限撤销、直播收藏、双端观影室掉线重连。对权限和删除类操作使用可回收的测试账号。
+
+## 第三轮对照
+
+基线 b15d2dc，以下覆盖已有记录中的过期判断。已实现的条目仍按具体证据区分代码、组件、编译和真实环境。发布条件为与移动网页的功能和界面差异关闭、真实验证、合入主线并核对远端。目前未进入发布。
+
+|编号与网页依据|原生行为与提交|已验证|实际缺实现或外部依赖|
+|---|---|---|---|
+|05、06 app/play、api/douban/detail、douban-comments、tmdb-details、tmdb/episodes|7cc8f41、974e761 的 phone_detail.go。资料、评分人数、别名、原名、地区、语言、演员和导演，按站点开关翻短评。详情与播放页按片名找 TMDB，输入季号，按 episode_number 选集|豆瓣字段、季度提取、乱序与缺集映射。保留 Windows 旧资料路径|待真实站点配置 TMDB、豆瓣接口及同名剧集核对。分集名在资料面板中，尚未自动合并至主选集网格|
+|07 app/play、lib/m3u8-downloader、api/offline-download 与 local|9307784、abc8dda、c7f05ba、37ce56b 的 phone_download*.go、phone_hls.go、mobile_manage.go。本机批量下载、进度、取消、按站点账号分目录、删除、官方播放器本机播放和独立续播。授权管理员可批量建立站点 HLS 任务并导入完成项|验证同源分片限制、文件与进度、结束归零、AES-128 轮换与 IV、站点请求和任务编号。390×844 选集测试发现全选遍历空列表，修复后验证单选、清空、全选和确认|待真机媒体解码、断网播放与角色实测。前台下载支持直接文件和有限点播 TS 清单，缺 fMP4、字节范围及独立音频合并。密钥只在内存使用，不处理 DRM|
+|07 app/play、官方 videoplayer|沿用 bfaecca 的 MoonMediaTracks.java 和系统投屏入口|已核对下方 R8 调用链。网页只启用浏览器远程播放条件及系统控件，未找到 SSDP、AVTransport、设备控制器或独立 DLNA 遥控界面|依赖多音轨真片与投屏接收器。未另造网页没有的独立 DLNA 控制台。系统投屏与浏览器媒体投放的接收端能力仍需实测|
+|08 app/login、register、oidc-register、qr-login、api/auth/qr|7cc8f41、baded6e。phone_login.go 与 MoonAndroidPlugin.kt 只由本人打开 HTTPS 站点登录或注册，系统浏览器完成 OIDC 或 Turnstile，返回后再打开同站授权。站点确认后核对账号，再接收会话。中止时请求撤销二维码|验证来源、错误 Cookie、单双重转义、取消时的撤销请求|待同源站点、身份提供方及真人验证。现有回调返回网页，手机需要额外授权确认|
+|11 components/AIChatPanel、lib/ai-tool-agent、api/ai/chat|e5d7bc1 的 mobile_ai.go 提供快捷问题、工具进度与结果、原生 Markdown、压缩摘要、追问和清空。按登录会话分片名保存最近 12 个上下文，每个最多 16 条，退出清理|文本、流式工具和摘要协议。390×844 恢复对话、展开工具结果、清空|待真实 AI 服务。流式协议无并发同名工具标识，按同名开始顺序配对。链接需确认复制，未自动访问外部页面|
+|15 hooks/useVoiceChat、app/watch-room/screen、worker/watch-room-hub|84410ad、52f039a 的 room_media.go、MoonRoom、MoonPeer、MoonVoice、MoonProjection。手动加入、授权开麦、WebRTC 直连与 PCM 中转。房主确认系统录屏后共享，通知栏停止。观看者手动收取房主画面。原生 SurfaceViewRenderer 挂载在 MyGo 插件视图，无网页或 HTML|成员、角色、主动同意、过期回调、授权后开播、断开与停止指令队列。关麦保留远端接听，退出释放连接。编译已过|待双端通话、系统授权与后台中断。未做系统内录、外部辅助投屏发送端或直连自动切中转。当前可手选中转，server-only 限制为中转|
+|16 app/admin、api/admin/config、site、user|7cc8f41、2fdcba3 的 phone_admin.go、phone_site.go。管理组、成员、个人和组采集源、功能权限。站点分区配置注册、默认组、验证、OIDC、数据源、代理、公告、弹幕及搜索。提交前重读角色及配置并检测冲突|角色、未编辑字段保留、并发冲突、失效组、邀请码、验证参数和密钥遮罩。未对线上账号写入|需测试管理员和普通账号。其他管理标签、站点统计与自定义脚本编辑未全部移植。整份配置接口没有条件更新版本号|
+|16 app/warning、middleware.ts|37ce56b 的 api.go、main.go、phone_login.go 识别同源警告跳转，清空输入密码，单独展示风险、PASSWORD 配置建议和返回|同源重定向及 390×844 警告页返回|待未配置访问控制的隔离站点验证|
+
+### 第三轮混淆证据
+
+- 在 84410ad 后使用 Go 1.27.5 和 MyGo beta.8 本地构建 Android ARM64 非调试 release，耗时 154 秒。未提供正式签名密钥，使用本地回退签名。仅检查生成物，未发布。版本保持 1.9.52 / 64。
+- 对照该构建的 mapping.txt 和解出的 classes.dex。videoplayer 仍注册。MoonMediaTracks.audioTracks 被合并至 z.g.b，z.g.e 检查可见的 j4.p1（PlayerView）与就绪状态，读取 j4.p1.W。官方 seekTo 和 setPlaybackParams 也使用这一 MediaPlayer 字段。DEX 可追到 getTrackInfo、selectTrack、getSelectedTrack。类名只适用于此次构建。此证据覆盖 R8 后的链接，设备切换效果需实播。
+- APK 包含 libmygoapp.so、libjingle_peerconnection_so.so 和 org.webrtc.PeerConnectionFactory。MediaProjection 服务不导出，前台类型为 0x20。新增麦克风权限会影响无麦克风设备的分发筛选。后续关麦调整单独通过 :mygo:compileReleaseKotlin，30 秒，未重新打整包。
