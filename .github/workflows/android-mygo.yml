@@ -4,6 +4,20 @@ on:
   push:
     branches: ['release/android-mygo-*']
     paths: [apps/android-mygo/**, .github/workflows/android-mygo.yml]
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -21,6 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
@@ -94,3 +109,4 @@ jobs:
           path: apps/android-mygo/dist/
           if-no-files-found: error
           retention-days: 30
+          overwrite: true

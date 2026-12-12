@@ -32,6 +32,16 @@ Android 播放入口使用 MyGo v1.0.0-beta.8 官方 `github.com/egoist/mygo/plu
 
 发布新版本时，将 CI 输出的 `moontvplus-phone-<版本>-release-signed.apk.json` 与同名 APK 一并上传。清单包含版本、构建号、文件大小、完整 SHA-256 和前 256 KiB 的 SHA-256。旧发行可读取发行说明中的 versionCode 和 GitHub 资产摘要或 SHA256SUMS。
 
+在 GitHub 的 Actions 页面选择 **Publish Android MyGo Release**，从 `main` 点击 **Run workflow** 即可发版。也可以执行：
+
+```sh
+gh workflow run android-mygo-release.yml --ref main
+```
+
+工作流根据上一正式版递增补丁版本和构建号，沿用正式签名，校验草稿资产后快进 `main` 并创建同提交的 `client-v*` 标签，再发布并部署官网。需要有尚未发布的 Android 应用改动。
+
+失败时先查看该次运行，使用 **Re-run failed jobs** 或 `gh run rerun <运行编号> --failed` 重试。临时分支和已上传的草稿附件供同一次运行恢复。若日志显示 `main` 已前进、已有附件与当前签名产物不同，或其他运行有待恢复，先核对运行、草稿、标签与临时分支，再处理冲突。官网部署或校验失败时，重新运行失败的部署或校验任务即可继续当前发行。
+
 ## 构建
 
 在本目录运行：
