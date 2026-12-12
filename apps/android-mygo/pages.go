@@ -391,6 +391,32 @@ func (a *app) recommendationCard(item recommendation) {
 
 func (a *app) browseCatalog(category browseCategory) {
 	ui.Text(category.label).Style(titleStyle)
+	if runtime.GOOS == "android" {
+		tabs := []string{"最近热门", "全部"}
+		if category.kind == "anime" {
+			tabs = []string{"每日放送", "番剧", "动画电影"}
+		}
+		tab := ui.NewSignal(tabs[0])
+		ui.Row().Style(rowStyle).Children(func() {
+			for _, label := range tabs {
+				ui.Button(label).Style(touchStyle).Disabled(func() bool { return tab.Get() == label }).OnClick(func() { tab.Set(label) })
+			}
+		})
+		ui.Dynamic(func() {
+			switch tab.Get() {
+			case "动画电影":
+				a.discover("animeMovie")
+			case "全部", "番剧":
+				a.discover(category.kind)
+			default:
+				a.browseBoard(category)
+			}
+		})
+		return
+	}
+	a.browseBoard(category)
+}
+func (a *app) browseBoard(category browseCategory) {
 	mode, region := ui.NewSignal(category.heading), ui.NewSignal("全部")
 	labels := []string{"全部"}
 	regions := []string{category.kind}
@@ -470,6 +496,10 @@ func (a *app) libraryPage(favorite bool) {
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		a.contentTitle(title)
+		filter := ui.NewSignal("")
+		if runtime.GOOS == "android" {
+			ui.TextInput(filter).Label("筛选"+title).Placeholder("搜索片名或来源").Style(s.Width(s.Fill), s.MinHeight(44))
+		}
 		ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Start)).Disabled(mutating).OnClick(func() { reload.Set(reload.Get() + 1) })
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -481,33 +511,45 @@ func (a *app) libraryPage(favorite bool) {
 					listPage(a, func(ctx context.Context, client *apiClient) ([]libraryEntry, error) {
 						return readLibrary(ctx, client, path)
 					}, func() { reload.Set(reload.Get() + 1) }, func(entries []libraryEntry) {
-						keys := make([]string, 0, len(entries))
-						for _, entry := range entries {
-							keys = append(keys, entry.Source+"+"+entry.ID)
-						}
-						a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", keys, path, reload, mutating)
-						for _, entry := range entries {
-							ui.Column().Style(sectionStyle).Children(func() {
-								meta := entry.SourceName
-								if !favorite {
-									meta = entry.watchLabel()
-									if entry.SourceName != "" {
-										meta = entry.SourceName + " · " + meta
+						ui.Dynamic(func() {
+							q := strings.ToLower(strings.TrimSpace(filter.Get()))
+							entries := slices.DeleteFunc(slices.Clone(entries), func(e libraryEntry) bool { return !strings.Contains(strings.ToLower(e.Title+" "+e.SourceName), q) })
+							if len(entries) == 0 {
+								ui.Text("没有匹配的内容").Style(mutedStyle)
+								return
+							}
+							keys := make([]string, 0, len(entries))
+							for _, entry := range entries {
+								keys = append(keys, entry.Source+"+"+entry.ID)
+							}
+							if q == "" {
+								a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", keys, path, reload, mutating)
+							} else {
+								ui.Text(fmt.Sprintf("匹配 %d 条", len(entries))).Style(mutedStyle)
+							}
+							for _, entry := range entries {
+								ui.Column().Style(sectionStyle).Children(func() {
+									meta := entry.SourceName
+									if !favorite {
+										meta = entry.watchLabel()
+										if entry.SourceName != "" {
+											meta = entry.SourceName + " · " + meta
+										}
 									}
-								}
-								a.mediaRow(entry.Title, meta, entry.Cover, func() {
-									if favorite {
-										a.openDetail(entry.Source, entry.ID)
-									} else {
-										a.openHistoryEntry(entry)
+									a.mediaRow(entry.Title, meta, entry.Cover, func() {
+										if favorite {
+											a.openDetail(entry.Source, entry.ID)
+										} else {
+											a.openHistoryEntry(entry)
+										}
+									})
+									if !favorite && entry.TotalTime > 0 {
+										ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
 									}
+									a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
 								})
-								if !favorite && entry.TotalTime > 0 {
-									ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
-								}
-								a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
-							})
-						}
+							}
+						})
 					})
 				})
 			})

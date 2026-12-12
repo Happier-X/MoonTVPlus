@@ -164,11 +164,31 @@ func (a *app) searchHints(onEdit *func()) {
 		}
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			for _, word := range words[:min(len(words), 5)] {
-				ui.Button(word).Style(touchStyle).OnClick(func() {
-					cancelPrevious()
-					suggestions.Set(nil)
-					a.query.Set(word)
-					a.searchNow()
+				if strings.TrimSpace(word) == "" {
+					continue
+				}
+				ui.Row().Style(s.Align(s.Center)).Children(func() {
+					ui.Button(word).Style(touchStyle).OnClick(func() {
+						cancelPrevious()
+						suggestions.Set(nil)
+						a.query.Set(word)
+						a.searchNow()
+					})
+					if empty {
+						ui.Button("×").Label("删除历史 " + word).Style(s.MinHeight(44)).OnClick(func() {
+							ctx, cancel := context.WithTimeout(pageCtx, 15*time.Second)
+							a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
+								_, err := c.do(ctx, "DELETE", "/api/searchhistory?keyword="+url.QueryEscape(word), nil)
+								return func() {
+									if err != nil {
+										a.notice.Set(humanError(err))
+										return
+									}
+									history.Set(slices.DeleteFunc(slices.Clone(history.Peek()), func(v string) bool { return v == word }))
+								}
+							})
+						})
+					}
 				})
 			}
 		})
