@@ -242,6 +242,8 @@ func (a *app) signedInRoutes() {
 			a.subpage("高级推荐", func() { a.siteCatalog("高级推荐", "/api/advanced-recommendation", false) })
 		case runtime.GOOS == "android" && r.Match("/source-search"):
 			a.subpage("源站寻片", func() { a.siteCatalog("源站寻片", sourceSearchEndpoint, false) })
+		case runtime.GOOS == "android" && r.Match("/short/{source}/{id}"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.resumeShort(r.Param("source"), r.Param("id")) })
 		case r.Match("/shorts"):
 			a.subpage("短剧", func() { a.siteCatalog("短剧", "/api/duanju", true) })
 		case r.Match("/direct"):
@@ -510,7 +512,7 @@ func (a *app) playPage(route *ui.Route) {
 	if runtime.GOOS == "android" {
 		ui.Column().Style(pageStyle, s.Of(s.Padding(0), s.Gap(0))).Children(func() {
 			a.androidPlaybackWhileVisible(route.Path(), func() {
-				a.androidPlayPage(searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year")},
+				a.androidPlayPage(searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year"), short: route.Query("short") == "1"},
 					index, position, route.Query("manualSource") == "1")
 			})
 		})
@@ -552,7 +554,12 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	if runtime.GOOS == "android" {
 		chrome.episode = androidWatchEpisode(detail, index)
 	}
-	prefs := a.store.loadSettings()
+	prefs := applyVideoSkip(a.store.loadSettings(), detail.skip)
+	if detail.short {
+		prefs.AutoNext = true
+		prefs.IntroSeconds = 0
+		prefs.OutroSeconds = 0
+	}
 	next := func() { a.router.Replace(playResultPath(*detail, index+1, 0)) }
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
@@ -628,6 +635,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	}
 	chooseSource := func(item searchResult) {
 		picking.Set(false)
+		item.short = detail.short
 		a.router.Replace(manualSourcePath(item, index, lastPosition))
 	}
 	if runtime.GOOS == "android" {
@@ -649,8 +657,39 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		if index+1 < len(detail.Episodes) {
 			chrome.nextEpisode = func() { selectEpisode(index + 1) }
 		}
-		a.playVideoWithSettings(media, position, prefs, false, func() { openChoices(len(detail.Episodes) <= 1) }, chrome, save)
-		a.androidWatchDetails(detail, index, choice, sourceTab)
+		chrome.short = detail.short
+		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
+		selected := ui.NewSignal(media)
+		ui.Dynamic(func() {
+			url := selected.Get()
+			a.playVideoWithSettings(url, lastPosition, prefs, false, func() { openChoices(len(detail.Episodes) <= 1) }, chrome, save)
+		})
+		tools := func() {
+			if len(detail.qualities) > 0 {
+				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+					ui.Text("画质")
+					for _, q := range detail.qualities {
+						copyDetail := *detail
+						copyDetail.Episodes = []string{q.URL}
+						target := client.vodURL(&copyDetail, 0)
+						if platformMediaURLProblem(target, client.base) == "" {
+							ui.Button(q.Name).Style(touchStyle).Disabled(func() bool { return selected.Get() == target }).OnClick(func() { selected.Set(target) })
+						}
+					}
+				})
+			}
+			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+				a.commentButton(detail, index, chrome.comments)
+				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
+					a.skipPanel(detail, prefs)
+				}
+			})
+		}
+		if detail.short {
+			a.shortControls(detail, index, choice, openChoices, tools)
+		} else {
+			a.androidWatchDetails(detail, index, choice, sourceTab, tools)
+		}
 		a.androidWatchPicker(detail, index, picking, pickerTab, choice)
 		return
 	}
@@ -737,6 +776,9 @@ func (a *app) saveProgress(client *apiClient, detail *searchResult, index int, c
 		SearchTitle:   detail.Title,
 	}
 
+	if detail.short {
+		record.IsShort = true
+	}
 	source, id := detail.Source, detail.ID
 	write := client.queueHistoryMutation(func() error {
 		if client.currentToken() == "" {

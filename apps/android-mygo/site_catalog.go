@@ -230,7 +230,11 @@ func (a *app) catalogVideos(endpoint, source, category string, shortDrama bool) 
 				if len(data.Results) == 0 {
 					ui.Text("暂无内容").Style(mutedStyle)
 				}
-				mediaGrid(data.Results, a.resultCard)
+				if shortDrama && a.mobileConfig != nil {
+					mediaGrid(data.Results, a.shortCard)
+				} else {
+					mediaGrid(data.Results, a.resultCard)
+				}
 				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 					if index > 1 {
 						ui.Button("上一页").Style(touchStyle).OnClick(func() { page.Set(index - 1) })

@@ -48,6 +48,9 @@ var (
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
 // 字段来源：src/lib/types.ts:228-258。
 type searchResult struct {
+	qualities     []streamQuality
+	skip          *skipConfig
+	short         bool
 	ID            string   `json:"id"`
 	Title         string   `json:"title"`
 	Poster        string   `json:"poster"`
@@ -79,6 +82,7 @@ type loginResult struct {
 // playRecord 是 PlayRecord 的首版子集，字段来源 src/lib/types.ts:4-22；
 // key 由 source + "+" + id 组成，来源 src/lib/db.client.ts:657-659。
 type playRecord struct {
+	IsShort       bool    `json:"is_duanju,omitempty"`
 	Title         string  `json:"title"`
 	SourceName    string  `json:"source_name"`
 	Cover         string  `json:"cover"`

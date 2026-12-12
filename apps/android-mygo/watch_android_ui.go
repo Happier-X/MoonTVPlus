@@ -70,7 +70,7 @@ type androidWatchChoices struct {
 	chooseSource  func(searchResult)
 }
 
-func (a *app) androidWatchDetails(detail *searchResult, index int, choice androidWatchChoices, sourceTab *ui.Signal[bool]) {
+func (a *app) androidWatchDetails(detail *searchResult, index int, choice androidWatchChoices, sourceTab *ui.Signal[bool], tools func()) {
 	if detail.Source == "directplay" {
 		return
 	}
@@ -81,10 +81,14 @@ func (a *app) androidWatchDetails(detail *searchResult, index int, choice androi
 					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 						ui.Text(strings.Join(compactPlaybackMeta(androidWatchEpisode(detail, index), searchSource(*detail)), " · ")).
 							Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Bold))
+						if index > 0 {
+							ui.Button("上一集").Style(touchStyle).OnClick(func() { choice.selectEpisode(index - 1) })
+						}
 						if index+1 < len(detail.Episodes) {
 							playbackIconButton("下一集", videoNext, s.Palette.Text, func() { choice.selectEpisode(index + 1) })
 						}
 					})
+					tools()
 					watchChoiceTabs(detail, sourceTab, choice)
 					height := 224
 					if len(detail.Episodes) <= 1 {

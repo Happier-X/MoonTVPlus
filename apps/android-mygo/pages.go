@@ -58,6 +58,9 @@ func (a *app) openPlayback(item searchResult, index int, position int64) {
 
 func playResultPath(item searchResult, index int, position int64) string {
 	path := playPath(item.Source, item.ID, index, position)
+	if item.short {
+		path += "&short=1"
+	}
 	if runtime.GOOS == "android" && item.Source != "directplay" && item.Title != "" && item.Year != "" {
 		path += "&title=" + url.QueryEscape(item.Title) + "&year=" + url.QueryEscape(item.Year)
 	}
@@ -330,7 +333,7 @@ func (a *app) openHistoryEntry(entry libraryEntry) {
 		a.openDetail(entry.Source, entry.ID)
 		return
 	}
-	a.openPlayback(searchResult{Source: entry.Source, ID: entry.ID, Title: entry.Title, Year: entry.Year}, max(0, entry.Index-1), entry.resumeSeconds())
+	a.openPlayback(searchResult{short: entry.IsShort, Source: entry.Source, ID: entry.ID, Title: entry.Title, Year: entry.Year}, max(0, entry.Index-1), entry.resumeSeconds())
 }
 
 func (a *app) homeNav() {
@@ -498,7 +501,7 @@ func (a *app) libraryPage(favorite bool) {
 		a.contentTitle(title)
 		filter := ui.NewSignal("")
 		if runtime.GOOS == "android" {
-			ui.TextInput(filter).Label("筛选"+title).Placeholder("搜索片名或来源").Style(s.Width(s.Fill), s.MinHeight(44))
+			ui.TextInput(filter).Placeholder("搜索片名或来源").Label("筛选"+title).Style(s.Width(s.Fill), s.MinHeight(44))
 		}
 		ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Start)).Disabled(mutating).OnClick(func() { reload.Set(reload.Get() + 1) })
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {

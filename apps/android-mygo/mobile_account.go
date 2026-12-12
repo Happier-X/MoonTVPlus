@@ -114,7 +114,7 @@ func (a *app) registration() {
 						if v.value == invite && !c.RequireRegistrationInviteCode {
 							continue
 						}
-						ui.TextInput(v.value).Placeholder(v.label).Label(v.label).Autocorrect(false).Password(v.secret).ReadOnly(t.busy).Style(s.Width(s.Fill), s.MinHeight(46))
+						ui.TextInput(v.value).Placeholder(v.label).Autocorrect(false).Password(v.secret).ReadOnly(t.busy).Label(v.label).Style(s.Width(s.Fill), s.MinHeight(46))
 					}
 					ui.PrimaryButton("提交注册").Style(primaryStyle).Disabled(t.busy).OnClick(func() {
 						username, password, code := strings.TrimSpace(name.Peek()), pw.Peek(), strings.TrimSpace(invite.Peek())

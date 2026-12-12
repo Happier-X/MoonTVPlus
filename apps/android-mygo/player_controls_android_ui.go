@@ -9,6 +9,8 @@ import (
 )
 
 type androidPlayback struct {
+	short              bool
+	comments           *ui.Signal[[]timedComment]
 	title, episode     string
 	picking            *ui.Signal[bool]
 	recovery           *androidRecoveryHooks
@@ -140,10 +142,19 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			scrubbing.Set(false)
 		}
 	})
-	a.androidVideoFrame().Children(func() {
+	frame := a.androidVideoFrame()
+	if chrome.short {
+		frame.Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(s.Fill), s.Shrink(1))
+	}
+	frame.Children(func() {
 		// The Android host composites the Go surface above this native texture.
 		// A clickable sibling adds a pointer cover to the native placement.
 		ui.WebView(view).Style(videoOverlay)
+		if chrome.comments != nil {
+			ui.Show(func() bool { return len(chrome.comments.Get()) > 0 }, func() {
+				ui.Text(func() string { return commentsAt(chrome.comments.Get(), int(state.Get().Position/time.Second)) }).Style(s.Position(s.Absolute), s.Top(50), s.Left(10), s.Right(10), s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(videoInk), s.Background(s.RGBA(0, 0, 0, .32)), s.TextAlign(s.Center))
+			})
+		}
 		ui.ButtonBase().Style(videoOverlay).Label(func() string {
 			if visible.Get() {
 				return "隐藏播放控件"

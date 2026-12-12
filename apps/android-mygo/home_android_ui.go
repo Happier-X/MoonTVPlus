@@ -199,7 +199,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 				if len(item.Episodes) > 1 {
 					meta = firstNonempty(item.Year, item.SourceName) + fmt.Sprintf(" · %d 集", len(item.Episodes))
 				}
-				homeCard(item.Title, meta, item.Poster, 2.0/3.0, func() { a.openDetail(item.Source, item.ID) })
+				homeCard(item.Title, meta, item.Poster, 2.0/3.0, func() { a.openShort(item) })
 			})
 		})
 	case "upcomingContent":
