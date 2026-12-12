@@ -183,7 +183,9 @@ func androidEpisodeChoices(detail *searchResult, current, start, end int, select
 				ui.Column().Style(equalCellStyle).Children(func() {
 					label := episodeLabel(detail, index)
 					if index == current {
-						ui.PrimaryButton(label).Label("正在播放 "+label).Style(touchStyle, s.Width(s.Fill)).Disabled(true)
+						ui.Box().Label("正在播放 "+label).Style(touchStyle, s.Width(s.Fill), s.Radius(12), s.Background(s.Hex("#15803d")), s.Align(s.Center), s.Justify(s.Center), s.Padding(0, 8)).Children(func() {
+							ui.Text(label).Style(s.TextColor(s.Hex("#ffffff")), s.SingleLine(true), s.FontWeight(s.Bold), s.FontSize(14))
+						})
 					} else {
 						ui.Button(label).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { selectEpisode(index) })
 					}

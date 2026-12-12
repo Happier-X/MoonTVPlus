@@ -359,7 +359,7 @@ func (a *app) mobileSearchField(edit func()) {
 				a.searchNow()
 			}
 		})
-		ui.TextInput(a.query).Autocorrect(false).Placeholder("搜索电影、电视剧…").OnSubmit(a.searchNow).OnChange(edit).Label("关键词").Style(equalCellStyle, s.Height(44), s.FontSize(14), s.Radius(22), s.Background(s.Palette.Surface))
+		ui.TextInput(a.query).Autocorrect(false).Placeholder("搜索电影、电视剧…").OnSubmit(a.searchNow).OnChange(edit).Label("关键词").Style(equalCellStyle, s.Height(44), s.FontSize(14), s.BorderWidth(0), s.Radius(22), s.Background(s.Palette.Surface))
 		ui.Show(func() bool { return a.query.Get() != "" }, func() {
 			headerButton("清除", videoClose, s.Palette.TextMuted, func() {
 				if a.busy.Peek() {
