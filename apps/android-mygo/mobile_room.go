@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"strings"
 	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func (a *app) roomPage() {

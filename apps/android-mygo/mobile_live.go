@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
+	"net/url"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"net/url"
-	"strings"
 )
 
 type webChannel struct {
@@ -57,6 +57,7 @@ func (a *app) webLive() {
 		})
 	})
 }
+
 func (a *app) webStream(platform, id string) {
 	reload := ui.NewSignal(0)
 	ui.Column().Style(pageStyle, a.playPageStyle()).Children(func() {
@@ -101,6 +102,7 @@ func (a *app) webStream(platform, id string) {
 		})
 	})
 }
+
 func (a *app) epg(source, id string) {
 	if id == "" {
 		return

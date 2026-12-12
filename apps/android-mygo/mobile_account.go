@@ -5,13 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
 	"github.com/egoist/mygo/plugins/camera"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
-	"net/url"
-	"strings"
-	"time"
 )
 
 // Mutations are started by taps, outside the render scope. Bind their lifetime here.
@@ -27,10 +28,12 @@ func (a *app) task() mobileTask {
 	ui.OnCleanup(stop)
 	return mobileTask{a, ctx, ui.NewSignal(false), ui.NewSignal("")}
 }
+
 func (t mobileTask) feedback() {
 	ui.Show(t.busy, func() { ui.Text("请求中…").Style(mutedStyle) })
 	ui.Show(func() bool { return t.status.Get() != "" }, func() { ui.Text(t.status) })
 }
+
 func (t mobileTask) send(method, path string, body any, success string, done func()) {
 	if t.busy.Peek() {
 		return
@@ -60,6 +63,7 @@ func (t mobileTask) send(method, path string, body any, success string, done fun
 		}
 	})
 }
+
 func (a *app) registration() {
 	open := ui.NewSignal(false)
 	ui.Button("注册账号").Style(touchStyle, s.Width(s.Fill)).Disabled(a.busy).OnClick(func() {
@@ -247,6 +251,9 @@ func (a *app) securityPage(target string) {
 				})
 			}
 			t.feedback()
+			if target == "" {
+				a.emailSettings()
+			}
 			ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
 				ui.Text("登录设备").Style(titleStyle)
 				ui.Button("刷新").Style(touchStyle).Disabled(t.busy).OnClick(func() { reload.Set(reload.Peek() + 1) })

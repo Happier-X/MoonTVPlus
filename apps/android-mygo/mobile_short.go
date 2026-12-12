@@ -2,19 +2,22 @@ package main
 
 import (
 	"context"
+	"net/url"
+	"time"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
-	"net/url"
-	"time"
 )
 
 func (a *app) openShort(item searchResult) {
 	a.router.Push("/short/" + url.PathEscape(item.Source) + "/" + url.PathEscape(item.ID))
 }
+
 func (a *app) shortCard(item searchResult) {
 	homeCard(item.Title, firstNonempty(item.Remarks, item.SourceName), item.Poster, 2.0/3, func() { a.openShort(item) })
 }
+
 func (a *app) resumeShort(source, id string) {
 	ui.Text("读取短剧进度…").Style(mutedStyle)
 	a.load(func(ctx context.Context, c *apiClient) func() {
@@ -33,6 +36,7 @@ func (a *app) resumeShort(source, id string) {
 		}
 	})
 }
+
 func (a *app) shortControls(d *searchResult, index int, choice androidWatchChoices, pick func(bool), tools func()) {
 	ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 		more := ui.NewSignal(false)

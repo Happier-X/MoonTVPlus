@@ -3,19 +3,22 @@ package main
 import (
 	"context"
 	"fmt"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"net/url"
 	"strconv"
 	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func (c androidHomeConfig) canAdmin() bool {
 	return c.ManageUsersRole == "owner" || c.ManageUsersRole == "admin"
 }
+
 func (c androidHomeConfig) downloads() bool {
 	return c.CanManageOfflineDownload && c.EnableOfflineDownload && c.canAdmin()
 }
+
 func (a *app) manageUsers() {
 	cfg := a.mobileConfig.Peek()
 	if !cfg.canAdmin() {
@@ -94,6 +97,7 @@ func (a *app) downloadButton(d *searchResult, index int) {
 	}})
 	t.feedback()
 }
+
 func (a *app) downloadList() {
 	if !a.mobileConfig.Peek().downloads() {
 		ui.Text("没有下载管理权限")

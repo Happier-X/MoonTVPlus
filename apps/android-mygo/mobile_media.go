@@ -5,14 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/mobile"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 )
 
 type streamQuality struct{ Name, URL string }
@@ -59,6 +60,7 @@ func (c *apiClient) resolveScript(ctx context.Context, d *searchResult, index in
 	}
 	return nil
 }
+
 func (c *apiClient) videoSkip(ctx context.Context, source, id string) *skipConfig {
 	ctx, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer stop()
@@ -68,6 +70,7 @@ func (c *apiClient) videoSkip(ctx context.Context, source, id string) *skipConfi
 	}
 	return out
 }
+
 func applyVideoSkip(p settings, conf *skipConfig) settings {
 	if conf == nil {
 		return p
@@ -83,6 +86,7 @@ func applyVideoSkip(p settings, conf *skipConfig) settings {
 	}
 	return p
 }
+
 func (a *app) skipPanel(d *searchResult, prefs settings) {
 	if strings.Contains(d.Source+d.ID, "+") {
 		return
@@ -129,6 +133,7 @@ func commentsAt(items []timedComment, second int) string {
 	}
 	return strings.Join(lines, "\n")
 }
+
 func (c *apiClient) comments(ctx context.Context, title string, index int) ([]timedComment, error) {
 	data, err := c.do(ctx, "POST", "/api/danmaku/match", map[string]string{"fileName": fmt.Sprintf("%s 第%d集", title, index+1)})
 	if err != nil {
@@ -156,6 +161,7 @@ func (c *apiClient) comments(ctx context.Context, title string, index int) ([]ti
 	}
 	return items, nil
 }
+
 func (a *app) commentButton(d *searchResult, index int, comments *ui.Signal[[]timedComment]) {
 	t := a.task()
 	ui.Button(func() string {

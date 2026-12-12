@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/mobile"
 	"io"
 	"net/http"
 	"strings"
 	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/mobile"
 )
 
 type chatLine struct {
@@ -56,6 +57,7 @@ func readAI(r io.Reader, stream bool, emit func(string)) error {
 	}
 	return scanner.Err()
 }
+
 func (c *apiClient) askAI(ctx context.Context, message string, video map[string]any, history []chatLine, emit func(string)) error {
 	body := map[string]any{"message": message, "history": append([]chatLine{}, history...)}
 	if video != nil {
@@ -85,6 +87,7 @@ func (c *apiClient) askAI(ctx context.Context, message string, video map[string]
 	}
 	return readAI(resp.Body, strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream"), emit)
 }
+
 func (a *app) aiButton(detail *searchResult, episode int) {
 	if a.mobileConfig == nil {
 		return

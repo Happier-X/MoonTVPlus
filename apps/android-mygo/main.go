@@ -338,7 +338,7 @@ func (a *app) accountPage() {
 					a.signIn()
 				})
 				if runtime.GOOS == "android" {
-					a.registration()
+					a.loginMethods()
 				}
 			})
 
@@ -689,6 +689,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			chrome.nextEpisode = func() { selectEpisode(index + 1) }
 		}
 		chrome.short = detail.short
+		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
 		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
 		selected := ui.NewSignal(media)
 		ui.Dynamic(func() {
@@ -712,6 +713,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 				a.commentButton(detail, index, chrome.comments)
 				a.downloadButton(detail, index)
+				a.projectionTools(chrome.subtitles)
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
 					a.skipPanel(detail, prefs)
 				}
@@ -873,27 +875,30 @@ func (a *app) signIn() {
 				a.notice.Set(humanError(loginErr))
 				return
 			}
-			if !result.OK || result.Token == "" {
-				a.notice.Set("站点没有返回客户端会话")
-				return
-			}
-			if result.Auth.Username != "" {
-				username = result.Auth.Username
-				a.username.Set(username)
-			}
-			if err := a.saveAccountSettings(base, username, a.query.Get()); err != nil {
-				log.Printf("保存站点设置失败：%v", err)
-			} else if err := a.store.saveToken(result.Token); err != nil {
-				// 存不下来不拦本次会话：token 仍在内存里，下次启动需要重新登录。
-				log.Printf("保存登录会话失败（本次会话仍可用）：%v", err)
-			}
-			a.api = newAPIClient(base, result.Token)
-			a.bindSession(a.api)
-			a.password.Set("")
-			a.signedIn.Set(true)
-			a.notice.Set("")
+			a.finishLogin(base, username, result)
 		})
 	}()
+}
+func (a *app) finishLogin(base, username string, result loginResult) {
+	if !result.OK || result.Token == "" {
+		a.notice.Set("站点没有返回客户端会话")
+		return
+	}
+	if result.Auth.Username != "" {
+		username = result.Auth.Username
+		a.username.Set(username)
+	}
+	if err := a.saveAccountSettings(base, username, a.query.Get()); err != nil {
+		log.Printf("保存站点设置失败：%v", err)
+	} else if err := a.store.saveToken(result.Token); err != nil {
+		// 存不下来不拦本次会话：token 仍在内存里，下次启动需要重新登录。
+		log.Printf("保存登录会话失败（本次会话仍可用）：%v", err)
+	}
+	a.api = newAPIClient(base, result.Token)
+	a.bindSession(a.api)
+	a.password.Set("")
+	a.signedIn.Set(true)
+	a.notice.Set("")
 }
 
 func (a *app) signOut() {

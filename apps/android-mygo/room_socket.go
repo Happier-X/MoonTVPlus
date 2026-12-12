@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"golang.org/x/net/websocket"
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/net/websocket"
 )
 
 type roomVideo struct {
@@ -67,6 +68,7 @@ func roomPacket(frame string) (string, json.RawMessage) {
 	}
 	return "", nil
 }
+
 func (c *apiClient) roomConnection(ctx context.Context, cfg androidHomeConfig) (*websocket.Conn, string, error) {
 	external := cfg.WatchRoom.ServerType == "external"
 	base := c.base
@@ -109,6 +111,7 @@ func (c *apiClient) roomConnection(ctx context.Context, cfg androidHomeConfig) (
 	conn, err := conf.DialContext(dial)
 	return conn, handshake, err
 }
+
 func (c *apiClient) runRoom(parent context.Context, cfg androidHomeConfig, out <-chan string, receive func(string)) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()

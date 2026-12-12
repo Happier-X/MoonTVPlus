@@ -5,13 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
 	"golang.org/x/net/html"
-	"net/url"
-	"strconv"
-	"strings"
 )
 
 type customCategory struct{ Name, Type, Query string }
@@ -52,6 +53,7 @@ func publicCategories(document []byte) []customCategory {
 		}
 	}
 }
+
 func (a *app) customPage() {
 	a.browseShell("自定义", func() {
 		items := a.categories.Peek()

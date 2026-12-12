@@ -2,11 +2,12 @@ package main
 
 import (
 	"context"
-	s "github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
 	"net/url"
 	"strconv"
 	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 func (a *app) discover(kind string) {

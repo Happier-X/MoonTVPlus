@@ -1,10 +1,11 @@
 package main
 
 import (
+	"strings"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/mobile"
-	"strings"
 )
 
 func (a *app) mobileBrowseShell(title string, content func()) {

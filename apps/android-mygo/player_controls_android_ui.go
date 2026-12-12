@@ -9,6 +9,7 @@ import (
 )
 
 type androidPlayback struct {
+	subtitles          *ui.Signal[[]subtitleCue]
 	publish            func(time.Duration, bool, float64)
 	follow             *ui.Signal[roomVideo]
 	short              bool
@@ -152,6 +153,12 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 		// The Android host composites the Go surface above this native texture.
 		// A clickable sibling adds a pointer cover to the native placement.
 		ui.WebView(view).Style(videoOverlay)
+		if chrome.subtitles != nil {
+			current := ui.NewMemo(func() string { return subtitleAt(chrome.subtitles.Get(), state.Get().Position.Milliseconds()) })
+			ui.Show(func() bool { return current.Get() != "" }, func() {
+				ui.Text(current.Get).Style(s.Position(s.Absolute), s.Bottom(28), s.Left(12), s.Right(12), s.Padding(3), s.FontSize(16), s.TextAlign(s.Center), s.TextColor(videoInk), s.Background(s.RGBA(0, 0, 0, .62)))
+			})
+		}
 		if chrome.comments != nil {
 			ui.Show(func() bool { return len(chrome.comments.Get()) > 0 }, func() {
 				ui.Text(func() string { return commentsAt(chrome.comments.Get(), int(state.Get().Position/time.Second)) }).Style(s.Position(s.Absolute), s.Top(50), s.Left(10), s.Right(10), s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(videoInk), s.Background(s.RGBA(0, 0, 0, .32)), s.TextAlign(s.Center))
