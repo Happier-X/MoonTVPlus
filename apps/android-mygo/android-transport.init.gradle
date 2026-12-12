@@ -1,5 +1,0 @@
-// Keep the preview's optional offline build without changing Android media transport policy.
-if (System.getenv('ORG_GRADLE_PROJECT_mygoApplicationId') == 'com.moontvplus.mygo.preview' &&
-        System.getenv('MOONTV_GRADLE_OFFLINE') == '1') {
-    gradle.startParameter.offline = true
-}

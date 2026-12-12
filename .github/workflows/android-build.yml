@@ -1,0 +1,124 @@
+name: Build Android Release APK
+
+on:
+  push:
+    branches: ['release/android-client-*']
+    paths: [apps/client/**, .github/workflows/android-build.yml]
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: apps/client
+    env:
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: apps/client/go.sum
+      - name: Verify and test Go module
+        run: |
+          go mod tidy -diff
+          go mod verify
+          go test ./...
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+      - name: Prepare Android SDK
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;29.0.13846066'
+      - name: Build APK with the Android release key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MYGO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.13846066"
+          : "${ANDROID_KEYSTORE_BASE64:?Android release keystore is required}"
+          : "${ANDROID_KEY_ALIAS:?Android release key alias is required}"
+          : "${MYGO_ANDROID_KEYSTORE_PASSWORD:?Android release keystore password is required}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/android-release.XXXXXX.jks")
+          export GRADLE_USER_HOME="$RUNNER_TEMP/moon-android-gradle"
+          mkdir -p "$GRADLE_USER_HOME/init.d"
+          cp android-transport.init.gradle "$GRADLE_USER_HOME/init.d/moon.gradle"
+          trap 'rm -f -- "$keystore" "$GRADLE_USER_HOME/init.d/moon.gradle"; git restore -- mygo.json' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset ANDROID_KEYSTORE_BASE64
+          jq --arg keystore "$keystore" --arg alias "$ANDROID_KEY_ALIAS" \
+            '.android += {keystore: $keystore, keyAlias: $alias}' mygo.json > mygo.ci.json
+          mv mygo.ci.json mygo.json
+          go tool mygo build -platform android
+      - name: Verify signed APK and prepare release files
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          version=$(jq -er '.version' mygo.json)
+          version_code=$(jq -er '.android.versionCode' mygo.json)
+          apk=$(find build/android -maxdepth 1 -name '*.apk' -print -quit)
+          test -n "$apk"
+          mkdir dist
+          name="moontvplus-phone-$version-release-signed.apk"
+          cp -- "$apk" "dist/$name"
+          "$tools/aapt" dump badging "dist/$name" > dist/APK-BADGING.txt
+          grep -F "package: name='com.moontvplus.phone' versionCode='$version_code' versionName='$version'" dist/APK-BADGING.txt
+          "$tools/aapt" dump xmltree "dist/$name" AndroidManifest.xml > "$RUNNER_TEMP/moon-manifest.txt"
+          grep -E 'android:supportsPictureInPicture.*0xffffffff' "$RUNNER_TEMP/moon-manifest.txt"
+          grep -Fx "native-code: 'arm64-v8a' 'x86_64'" dist/APK-BADGING.txt
+          "$tools/zipalign" -c -P 16 4 "dist/$name"
+          unzip -Z1 "dist/$name" > "$RUNNER_TEMP/moon-apk-entries.txt"
+          for abi in arm64-v8a x86_64; do
+            for lib in libmygoapp.so libass.so libasskt.so libc++_shared.so; do
+              grep -Fx "lib/$abi/$lib" "$RUNNER_TEMP/moon-apk-entries.txt"
+            done
+          done
+          if grep -q '^application-debuggable' dist/APK-BADGING.txt; then exit 1; fi
+          "$tools/apksigner" verify --verbose --print-certs "dist/$name" | tee dist/APK-SIGNATURE.txt
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 31cd64c73b826f4cd7be5f9dcec12f9e331aadb4f94841626430d8010b2e7e8d' dist/APK-SIGNATURE.txt
+          (cd dist && sha256sum -- "$name" | tee SHA256SUMS)
+          size=$(stat -c %s "dist/$name")
+          sha256=$(cut -d ' ' -f 1 dist/SHA256SUMS)
+          prefix_sha256=$(head -c 262144 "dist/$name" | sha256sum | cut -d ' ' -f 1)
+          jq -n --arg Version "$version" --argjson VersionCode "$version_code" \
+            --argjson Size "$size" --arg SHA256 "$sha256" --arg PrefixSHA256 "$prefix_sha256" \
+            '{ $Version, $VersionCode, $Size, $SHA256, $PrefixSHA256 }' > "dist/$name.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: MoonTVPlus-Android-Release-APK
+          path: apps/client/dist/
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
