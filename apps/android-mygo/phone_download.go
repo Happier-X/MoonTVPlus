@@ -25,6 +25,7 @@ type phoneMovie struct {
 	Title, Source, ID string
 	Episode           int
 	Size, Saved       int64
+	Resume            int64 `json:"-"`
 	Server, Special   bool
 }
 
@@ -58,12 +59,43 @@ func phoneMovies(dir string) []phoneMovie {
 		}
 		stat, err := os.Lstat(filepath.Join(dir, v.key()+".media"))
 		if err == nil && stat.Mode().IsRegular() && stat.Size() == v.Size && v.Size > 0 {
+			if b, err := os.ReadFile(filepath.Join(dir, v.key()+".position")); err == nil {
+				if sec, err := strconv.ParseInt(string(b), 10, 64); err == nil && sec > 0 {
+					v.Resume = sec
+				}
+			}
 			out = append(out, v)
 		}
 	}
 	slices.SortFunc(out, func(a, b phoneMovie) int { return cmp.Compare(b.Saved, a.Saved) })
 	return out
 }
+
+// Store local checkpoints separately. An interrupted write can only lose
+// the resume point and never invalidate the downloaded movie's metadata.
+func (m phoneMovie) checkpoint(dir string) func(videoState) {
+	path := filepath.Join(dir, m.key()+".position")
+	last := m.Resume
+	return func(v videoState) {
+		if !v.Ready || v.Live || v.DurationMS <= 0 {
+			return
+		}
+		sec := max(int64(0), v.PositionMS/1000)
+		if v.Ended || v.PositionMS >= v.DurationMS {
+			sec = 0
+		}
+		if sec == last || (!v.Checkpoint && !v.Ended && sec-last < 15 && last-sec < 15) {
+			return
+		}
+		if sec == 0 {
+			os.Remove(path)
+		} else {
+			_ = os.WriteFile(path, []byte(strconv.FormatInt(sec, 10)), 0600)
+		}
+		last = sec
+	}
+}
+
 func (m phoneMovie) serverURL(base string) string {
 	return base + offlinePath + "/local?" + url.Values{"source": {m.Source}, "videoId": {m.ID}, "episodeIndex": {strconv.Itoa(m.Episode)}, "file": {"playlist.m3u8"}}.Encode()
 }
@@ -286,6 +318,7 @@ func (m phoneMovie) save(ctx context.Context, dir, raw string, fetch movieFetch,
 	if err := os.Rename(f.Name(), name+".media"); err != nil {
 		return errors.New("保存媒体失败")
 	}
+	os.Remove(name + ".position")
 	if err := os.WriteFile(name+".json", b, 0600); err != nil {
 		os.Remove(name + ".media")
 		os.Remove(name + ".json")

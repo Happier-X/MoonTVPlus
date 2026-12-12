@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -106,19 +108,62 @@ func (a *app) manageUsers() {
 
 const offlinePath = "/api/offline-download"
 
-func (a *app) downloadButton(d *searchResult, index int) {
-	raw := d.Episodes[index]
+func siteDownloadable(raw string) bool {
 	lower := strings.ToLower(raw)
-	if !a.mobileConfig.Peek().downloads() || !isAllowedPlaybackURL(raw) || (!strings.Contains(lower, ".m3u8") && !strings.Contains(lower, "/m3u8/")) {
-		return
+	return isAllowedPlaybackURL(raw) && (strings.Contains(lower, ".m3u8") || strings.Contains(lower, "/m3u8/"))
+}
+
+func (c *apiClient) queueEpisode(ctx context.Context, d searchResult, index int) error {
+	if index < 0 || index >= len(d.Episodes) || !siteDownloadable(d.Episodes[index]) {
+		return errors.New("站点仅支持 HLS 下载")
 	}
+	title := fmt.Sprintf("%s_第%d集", d.Title, index+1)
+	data, err := c.do(ctx, "POST", offlinePath, map[string]any{"source": d.Source, "videoId": d.ID, "episodeIndex": index, "title": title, "m3u8Url": d.Episodes[index],
+		"metadata": map[string]any{"videoTitle": d.Title, "cover": d.Poster, "description": d.Desc, "year": d.Year, "totalEpisodes": len(d.Episodes)}})
+	if err != nil {
+		return err
+	}
+	var result struct{ Task struct{ ID string } }
+	if json.Unmarshal(data, &result) != nil || result.Task.ID == "" {
+		return errors.New("站点未返回任务编号")
+	}
+	return nil
+}
+
+func (a *app) queueEpisodes(d searchResult, choices []int, busy *ui.Signal[bool]) {
 	t := a.task()
 	confirm := ui.NewSignal(false)
-	title := fmt.Sprintf("%s_第%d集", d.Title, index+1)
-	ui.Button("下载到站点").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
-	ui.AlertDialog(confirm, "下载到站点服务器", title, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "创建任务", OnClick: func() {
-		t.send("POST", offlinePath, map[string]any{"source": d.Source, "videoId": d.ID, "episodeIndex": index, "title": title, "m3u8Url": raw,
-			"metadata": map[string]any{"videoTitle": d.Title, "cover": d.Poster, "description": d.Desc, "year": d.Year, "totalEpisodes": len(d.Episodes)}}, "任务已创建", nil)
+	label := fmt.Sprintf("提交 %d 集到站点", len(choices))
+	ui.Button(label).Style(touchStyle).Disabled(busy).OnClick(func() { confirm.Set(true) })
+	ui.AlertDialog(confirm, "下载到站点服务器", d.Title+" · "+label, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "创建任务", OnClick: func() {
+		if busy.Peek() || !a.mobileConfig.Peek().downloads() {
+			return
+		}
+		busy.Set(true)
+		t.status.Set("正在创建任务…")
+		ctx, stop := context.WithCancel(t.ctx)
+		a.runRequest(ctx, stop, func(ctx context.Context, c *apiClient) func() {
+			count := 0
+			last := ""
+			for _, index := range choices {
+				if ctx.Err() != nil {
+					break
+				}
+				if err := c.queueEpisode(ctx, d, index); err != nil {
+					last = fmt.Sprintf("第 %d 集 · %s", index+1, humanError(err))
+					var problem *apiError
+					if errors.As(err, &problem) && (problem.Status == 401 || problem.Status == 403) {
+						break
+					}
+					continue
+				}
+				count++
+			}
+			return func() {
+				busy.Set(false)
+				t.status.Set(fmt.Sprintf("已创建 %d/%d 个任务  %s", count, len(choices), last))
+			}
+		})
 	}})
 	t.feedback()
 }

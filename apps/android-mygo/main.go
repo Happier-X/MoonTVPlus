@@ -778,8 +778,8 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 				a.commentButton(detail, index, chrome.comments)
 				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
-				a.phoneDownloadButton(*detail, index)
-				a.downloadButton(detail, index)
+				a.phoneDownloadButton(*detail, index, false)
+				a.phoneDownloadButton(*detail, index, true)
 				a.projectionTools(chrome.subtitles)
 				a.audioButton()
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {

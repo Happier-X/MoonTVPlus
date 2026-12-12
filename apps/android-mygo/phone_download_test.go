@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -111,5 +112,63 @@ last.ts
 		if _, err := parsePlaylistKey(base, bad); err == nil {
 			t.Fatal(bad)
 		}
+	}
+}
+
+func TestPhoneMovieCheckpoints(t *testing.T) {
+	dir := t.TempDir()
+	m := phoneMovie{ID: "1", Source: "test", Size: 1}
+	data, _ := json.Marshal(m)
+	for ext, b := range map[string][]byte{".json": data, ".media": {1}} {
+		if err := os.WriteFile(filepath.Join(dir, m.key()+ext), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save := m.checkpoint(dir)
+	save(videoState{Ready: true, PositionMS: 25299, DurationMS: 60000})
+	save(videoState{Checkpoint: true})
+	if got := phoneMovies(dir)[0].Resume; got != 25 {
+		t.Fatal(got)
+	}
+	save(videoState{Ready: true, PositionMS: 21400, DurationMS: 60000, Checkpoint: true})
+	if got := phoneMovies(dir)[0].Resume; got != 21 {
+		t.Fatal(got)
+	}
+	save(videoState{Ready: true, Ended: true, DurationMS: 60000})
+	if got := phoneMovies(dir)[0].Resume; got != 0 {
+		t.Fatal(got)
+	}
+}
+
+func TestQueueSiteEpisodes(t *testing.T) {
+	c := newAPIClient("https://demo.example", "")
+	d := searchResult{Source: "test", ID: "1", Title: "电影", Episodes: []string{"https://cdn.example/a.mp4", "https://cdn.example/a.M3U8"}}
+	sent := 0
+	c.http.Transport = updateRoundTrip(func(r *http.Request) (*http.Response, error) {
+		var v struct {
+			EpisodeIndex   int
+			M3U8URL, Title string
+			Metadata       struct{ TotalEpisodes int }
+		}
+		if r.Method != "POST" || r.URL.Path != offlinePath || json.NewDecoder(r.Body).Decode(&v) != nil || v.EpisodeIndex != 1 || v.M3U8URL != d.Episodes[1] || v.Title != "电影_第2集" || v.Metadata.TotalEpisodes != 2 {
+			t.Fatal(v)
+		}
+		sent++
+		body := `{"task":{"id":"test"}}`
+		if sent > 1 {
+			body = `{}`
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for _, i := range []int{-1, 0, 2} {
+		if c.queueEpisode(t.Context(), d, i) == nil {
+			t.Fatal(i)
+		}
+	}
+	if err := c.queueEpisode(t.Context(), d, 1); err != nil {
+		t.Fatal(err)
+	}
+	if c.queueEpisode(t.Context(), d, 1) == nil || sent != 2 {
+		t.Fatal("accepted missing task ID")
 	}
 }

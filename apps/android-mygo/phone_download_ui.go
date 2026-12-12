@@ -13,29 +13,49 @@ import (
 	"github.com/egoist/mygo/ui/mobile"
 )
 
-func (a *app) phoneDownloadButton(d searchResult, current int) {
-	if d.Source == "" || d.ID == "" || d.Source == "directplay" || a.phoneDir() == "" {
+func (a *app) phoneDownloadButton(d searchResult, current int, server bool) {
+	if d.Source == "" || d.ID == "" || d.Source == "directplay" || (!server && a.phoneDir() == "") {
 		return
 	}
+	label, hint := "本机下载", "保存至应用私有目录。下载时请保持面板打开，关闭将取消未完成的下载。"
+	eligible := func(i int) bool { return !server || siteDownloadable(d.Episodes[i]) }
+	if server {
+		if !a.mobileConfig.Peek().downloads() || !slices.ContainsFunc(d.Episodes, siteDownloadable) {
+			return
+		}
+		label, hint = "下载到站点", "仅列出可提交的 HLS 剧集。关闭将停止后续提交，已创建的任务会继续运行。"
+	}
 	open := ui.NewSignal(false)
-	ui.Button("本机下载").Style(touchStyle).OnClick(func() { open.Set(true) })
+	ui.Button(label).Style(touchStyle).OnClick(func() { open.Set(true) })
 	mobile.Sheet(open, mobile.SheetOptions{Label: "下载选集", Detents: []float32{.8, .95}}, func() {
-		choices := ui.NewSignalFunc([]int{current}, nil)
+		var selected []int
+		if eligible(current) {
+			selected = []int{current}
+		}
+		choices := ui.NewSignalFunc(selected, nil)
 		busy := ui.NewSignal(false)
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(8)).Children(func() {
-			ui.Text("下载选集").Style(titleStyle)
-			ui.Text("保存至应用私有目录。下载时请保持面板打开，关闭将取消未完成的下载。").Style(mutedStyle)
+			ui.Text(label).Style(titleStyle)
+			ui.Text(hint).Style(mutedStyle)
 			ui.Row().Style(rowStyle).Children(func() {
 				ui.Button("全选").Disabled(busy).OnClick(func() {
-					all := make([]int, len(d.Episodes))
+					all := make([]int, 0, len(d.Episodes))
 					for i := range all {
-						all[i] = i
+						if eligible(i) {
+							all = append(all, i)
+						}
 					}
 					choices.Set(all)
 				})
 				ui.Button("清空选择").Disabled(busy).OnClick(func() { choices.Set(nil) })
 			})
 			ui.Dynamic(func() {
+				if server {
+					if selected := choices.Get(); len(selected) > 0 {
+						a.queueEpisodes(d, selected, busy)
+					}
+					return
+				}
 				var movies []phoneMovie
 				for _, i := range choices.Get() {
 					movies = append(movies, phoneMovie{Source: d.Source, ID: d.ID, Title: d.Title, Episode: i})
@@ -47,6 +67,9 @@ func (a *app) phoneDownloadButton(d searchResult, current int) {
 			ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 					for i := range d.Episodes {
+						if !eligible(i) {
+							continue
+						}
 						ui.Button(func() string {
 							label := episodeLabel(&d, i)
 							if slices.Contains(choices.Get(), i) {
@@ -170,7 +193,7 @@ func (a *app) phoneDownloads(play string) {
 						ui.Show(func() bool { return !a.fullscreen.Get() }, func() { ui.Text(m.Title).Style(titleStyle) })
 						prefs := a.store.loadSettings()
 						prefs.IntroSeconds, prefs.OutroSeconds = 0, 0
-						a.playVerifiedMedia(filepath.Join(dir, m.key()+".media"), 0, prefs, false, nil, androidPlayback{title: m.Title, episode: fmt.Sprintf("第 %d 集", m.Episode+1)}, func(videoState) {})
+						a.playVerifiedMedia(filepath.Join(dir, m.key()+".media"), m.Resume, prefs, false, nil, androidPlayback{title: m.Title, episode: fmt.Sprintf("第 %d 集", m.Episode+1)}, m.checkpoint(dir))
 						return
 					}
 					ui.Text("文件已移除或不可用")
@@ -183,7 +206,11 @@ func (a *app) phoneDownloads(play string) {
 								ui.Text(m.Title)
 								ui.Text(fmt.Sprintf("第 %d 集 · %.1f MB", m.Episode+1, float64(m.Size)/(1<<20))).Style(mutedStyle)
 								ui.Row().Style(rowStyle).Children(func() {
-									ui.Button("本机播放").Style(touchStyle).OnClick(func() { a.router.Push("/phone-play/" + m.key()) })
+									playLabel := "本机播放"
+									if m.Resume > 0 {
+										playLabel = "续播 " + clock(m.Resume*1000)
+									}
+									ui.Button(playLabel).Style(touchStyle).OnClick(func() { a.router.Push("/phone-play/" + m.key()) })
 									confirm := ui.NewSignal(false)
 									ui.Button("删除").Style(touchStyle).OnClick(func() { confirm.Set(true) })
 									ui.AlertDialog(confirm, "删除本机文件", m.Title, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "删除", Destructive: true, OnClick: func() {
@@ -193,6 +220,7 @@ func (a *app) phoneDownloads(play string) {
 											return
 										}
 										os.Remove(name + ".json")
+										os.Remove(name + ".position")
 										reload.Set(reload.Peek() + 1)
 									}})
 								})
