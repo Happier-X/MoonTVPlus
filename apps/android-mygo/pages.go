@@ -167,8 +167,8 @@ func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
 			a.router.Replace(path)
 		}).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
-			ui.Icon(icon).Style(s.Width(22), s.Height(22), color)
-			ui.Text(label).Style(s.FontSize(11), color)
+			ui.Icon(icon).Style(s.Width(24), s.Height(24), color)
+			ui.Text(label).Style(s.FontSize(12), color)
 		})
 	})
 }

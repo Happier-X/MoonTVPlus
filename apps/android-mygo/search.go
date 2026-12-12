@@ -174,7 +174,7 @@ func (a *app) searchHints(onEdit *func()) {
 						a.query.Set(word)
 						a.searchNow()
 					})
-					if empty {
+					if empty && a.mobileConfig != nil {
 						ui.Button("×").Label("删除历史 " + word).Style(s.MinHeight(44)).OnClick(func() {
 							ctx, cancel := context.WithTimeout(pageCtx, 15*time.Second)
 							a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
@@ -261,7 +261,12 @@ func (a *app) searchResultsView() {
 			}
 			if len(matches) > 0 {
 				ui.Text(fmt.Sprintf("%d 条结果 / 筛选前 %d 条", len(matches), len(items))).Style(mutedStyle)
-				mediaGrid(matches, a.resultCard)
+				if a.mobileConfig != nil && a.aggregateSearch.Get() {
+					all := filterSearchResults(items, a.submittedQuery.Get(), source.Get(), year.Get(), kind.Get(), order.Get(), a.exactSearch.Get(), false)
+					a.mobileResults(matches, all)
+				} else {
+					mediaGrid(matches, a.resultCard)
+				}
 			}
 		})
 	})

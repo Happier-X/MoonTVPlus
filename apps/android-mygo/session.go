@@ -24,6 +24,7 @@ const (
 )
 
 type settings struct {
+	AnnouncementDigest   string       `json:"announcement_digest,omitempty"`
 	HomeModules          []homeModule `json:"home_modules,omitempty"`
 	ExactSearch          bool         `json:"exact_search,omitempty"`
 	AggregateSearch      bool         `json:"aggregate_search,omitempty"`

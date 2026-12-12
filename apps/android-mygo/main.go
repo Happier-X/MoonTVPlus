@@ -39,6 +39,7 @@ type app struct {
 	update         releaseUpdateUI
 	screen         screenAwake
 	mobileConfig   *ui.Signal[androidHomeConfig]
+	categories     *ui.Signal[[]customCategory]
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
@@ -197,6 +198,16 @@ func (a *app) fullscreenBackShortcut(platform string) {
 func (a *app) signedInRoutes() {
 	if runtime.GOOS == "android" {
 		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
+		a.categories = ui.NewSignalFunc([]customCategory(nil), nil)
+		a.load(func(ctx context.Context, c *apiClient) func() {
+			data, err := c.do(ctx, "GET", "/", nil)
+			if err != nil {
+				return func() {}
+			}
+			items := publicCategories(data)
+			return func() { a.categories.Set(items) }
+		})
+		a.siteAnnouncement()
 		a.load(func(ctx context.Context, client *apiClient) func() {
 			cfg, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
 			return func() {
@@ -212,6 +223,8 @@ func (a *app) signedInRoutes() {
 		case r.Match("/"):
 			r.Title("MoonTVPlus")
 			a.homePage()
+		case runtime.GOOS == "android" && r.Match("/custom"):
+			a.customPage()
 		case r.Match("/browse/{kind}"):
 			a.browsePage(r.Param("kind"))
 		case runtime.GOOS == "android" && r.Match("/scan-login"):

@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -128,7 +129,7 @@ type androidHomeConfig struct {
 	CanWatchLive, AdvancedRecommendationEnabled                                                      bool
 	EnableSourceSearch                                                                               *bool
 	CanWatchWebLive, AIEnabled, AIEnableHomepageEntry, AIEnableVideoCardEntry, AIEnablePlayPageEntry bool
-	Announcement, StorageType, ManageUsersRole                                                       string
+	AnnouncementDisplayMode, Announcement, StorageType, ManageUsersRole                              string
 	EnableOfflineDownload, CanManageOfflineDownload                                                  bool
 	WatchRoom                                                                                        struct {
 		Enabled                       bool
@@ -149,9 +150,9 @@ func (a *app) androidHomePage() {
 	})
 	a.mobileBrowseShell("首页", func() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(24)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 8), s.Gap(24)).Children(func() {
 				ui.Row().Style(rowStyle, s.Wrap(true), s.Justify(s.End)).Children(func() {
-					a.aiButton(nil, 0)
+
 					ui.Button("直链播放").Style(touchStyle).OnClick(func() { a.router.Push("/direct") })
 					ui.Show(func() bool {
 						enabled := config.Get().EnableSourceSearch
@@ -159,6 +160,7 @@ func (a *app) androidHomePage() {
 					}, func() {
 						ui.Button("源站寻片").Style(touchStyle).OnClick(func() { a.router.Push("/source-search") })
 					})
+					a.aiButton(nil, 0)
 				})
 				ui.Show(a.continueWatching, a.continueRow)
 				ui.Dynamic(func() {
@@ -174,9 +176,9 @@ func (a *app) androidHomePage() {
 
 func (a *app) homeHeading(title, more string) {
 	ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-		ui.Text(title).Role(ui.RoleHeading).Level(2).Style(titleStyle, s.Grow(1), s.MinWidth(0))
+		ui.Text(title).Role(ui.RoleHeading).Level(2).Style(titleStyle, s.FontSize(18), s.Grow(1), s.MinWidth(0))
 		if more != "" {
-			ui.Button("查看更多 ›").Label("查看更多" + title).Style(touchStyle).OnClick(func() { a.router.Push(more) })
+			ui.ButtonBase().Label("查看更多"+title).Style(s.MinHeight(44), s.Justify(s.Center), s.Padding(0, 10)).OnClick(func() { a.router.Push(more) }).Children(func() { ui.Text("查看更多 ›").Style(mutedStyle, s.FontSize(14)) })
 		}
 	})
 }
@@ -281,5 +283,31 @@ func (a *app) androidHomeContinueCards(items []libraryEntry) {
 		if entry.TotalTime > 0 {
 			ui.ProgressBar(entry.watchProgress()).Label("观看进度").Style(s.Width(s.Fill), s.Height(4))
 		}
+	})
+}
+func (a *app) siteAnnouncement() {
+	open := ui.NewSignal(false)
+	var message, key string
+	ui.Watch(a.mobileConfig.Get, func(c, _ androidHomeConfig) {
+		if c.Announcement == "" {
+			return
+		}
+		message = plainDescription(c.Announcement)
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(a.api.base+"\x00"+c.Announcement)))
+		if message != "" && (c.AnnouncementDisplayMode == "every" || a.store.loadSettings().AnnouncementDigest != key) {
+			open.Set(true)
+		}
+	})
+	ui.Dialog(open, func(panel ui.Element) {
+		panel.Style(s.Width(s.Percent(90)), s.MaxHeight(s.Percent(75)), s.Gap(12), s.Padding(16)).Children(func() {
+			ui.Text("站点公告").Style(titleStyle)
+			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() { ui.Text(message) })
+			ui.Button("我知道了").Style(primaryStyle).OnClick(func() {
+				p := a.store.loadSettings()
+				p.AnnouncementDigest = key
+				_ = a.store.saveSettings(p)
+				open.Set(false)
+			})
+		})
 	})
 }
