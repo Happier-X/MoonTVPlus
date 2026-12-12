@@ -101,7 +101,15 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 				})
 			})
 		})
-		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() { phoneBackground(func() string { return cfg.Get().HomeBackgroundImage }); content() })
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+			phoneBackground(func() string {
+				if !bars() || strings.HasPrefix(a.router.Path(), "/play") {
+					return ""
+				}
+				return cfg.Get().HomeBackgroundImage
+			}, true)
+			content()
+		})
 		ui.Show(bars, func() {
 			ui.Row().TrackScroll(nav).Role(ui.RoleScroll).Label(title+"导航").Style(rowStyle, s.Overflow(s.ScrollX), s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
 				ui.Dynamic(func() {

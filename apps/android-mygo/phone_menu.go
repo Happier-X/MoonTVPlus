@@ -14,7 +14,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 )
 
-func phoneBackground(value func() string) {
+func phoneBackground(value func() string, shared ...bool) {
 	ui.Dynamic(func() {
 		var urls []string
 		for _, raw := range strings.Split(value(), "\n") {
@@ -24,7 +24,20 @@ func phoneBackground(value func() string) {
 			}
 		}
 		if len(urls) > 0 {
-			netimage.Image(urls[rand.IntN(len(urls))], netimage.Options{MaxSide: 1280}).PassThrough(true).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Opacity(.225))
+			opacity := float32(.225)
+			if len(shared) > 0 && shared[0] {
+				opacity = .45
+			}
+			netimage.Image(urls[rand.IntN(len(urls))], netimage.Options{MaxSide: 1280}).PassThrough(true).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Opacity(opacity))
+			if len(shared) > 0 && shared[0] {
+				view := ui.Current()
+				ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Fill), s.Height(s.Fill), s.Dynamic(func() s.Attr {
+					if view.Theme().Dark {
+						return s.Background(s.RGBA(3, 7, 18, .5))
+					}
+					return s.Background(s.RGBA(255, 255, 255, .5))
+				}))
+			}
 		}
 	})
 }

@@ -40,11 +40,13 @@ func (a *app) homeShorts() {
 }
 
 type upcomingTitle struct {
-	Rating float64 `json:"vote_average"`
-	Title  string
-	Name   string
-	Date   string `json:"release_date"`
-	Poster string `json:"poster_path"`
+	ID        int
+	MediaType string  `json:"media_type"`
+	Rating    float64 `json:"vote_average"`
+	Title     string
+	Name      string
+	Date      string `json:"release_date"`
+	Poster    string `json:"poster_path"`
 }
 
 func (a *app) homeUpcoming() {

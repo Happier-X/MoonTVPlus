@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
+	"github.com/egoist/mygo/ui/netimage"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -74,8 +76,8 @@ func (v doubanInfo) lines() []string {
 }
 
 type doubanComment struct {
-	UserName, Time, Content string
-	Rating                  int
+	UserName, UserAvatar, Time, Content string
+	Rating, Votes                       int
 }
 type commentPage struct {
 	Comments []doubanComment
@@ -83,48 +85,106 @@ type commentPage struct {
 	Total    int
 }
 
-func (a *app) doubanInfo(id string) {
-	a.optionalDetail("豆瓣资料", func(ctx context.Context, c *apiClient) ([]string, error) {
-		v, err := requestJSON[doubanInfo](ctx, c, "/api/douban/detail?id="+id)
-		return v.lines(), err
-	}, nil)
-	ui.Show(func() bool { return a.mobileConfig.Get().EnableComments }, func() {
-		open := ui.NewSignal(false)
-		ui.Button("豆瓣短评").Style(touchStyle).OnClick(func() { open.Set(!open.Peek()) })
-		ui.Show(open, func() {
-			offset := ui.NewSignal(0)
-			reload := ui.NewSignal(0)
-			ui.Dynamic(func() {
-				start := offset.Get()
-				reload.Get()
-				listPage(a, func(ctx context.Context, c *apiClient) ([]commentPage, error) {
-					out, err := requestJSON[commentPage](ctx, c, fmt.Sprintf("/api/douban-comments?id=%s&start=%d&limit=10", id, start))
-					return []commentPage{out}, err
-				}, func() { reload.Set(reload.Peek() + 1) }, func(pages []commentPage) {
-					page := pages[0]
-					if len(page.Comments) == 0 {
-						ui.Text("暂无短评").Style(mutedStyle)
-					}
-					for _, v := range page.Comments {
-						ui.Column().Style(sectionStyle).Children(func() {
-							stars := strings.Repeat("★", min(5, max(0, v.Rating)))
-							ui.Text(strings.Join(compactPlaybackMeta(v.UserName, v.Time, stars), " · ")).Style(mutedStyle)
-							ui.Text(plainDescription(v.Content))
-						})
-					}
-					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-						if start > 0 {
-							ui.Button("上一页").Style(touchStyle).OnClick(func() { offset.Set(max(0, start-10)) })
-						}
-						if page.Total > 0 {
-							ui.Text(fmt.Sprintf("共 %d 条", page.Total)).Style(mutedStyle)
-						}
-						if page.HasMore && len(page.Comments) > 0 {
-							ui.Button("下一页").Style(touchStyle).OnClick(func() { offset.Set(start + len(page.Comments)) })
-						}
-					})
-				})
+func commentPath(id string, start int) string {
+	return fmt.Sprintf("/api/douban-comments?id=%s&start=%d&limit=20", url.QueryEscape(id), start)
+}
+
+func (p *commentPage) appendPage(page commentPage) {
+	p.Comments = append(p.Comments, page.Comments...)
+	p.Total = max(page.Total, len(p.Comments))
+	p.HasMore = page.HasMore && len(page.Comments) > 0
+}
+
+func renderComment(v doubanComment) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(6), s.Padding(8, 0)).Children(func() {
+		ui.Row().Style(rowStyle).Children(func() {
+			if strings.HasPrefix(v.UserAvatar, "https://") && isAllowedPlaybackURL(v.UserAvatar) {
+				netimage.Image(v.UserAvatar, netimage.Options{MaxSide: 96}).Style(s.Width(32), s.Height(32), s.Radius(16), s.Shrink(0))
+			}
+			ui.Column().Style(equalCellStyle, s.Gap(2)).Children(func() {
+				ui.Text(v.UserName).Style(s.Width(s.Fill), s.SingleLine(true), s.FontWeight(s.Bold))
+				ui.Text(v.Time).Style(mutedStyle, s.SingleLine(true))
 			})
+			if v.Votes > 0 {
+				ui.Text(fmt.Sprintf("%d 有用", v.Votes)).Style(mutedStyle)
+			}
+		})
+		if v.Rating > 0 {
+			n := min(5, v.Rating)
+			ui.Text(strings.Repeat("★", n) + strings.Repeat("☆", 5-n)).Style(s.TextColor(s.Hex("#f99b01")))
+		}
+		ui.Text(plainDescription(v.Content)).Style(s.Width(s.Fill))
+	})
+}
+
+func (a *app) doubanComments(id string) {
+	task := a.task()
+	var page commentPage
+	revision := ui.NewSignal(0)
+	more := func() {
+		if task.busy.Peek() || !a.mobileConfig.Peek().EnableComments {
+			return
+		}
+		path := commentPath(id, len(page.Comments))
+		task.busy.Set(true)
+		task.status.Set("")
+		ctx, cancel := context.WithTimeout(task.ctx, 20*time.Second)
+		a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
+			next, err := requestJSON[commentPage](ctx, c, path)
+			return func() {
+				if task.ctx.Err() != nil || !a.mobileConfig.Peek().EnableComments {
+					return
+				}
+				task.busy.Set(false)
+				if err != nil {
+					task.status.Set(humanError(err))
+					return
+				}
+				page.appendPage(next)
+				revision.Set(revision.Peek() + 1)
+			}
+		})
+	}
+	ui.Dynamic(func() {
+		revision.Get()
+		n := len(page.Comments)
+		if n > 0 {
+			if page.Total > n {
+				ui.Text(fmt.Sprintf("共 %d 条短评", page.Total)).Style(mutedStyle)
+			} else {
+				ui.Text(fmt.Sprintf("已加载 %d 条短评", n)).Style(mutedStyle)
+			}
+			for _, v := range page.Comments {
+				renderComment(v)
+			}
+		} else if revision.Peek() > 0 {
+			ui.Text("暂无短评").Style(mutedStyle)
+		}
+		if page.HasMore || revision.Peek() == 0 {
+			ui.Button(func() string {
+				if task.busy.Get() {
+					return "正在加载…"
+				}
+				if task.status.Get() != "" {
+					return "重试"
+				}
+				return "加载更多短评"
+			}).Disabled(task.busy).Style(touchStyle).OnClick(more)
+		}
+	})
+	ui.Text(task.status).Style(dangerStyle)
+	more()
+}
+
+func (a *app) doubanInfo(id string) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		a.optionalDetail("豆瓣资料", func(ctx context.Context, c *apiClient) ([]string, error) {
+			v, err := requestJSON[doubanInfo](ctx, c, "/api/douban/detail?id="+url.QueryEscape(id))
+			return v.lines(), err
+		}, nil)
+		ui.Show(func() bool { return a.mobileConfig.Get().EnableComments }, func() {
+			ui.Text("豆瓣评论").Role(ui.RoleHeading).Level(3).Style(titleStyle)
+			a.doubanComments(id)
 		})
 	})
 }

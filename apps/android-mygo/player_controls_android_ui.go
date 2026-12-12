@@ -191,6 +191,9 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 		// A clickable sibling adds a pointer cover to the native placement.
 		ui.WebView(view).Style(videoOverlay)
 		chrome.buffer.draw()
+		ui.Show(func() bool { return !a.pipVisible() && !state.Get().Ready && problem.Get() == "" }, func() {
+			ui.Box().PassThrough(true).Style(videoOverlay, s.Align(s.Center), s.Justify(s.Center)).Children(a.phoneLoader)
+		})
 		if a.pip != nil {
 			ui.Show(a.pip.failed, func() {
 				ui.Text("画中画不可用，请检查系统授权").Style(s.Position(s.Absolute), s.Top(50), s.Left(8), s.TextColor(videoInk), s.Background(s.Hex("#111827")))

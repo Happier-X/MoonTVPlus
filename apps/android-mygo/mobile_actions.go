@@ -12,21 +12,26 @@ import (
 )
 
 type cardActions struct {
-	visible *ui.Signal[bool]
-	item    searchResult
-	action  func()
-	history bool
-	remove  func(func())
+	upcoming *upcomingTitle
+	visible  *ui.Signal[bool]
+	item     searchResult
+	action   func()
+	history  bool
+	remove   func(func())
 }
 
 func (a *app) holdCard(item searchResult, history bool, open func()) func() {
 	return a.showCard(item, history, open, nil)
 }
 
-func (a *app) showCard(item searchResult, history bool, open func(), remove func(func())) func() {
+func (a *app) showCard(item searchResult, history bool, open func(), remove func(func()), upcoming ...*upcomingTitle) func() {
 	return func() {
 		if a.cards.visible == nil {
 			return
+		}
+		a.cards.upcoming = nil
+		if len(upcoming) > 0 {
+			a.cards.upcoming = upcoming[0]
 		}
 		a.cards.remove = remove
 		a.cards.item = item
@@ -52,6 +57,9 @@ func (a *app) cardActions() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(4)).Children(func() {
 				a.mediaRow(item.Title, strings.Join(compactPlaybackMeta(item.Year, searchSource(item), item.Remarks), " · "), item.Poster, nil)
+				if upcoming := a.cards.upcoming; upcoming != nil && !item.live && item.Title != "" {
+					a.trailerPicker(*upcoming, close)
+				}
 				if a.cards.history {
 					act("继续观看", a.cards.action)
 				} else if item.aggregate && a.cards.action != nil {

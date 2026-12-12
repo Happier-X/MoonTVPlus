@@ -72,6 +72,7 @@ func (a *app) webStream(platform, id string) {
 				case problem.Get() != "":
 					ui.Text(problem.Get()).Style(dangerStyle)
 				case v == nil:
+					a.phoneLoader()
 					ui.Text("正在获取直播流…").Style(mutedStyle)
 					return
 				default:

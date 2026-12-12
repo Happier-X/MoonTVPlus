@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -127,7 +126,7 @@ func (a *app) androidHomePreferences(status *ui.Signal[string]) {
 
 type androidHomeConfig struct {
 	TVModeEnabled                                                                                    bool
-	Version, HomeBackgroundImage, RateBadgeStyle                                                     string
+	Version, HomeBackgroundImage, RateBadgeStyle, LoadingStyle                                       string
 	AIDefaultMessageNoVideo, AIDefaultMessageWithVideo                                               string
 	DanmakuAutoLoadDefault                                                                           *bool
 	TvboxSubscribeEnabled                                                                            bool
@@ -234,12 +233,11 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 			})
 			a.homeHeading(section.title, section.more)
 			homeShelf(section.title, 96, items, func(item upcomingTitle) {
-				title := firstNonempty(item.Title, item.Name)
 				poster := ""
 				if strings.HasPrefix(item.Poster, "/") {
 					poster = strings.TrimRight(firstNonempty(tmdbBase(), "https://image.tmdb.org"), "/") + "/t/p/w342" + item.Poster
 				}
-				a.ratedCard(title, item.Date, poster, homeRating("", item.Rating))
+				a.upcomingCard(item, poster)
 			})
 		})
 	default:
@@ -292,16 +290,8 @@ func (b phoneBadges) draw() {
 		top = "★ " + b.rating
 		color = s.Hex("#be185d")
 		if b.style == "flag" || b.style == "medal" {
-			n, _ := strconv.ParseFloat(b.rating, 64)
-			color = s.Hex("#047857")
-			if n >= 8 {
-				color = s.Hex("#a16207")
-			} else if n > 0 && n < 6.5 {
-				color = s.Hex("#475569")
-			}
-			if b.style == "medal" {
-				top = "● " + b.rating
-			}
+			phoneRating(b.rating, b.style)
+			top = ""
 		}
 	} else if b.episodes > 1 {
 		top = fmt.Sprintf("共%d集", b.episodes)
@@ -310,6 +300,10 @@ func (b phoneBadges) draw() {
 		}
 	}
 	year := ""
+	yearY := 26
+	if b.rating != "" && (b.style == "medal" || b.style == "flag") {
+		yearY = 44
+	}
 	if b.episodes > 1 && b.year != "" && b.year != "unknown" {
 		digits := strings.Map(func(r rune) rune {
 			if r >= '0' && r <= '9' {
@@ -327,7 +321,7 @@ func (b phoneBadges) draw() {
 		edge  s.Attr
 		bg    s.Color
 	}{
-		{top, s.Top(4), color}, {year, s.Top(26), s.RGBA(0, 0, 0, .72)}, {b.source, s.Bottom(4), s.RGBA(0, 0, 0, .72)},
+		{top, s.Top(4), color}, {year, s.Top(yearY), s.RGBA(0, 0, 0, .72)}, {b.source, s.Bottom(4), s.RGBA(0, 0, 0, .72)},
 	} {
 		if badge.label == "" {
 			continue
