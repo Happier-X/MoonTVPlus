@@ -466,6 +466,7 @@ func (a *app) detailBody(detail *searchResult) {
 							a.openPlayback(*detail, max(0, record.Index-1), record.resumeSeconds())
 						})
 					}
+					a.aiButton(detail, 0)
 					a.favoriteButton(detail)
 				})
 				a.sourceChoices(detail, func(item searchResult) {

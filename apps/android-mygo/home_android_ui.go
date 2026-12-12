@@ -151,6 +151,7 @@ func (a *app) androidHomePage() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(24)).Children(func() {
 				ui.Row().Style(rowStyle, s.Wrap(true), s.Justify(s.End)).Children(func() {
+					a.aiButton(nil, 0)
 					ui.Button("直链播放").Style(touchStyle).OnClick(func() { a.router.Push("/direct") })
 					ui.Show(func() bool {
 						enabled := config.Get().EnableSourceSearch

@@ -100,6 +100,7 @@ func (a *app) androidWatchDetails(detail *searchResult, index int, choice androi
 						ui.Text(strings.Join(meta, " · ")).Style(mutedStyle)
 					}
 					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+						a.aiButton(detail, index+1)
 						a.favoriteButton(detail)
 						ui.Button("详情").Style(touchStyle).OnClick(func() { a.openDetail(detail.Source, detail.ID) })
 					})
