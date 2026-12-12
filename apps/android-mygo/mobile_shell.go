@@ -43,6 +43,9 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 				if c.CanWatchWebLive {
 					a.browseTabStyled("网络直播", "/web-live", "M2 12h20 M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20 M12 2q-9 10 0 20 9-10 0-20", cell)
 				}
+				if c.WatchRoom.Enabled {
+					a.browseTabStyled("观影室", "/watch-room", "M3 4h18v13H3z M8 21h8 M12 17v4 M10 8l5 3-5 3z", cell)
+				}
 				if c.AdvancedRecommendationEnabled {
 					a.browseTabStyled("高级推荐", "/advanced", "M12 3l2.8 5.7 6.2 .9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z", cell)
 				}
@@ -81,6 +84,9 @@ func (a *app) mobileExtras(menu *ui.Signal[bool]) {
 				}
 				a.router.Push(path)
 			})
+		}
+		if c.WatchRoom.Enabled {
+			link("观影室", "/watch-room")
 		}
 		if c.canAdmin() {
 			link("用户管理", "/admin/users")

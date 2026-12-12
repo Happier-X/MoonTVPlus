@@ -255,6 +255,8 @@ func (a *app) signedInRoutes() {
 		case r.Match("/direct"):
 			r.Title("直链播放")
 			a.subpage("直链播放", a.directPage)
+		case runtime.GOOS == "android" && r.Match("/watch-room"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("观影室", a.roomPage) })
 		case runtime.GOOS == "android" && r.Match("/web-live"):
 			a.mobileBrowseShell("网络直播", a.webLive)
 		case runtime.GOOS == "android" && r.Match("/web-live/watch"):

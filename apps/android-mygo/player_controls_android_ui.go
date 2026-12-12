@@ -9,6 +9,8 @@ import (
 )
 
 type androidPlayback struct {
+	publish            func(time.Duration, bool, float64)
+	follow             *ui.Signal[roomVideo]
 	short              bool
 	comments           *ui.Signal[[]timedComment]
 	title, episode     string

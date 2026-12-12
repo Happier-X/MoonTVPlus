@@ -160,7 +160,7 @@ func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
 			if a.router.Path() == path {
 				return
 			}
-			if path == "/advanced" {
+			if path == "/advanced" || path == "/watch-room" {
 				a.router.Push(path)
 				return
 			}
