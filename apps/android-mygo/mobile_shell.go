@@ -64,6 +64,7 @@ func (a *app) mobileBrowseShell(title string, content func()) {
 						}).Style(mutedStyle, s.FontSize(12))
 					})
 					link := func(name, path string) { menuAction(name, func() { menu.Set(false); a.router.Push(path) }) }
+					ui.Show(func() bool { c := cfg.Get(); return c.StorageType != "" && c.StorageType != "localstorage" }, func() { link("通知中心", "/notifications") })
 					link("我的收藏", "/favorites")
 					link("观看历史", "/history")
 					link("账号与设置", "/account")
@@ -87,7 +88,7 @@ func headerButton(label string, icon *ui.SVG, color s.Color, click func()) {
 	})
 }
 func menuAction(name string, click func()) {
-	path := map[string]string{"我的收藏": "M12 3l3 6 6 .8-4.5 4.4 1 6.3-5.5-3-5.5 3 1-6.3L3 10l6-1z", "观看历史": "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 6v6l4 2", "登出": "M10 4H3v16h7 M10 12h11 M17 8l4 4-4 4", "扫码授权": "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6 M3 12h18", "账号与设置": "M3 6h18 M3 12h18 M3 18h18 M8 4v4 M16 10v4 M10 16v4"}[name]
+	path := map[string]string{"通知中心": "M18 8a6 6 0 0 0-12 0v6l-2 3h16l-2-3z M10 21h4", "我的收藏": "M12 3l3 6 6 .8-4.5 4.4 1 6.3-5.5-3-5.5 3 1-6.3L3 10l6-1z", "观看历史": "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 6v6l4 2", "登出": "M10 4H3v16h7 M10 12h11 M17 8l4 4-4 4", "扫码授权": "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6 M3 12h18", "账号与设置": "M3 6h18 M3 12h18 M3 18h18 M8 4v4 M16 10v4 M10 16v4"}[name]
 	if path == "" {
 		path = "M4 5h16v14H4z M10 9l5 3-5 3z"
 	}

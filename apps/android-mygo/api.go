@@ -359,6 +359,12 @@ func (c *apiClient) open(ctx context.Context, method, path, accept string, in an
 		req.Header.Set("Cookie", "auth="+token)
 	}
 
+	if path == "/api/ai/chat" {
+		// Use the chat context for the entire stream, including slow generation.
+		client := *c.http
+		client.Timeout = 90 * time.Second
+		return client.Do(req)
+	}
 	return c.http.Do(req)
 }
 

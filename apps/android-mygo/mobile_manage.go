@@ -33,6 +33,7 @@ func (a *app) manageUsers() {
 		Users             []user
 		Total, TotalPages int
 	}
+	t := a.task()
 	draft, search, page, reload := ui.NewSignal(""), ui.NewSignal(""), ui.NewSignal(1), ui.NewSignal(0)
 	submit := func() { page.Set(1); search.Set(strings.TrimSpace(draft.Peek())) }
 	ui.Column().Style(pageStyle).Children(func() {
@@ -40,6 +41,7 @@ func (a *app) manageUsers() {
 			ui.TextInput(draft).Placeholder("用户名").OnSubmit(submit).Style(equalCellStyle, s.MinHeight(44))
 			ui.Button("搜索").Style(touchStyle).OnClick(submit)
 		})
+		t.feedback()
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Dynamic(func() {
@@ -53,14 +55,32 @@ func (a *app) manageUsers() {
 						data := items[0]
 						ui.Text(fmt.Sprintf("共 %d 位用户", data.Total)).Style(mutedStyle)
 						for _, v := range data.Users {
-							ui.Row().Style(sectionStyle, s.Align(s.Center)).Children(func() {
-								label := v.Username + " · " + v.Role
-								if v.Banned {
-									label += " · 已禁用"
-								}
-								ui.Text(label).Style(equalCellStyle)
-								if v.Username != "" && (cfg.ManageUsersRole == "owner" || v.Role == "user" || v.Username == a.username.Peek()) {
-									ui.Button("设备").Style(touchStyle).OnClick(func() { a.router.Push("/admin/devices?username=" + url.QueryEscape(v.Username)) })
+							ui.Column().Style(sectionStyle).Children(func() {
+								ui.Row().Style(rowStyle).Children(func() {
+									label := v.Username + " · " + v.Role
+									if v.Banned {
+										label += " · 已禁用"
+									}
+									ui.Text(label).Style(equalCellStyle)
+									if v.Username != "" && (cfg.ManageUsersRole == "owner" || v.Role == "user" || v.Username == a.username.Peek()) {
+										ui.Button("设备").Style(touchStyle).OnClick(func() { a.router.Push("/admin/devices?username=" + url.QueryEscape(v.Username)) })
+									}
+								})
+								actions := userActions(cfg.ManageUsersRole, a.username.Peek(), v.Role, v.Username, v.Banned)
+								if len(actions) > 0 {
+									ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+										for _, op := range actions {
+											confirm := ui.NewSignal(false)
+											ui.Button(op.label).Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
+											msg := "目标账号 · " + v.Username
+											if op.action == "ban" {
+												msg += "\n该用户将立即退出登录。"
+											}
+											ui.AlertDialog(confirm, op.label, msg, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "确认", Destructive: true, OnClick: func() {
+												t.send("POST", "/api/admin/user", map[string]string{"targetUsername": v.Username, "action": op.action}, "操作已完成", func() { reload.Set(reload.Peek() + 1) })
+											}})
+										}
+									})
 								}
 							})
 						}
@@ -144,4 +164,24 @@ func (a *app) downloadList() {
 			})
 		})
 	})
+}
+
+type userAction struct{ action, label string }
+
+func userActions(operator, self, role, target string, banned bool) []userAction {
+	if self == "" || target == "" || target == self || operator != "owner" && operator != "admin" || role != "user" && role != "admin" || role == "admin" && operator != "owner" {
+		return nil
+	}
+	actions := []userAction{{"ban", "禁用账号"}}
+	if banned {
+		actions[0] = userAction{"unban", "启用账号"}
+	}
+	if operator == "owner" {
+		if role == "admin" {
+			actions = append(actions, userAction{"cancelAdmin", "取消管理员"})
+		} else {
+			actions = append(actions, userAction{"setAdmin", "设为管理员"})
+		}
+	}
+	return actions
 }

@@ -47,7 +47,7 @@ func (t mobileTask) send(method, path string, body any, success string, done fun
 			OK, Success bool
 			Message     string
 		}
-		if err == nil && (json.Unmarshal(data, &result) != nil || (!result.OK && !result.Success && !(strings.HasPrefix(path, offlinePath) && result.Message != ""))) {
+		if err == nil && (json.Unmarshal(data, &result) != nil || (!result.OK && !result.Success && !((strings.HasPrefix(path, offlinePath) || path == notificationPath) && result.Message != ""))) {
 			err = errors.New("站点未确认操作成功")
 		}
 		return func() {
@@ -253,6 +253,7 @@ func (a *app) securityPage(target string) {
 			t.feedback()
 			if target == "" {
 				a.emailSettings()
+				a.telegramBinding()
 			}
 			ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
 				ui.Text("登录设备").Style(titleStyle)

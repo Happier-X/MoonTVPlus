@@ -31,6 +31,11 @@ func (a *app) holdCard(item searchResult, history bool, open func()) func() {
 func (a *app) cardActions() {
 	visible := ui.NewSignal(false)
 	a.cards = cardActions{visible: visible}
+	ui.OnCleanup(func() {
+		if a.cards.visible == visible {
+			a.cards = cardActions{}
+		}
+	})
 	mobile.Sheet(visible, mobile.SheetOptions{Label: "影片操作", Detents: []float32{.58, .9}}, func() {
 		item := a.cards.item
 		close := func() { visible.Set(false) }

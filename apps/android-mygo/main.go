@@ -231,6 +231,8 @@ func (a *app) signedInRoutes() {
 			a.browsePage(r.Param("kind"))
 		case runtime.GOOS == "android" && r.Match("/scan-login"):
 			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("扫码授权", a.scanLogin) })
+		case runtime.GOOS == "android" && r.Match("/notifications"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("通知中心", a.notificationPage) })
 		case runtime.GOOS == "android" && r.Match("/security"):
 			a.subpage("账号安全", func() { a.securityPage("") })
 		case runtime.GOOS == "android" && r.Match("/admin/users"):
