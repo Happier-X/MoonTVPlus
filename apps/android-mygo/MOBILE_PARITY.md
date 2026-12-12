@@ -1,6 +1,6 @@
 # 手机端对照
 
-基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。
+基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。当前状态见[第二轮对照](#第二轮对照)。
 
 |编号与操作|移动网页来源|原生基线|差异与验证点|
 |---|---|---|---|
@@ -21,7 +21,7 @@
 |15 观影室、同步放映|app/watch-room、watch-room/screen|无|需确认内外部服务、鉴权和实时协议|
 |16 角色管理及特殊页面|app/admin、sp、warning、under|无|核对角色、特殊源及站点限制，禁止越权|
 
-## 实施记录
+## 第一轮实施记录（截至 263de32）
 
 “测试”只覆盖列出的断言。其余行为已接代码并参与编译，尚待真实服务、权限账号和手机验证。没有用桌面网页或电视页推断手机效果。
 
@@ -44,10 +44,41 @@
 |15|room_socket.go、mobile_room.go 对接 Socket.IO 默认命名空间，内置及外部服务分离认证。支持列表、私密建房、加入、离开、聊天、房主从历史选片及成员按本账号取片同步|测试帧与回执。未双端联调，缺重连恢复、屏幕共享、语音、直播同步和完整成员管理|
 |16|mobile_manage.go 使用 ManageUsersRole、CanManageOfflineDownload 等开关，用户检索、翻页、按角色查看及撤销设备，服务端再次鉴权|测试菜单权限。未覆盖完整站点配置管理、特殊源 /sp 开关及 /warning、/under 的专用页面|
 
-## 验证证据
+## 第一轮验证证据
 
 - 以 125fe582 为起点，工作树仅改 apps/android-mygo。版本及版本码保持 1.9.52 / 64，未发布。
 - Go 1.27.5 的 go mod tidy -diff、go mod verify、go vet -p 1 ./... 和 Windows go build -p 1 -o NUL . 均通过。
 - 首轮 go test -p 1 -timeout 45s -json ./... 通过 101 项（含子测试）。后续原生桥及交互增量测试 4 项通过。mobile_parity_test.go 包含注册与管理权限、390×844 聚合选源、菜单返回、二维码、脚本解析、短剧、片尾、弹幕、字幕、Telegram、AI 响应、观影室帧和自定义分类。测试用接口响应只在测试进程中使用。
 - go tool mygo build -platform android/arm64 -debug 编译通过。最终构建 64 秒。aapt 确认 arm64-v8a、调试标记和 CAMERA 权限。DEX 包含 VideoPlayerPlugin、CameraPlugin、MoonAndroidPlugin、pickSubtitle 和 castSettings。相机权限使清单隐含了摄像头硬件特性，无摄像头的设备可能受分发过滤影响。
 - 未运行正式签名、x86_64 构建、浏览器、模拟器或真实账号测试。Tester 验证交互状态，不验证实际视频合成、系统授权、手势细节或网页视觉一致性。仍需用同一站点、权限、数据和屏幕尺寸对照。
+
+## 第二轮对照
+
+以下记录按 01–16 续接 263de32，覆盖第一轮表中已变化的判断。编号对应文首的网页源码。实现、自动检查、设备验收分开记录。没有用电视路由或 WebView 加载站点。
+
+|编号|原生实现与网页依据|已检查的行为|仍需核验或开发|
+|---|---|---|---|
+|01|1d22ac3、f3e9cb9 的 mobile_shell.go 按 MobileHeader、MobileBottomNav 和 UserMenu 调整导航、浮层、头像、角色、存储类型及图标。底部操作面板沿用原生 Sheet|390×844 布局和渲染、菜单返回、底栏横滑和角色开关|真机状态栏、输入法、手势冲突、主题素材与网页毛玻璃|
+|02|home_android_ui.go、mobile_actions.go 调整标题间距与快捷项。长按继续观看，可续播、移除、收藏、搜索及按权限问片|长按不同时触发点按。渲染长标题、进度和两行横向列表|真实封面加载、追更提示和自定义模块顺序跨端一致性|
+|03|8522933 的 mobile_paging.go 给豆瓣、分类和自定义模块接入滚动追加、失败重试、旧请求取消|失败保留旧列表、同页重试、空页终止|筛选选项仍有本地列表。站点启用的全部分类组合未联调|
+|04|search.go、mobile_categories.go 使用单层搜索框、聚合选源、普通和聚合卡片长按|暗色搜索框与选源面板渲染，同名同年才合并，选择后路由正确|联想服务实际数据和大列表流畅度|
+|05|c5ab0f8 的 mobile_actions.go、pages.go 增加库内选中、全选与按键批量移除，按当前筛选范围构造请求。详情末行选集固定三列|筛选后的选中键、空选保护和末行宽度|未对真实账号执行删除。详情扩展信息仍需逐项对照|
+|06|watch_android_ui.go 调整选集高亮和触摸区域。保留播放常亮、倍速、续播、逐片跳过与失败换源|检查全屏选集与换源不离开路由、系统返回和末行布局|设备解码、后台恢复、横竖屏与站点代理依赖|
+|07|bfaecca 的 mobile_danmaku.go 接入弹幕搜索、剧集匹配、过滤、滚动及固定显示和本机偏好。MoonMediaTracks.java 通过官方 PlayerView 的现有 MediaPlayer 查询和选择音轨，按播放器实例及轨道类型检查选择|弹幕时间窗口、回退和过滤。APK 中存在音轨选择入口与官方插件|需要支持多音轨的真片。桥接依赖 beta.8 的包内类与 getter。未实现 ASS 排版、完整 DLNA 控制、本机离线播放器或任意 HLS 主清单选轨|
+|08|沿用 mobile_login.go、mobile_account.go 的账号、注册、Telegram 与扫码授权|注册开关、扫码同源、会话 Cookie 解码|扫码与 Telegram 未外联。OIDC 回调和 Turnstile 验证仍依赖网页|
+|09|24c26db 的 mobile_notifications.go 按 NotificationPanel、UserMenu 接入通知查看、已读、删除、清空、收藏更新跳转和 Telegram 绑定|管理账号菜单渲染，绑定意图已打包|未发送绑定请求、未删真实通知。浏览器推送订阅及全部个性化选项未覆盖|
+|10|source_search.go、site_catalog.go 在源站关键字、分类、高级推荐和短剧列表复用分页控制。保留同源脚本解析|旧响应取消、末页、脚本来源与清晰度校验|源站脚本自定义控件仍有限|
+|11|卡片按 AIEnableVideoCardEntry 显示问片，流式请求超时与 90 秒上下文一致|SSE 和 JSON 响应解析、入口条件|工具结果卡片与持久对话未实现|
+|12|mobile_short.go 在独立短剧画面接入上下滑切集。延用短剧历史和自动续集|边界、短滑、斜滑、第二指、取消事件|未做相邻视频预加载。触摸与播放器控件竞争需真机检查|
+|13|c57e600 的 mobile_tv.go 按 app/live 预检格式、按组检索、显示可用 HTTPS 台标、切台并读节目单。直播收藏使用 live_ 前缀和 origin=live|直连跳过预检、参数编码、收藏结构、无权限隐藏及重新定位键|电视代理的登录请求头和节目表时区需实流核验|
+|14|mobile_live.go 保留官方播放器直连。FLV 等直播允许用户确认后将符合限制的 HTTPS 上游地址交给系统播放器选择器|检查同站、凭据、协议及私网地址限制，核对 DEX 的 openLive|系统是否有解码应用未知。带防盗链的流可能失败，未向媒体 URL 追加本站会话|
+|15|c974173 的 mobile_room.go、room_socket.go、mobile_room_live.go 按 watch-room-hub.ts 和 useLiveSync、useWebLiveSync 接入公开建房、成员列表、复制房号、解散确认、电视与网络直播同步、同页断线重试。按 1、2、4 秒重入|仅创建回执可保存房主凭证，重入核对 socket ID，成员去重，按自己账号重取频道，拒绝直接播放对方 URL|未双端联调。没有跨进程恢复、屏幕共享、语音或服务端未支持的清场操作|
+|16|mobile_manage.go 按 /api/admin/user 限制禁用、启用和授予或撤回管理员权限。afba6dc 的 mobile_special.go 使用 layout.tsx 发布的 SPECIAL_SOURCE_APIS 和设备开关。特殊搜索、详情、换源带 special=1，收藏与历史双向隔离|角色矩阵、自身账号保护、开关、站点范围读取失败与重试、记录隔离、详情参数测试|未对站点执行写操作。完整后台配置、用户组管理和独立 /warning 安全提示页仍有差异|
+
+## 第二轮验证证据
+
+- 远端 main 复核为 125fe582，版本 1.9.52 / 64。仅修改 apps/android-mygo，未触发发版。
+- Go 1.27.5 执行 go vet -p 1 ./...、go test -p 1 -timeout 45s -json ./...、Windows go build -p 1 -o NUL .，分别用时约 5、2、2 秒，测试通过 117 项（含子测试）。随后新增 TestPhoneRaster 并单独通过。菜单及选集样式修正后，增量检查了渲染、布局、权限菜单、横屏选集、底栏与返回，go vet 和 Windows 编译通过。
+- Android ARM64 Debug 完整构建用时 59 秒。检查 APK 的 arm64-v8a 库与 DEX 中的 VideoPlayerPlugin、PlayerView、MoonMediaTracks、audioTracks、selectTrack、getSelectedTrack、openLive、telegramBind。最后一批 Go 样式改动用 NDK 29、Android API 26 增量编译 ARM64 共享库，用时 10 秒。没有再次打包、签正式包或测试 R8。
+- 390×844 的 MyGo Tester 实测顶部按钮 40×40、底栏每项 78×56、用户菜单左上角 (142,64) 且宽 224、搜索卡宽 114、详情末行单集宽 116.7、播放末行单集宽 127.3、画面框 390×219.4。对照网页 h-12、w-10、w-56、top-16、right-6 和 20vw 等样式。mobile_raster_test.go 在测试进程绘制浅色首页及账号菜单、深色聚合选源及选集。可将 MYGO_PHONE_CAPTURE 指向已有目录保存四张图。用例使用空封面和测试文本，黑框只检查尺寸。未运行真实网站、浏览器、模拟器或真机，未做同源数据截图对比。
+- 真机优先验收顺序为同站点同账号的首页与菜单、聚合搜索与返回、换源及多轨播放、短剧滑动、扫码和权限撤销、直播收藏、双端观影室掉线重连。对权限和删除类操作使用可回收的测试账号。
