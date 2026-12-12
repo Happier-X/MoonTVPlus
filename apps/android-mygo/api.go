@@ -86,6 +86,7 @@ type loginResult struct {
 // playRecord 是 PlayRecord 的首版子集，字段来源 src/lib/types.ts:4-22；
 // key 由 source + "+" + id 组成，来源 src/lib/db.client.ts:657-659。
 type playRecord struct {
+	LiveOrigin    string  `json:"origin,omitempty"`
 	IsShort       bool    `json:"is_duanju,omitempty"`
 	Title         string  `json:"title"`
 	SourceName    string  `json:"source_name"`

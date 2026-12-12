@@ -193,7 +193,7 @@ func readScopedLibrary(ctx context.Context, client *apiClient, path string, live
 	entries := make([]libraryEntry, 0, len(records))
 	for key, entry := range records {
 		source, id, ok := strings.Cut(key, "+")
-		if ok && source != "" && id != "" && entry != nil && client.scope.special(source) == special && (entry.Origin != "live" || live && path == "/api/favorites" && validChannelKey(source, id)) {
+		if ok && source != "" && id != "" && entry != nil && client.scope.special(source) == special && (entry.Origin != "live" || live && (path == "/api/favorites" || path == playRecordsPath) && validChannelKey(source, id)) {
 			entry.Source, entry.ID = source, id
 			entries = append(entries, *entry)
 		}

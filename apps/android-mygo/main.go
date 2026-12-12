@@ -44,6 +44,7 @@ type app struct {
 	screen          screenAwake
 	mobileConfig    *ui.Signal[androidHomeConfig]
 	unread          *ui.Signal[int]
+	alerts          *ui.Signal[bool]
 	inboxRevision   int
 	episodeHistory  *episodeHistory
 	pip             *phonePip
@@ -218,6 +219,7 @@ func (a *app) signedInRoutes() {
 		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
 		a.unread = ui.NewSignal(0)
 		a.bindPhonePip()
+		a.inboxAlerts()
 		a.episodeHistory = newEpisodeHistory(a.store, a.api.base, a.username.Peek())
 		ui.OnCleanup(func() { a.episodeHistory = nil })
 		ui.Dynamic(func() {
@@ -911,19 +913,33 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				return nextVisible(index, len(detail.Episodes), episodes.hidden.Get()) < len(detail.Episodes)
 			}
 		}
-		chrome.short = detail.short
-		if detail.short {
+		chrome.short = detail.short && !prefs.NoVertical
+		chrome.quick = prefs.quickSeconds()
+		if chrome.short {
 			chrome.swipe = shortSwipe(index, len(detail.Episodes), selectEpisode)
 		}
 		chrome.commentStyle = ui.NewSignal(prefs.Comments.normalized())
 		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
 		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
+		if !detail.short && !client.scope.special(detail.Source) && prefs.autoComments(a.mobileConfig.Peek()) {
+			a.load(func(ctx context.Context, c *apiClient) func() {
+				items, err := c.comments(ctx, detail.Title, index)
+				return func() {
+					if err == nil && chrome.comments.Peek() == nil {
+						chrome.comments.Set(items)
+					}
+				}
+			})
+		}
 		selected := ui.NewSignal(media)
 		ui.Dynamic(func() {
 			url := selected.Get()
 			a.playVideoWithSettings(url, lastPosition, prefs, false, func() { openChoices(len(detail.Episodes) <= 1) }, chrome, save)
 		})
 		tools := func() {
+			if len(detail.qualities) == 0 {
+				a.hlsPicker(media, selected)
+			}
 			if len(detail.qualities) > 0 {
 				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 					ui.Text("画质")
@@ -950,7 +966,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				}
 			})
 		}
-		if detail.short {
+		if chrome.short {
 			a.shortControls(detail, index, choice, openChoices, tools)
 		} else {
 			a.androidWatchDetails(detail, index, choice, sourceTab, tools)

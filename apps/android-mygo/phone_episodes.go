@@ -256,8 +256,7 @@ func (a *app) phoneEpisodes(d *searchResult, current int, play bool) *phoneEpiso
 	}
 	p := a.store.loadSettings()
 	v.hidden.Set(p.EpisodeFilter.hidden(d))
-	auto := a.mobileConfig.Peek().DanmakuAutoLoadDefault
-	danmaku := auto == nil || *auto
+	danmaku := p.autoComments(a.mobileConfig.Peek())
 	v.correctionKey = phoneKey(a.api.base, a.username.Peek(), d.Title, d.Year)
 	correction := ui.NewSignal(p.EpisodeCorrections[v.correctionKey])
 	if a.api.scope.special(d.Source) {

@@ -24,6 +24,13 @@ const (
 )
 
 type settings struct {
+	SaveLive             bool                       `json:"saveLivePlayRecords,omitempty"`
+	LiveSpeed            bool                       `json:"liveAutoSpeedTest,omitempty"`
+	NoVertical           bool                       `json:"disableDuanjuVertical,omitempty"`
+	DisableDanmaku       *bool                      `json:"disableAutoLoadDanmaku,omitempty"`
+	DanmakuLimit         *int                       `json:"danmakuMaxCount,omitempty"`
+	QuickSeconds         int64                      `json:"quickForwardSeconds,omitempty"`
+	PhoneNotifications   bool                       `json:"phoneNotifications,omitempty"`
 	EpisodeFilter        episodeFilter              `json:"episode_filter,omitzero"`
 	DisableBackdrop      bool                       `json:"tmdb_backdrop_disabled,omitempty"`
 	DisableEpisodeTitles bool                       `json:"disableEpisodeTitleFetch,omitempty"`

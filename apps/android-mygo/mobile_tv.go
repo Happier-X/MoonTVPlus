@@ -80,6 +80,7 @@ func (a *app) mobileTV(key, initial string) {
 								ui.Select(group, groups).Label("频道分组").Style(touchStyle, s.MaxWidth(150))
 							}
 						})
+						speeds := a.liveSpeedControls(channels, group, query)
 						ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 								ui.Dynamic(func() {
@@ -96,7 +97,7 @@ func (a *app) mobileTV(key, initial string) {
 													netimage.Image(ch.Logo, netimage.Options{MaxSide: 128}).Style(s.Width(46), s.Height(34), s.Radius(6))
 												}
 												ui.Text(ch.Name).Style(equalCellStyle, s.SingleLine(true))
-												ui.Text(ch.Group).Style(mutedStyle, s.SingleLine(true), s.MaxWidth(106))
+												ui.Text(func() string { return firstNonempty(speeds[n].Get(), ch.Group) }).Style(mutedStyle, s.SingleLine(true), s.MaxWidth(134), s.FontSize(11))
 											})
 										})
 									}
@@ -109,6 +110,7 @@ func (a *app) mobileTV(key, initial string) {
 						return
 					}
 					ch := channels[i]
+					a.rememberLive(source, ch)
 					stop := func() { selected.Set(-1) }
 					ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
 						ui.Shortcut(0, ui.KeyBack, stop)

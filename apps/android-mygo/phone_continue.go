@@ -16,7 +16,7 @@ import (
 func recentSeries(items []libraryEntry) []libraryEntry {
 	var out []libraryEntry
 	for _, e := range items {
-		if e.IsShort || e.Source == "directplay" || e.TotalEpisodes < 1 || e.Source == "" || e.ID == "" {
+		if e.Origin == "live" || e.IsShort || e.Source == "directplay" || e.TotalEpisodes < 1 || e.Source == "" || e.ID == "" {
 			continue
 		}
 		out = append(out, e)

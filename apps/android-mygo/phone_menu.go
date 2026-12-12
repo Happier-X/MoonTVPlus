@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"math/rand/v2"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +76,44 @@ func (a *app) phoneDisplaySettings() {
 	}
 	toggle("禁用背景图渲染", p.DisableBackdrop, func(p *settings, b bool) { p.DisableBackdrop = b })
 	toggle("禁用分集名获取", p.DisableEpisodeTitles, func(p *settings, b bool) { p.DisableEpisodeTitles = b })
+	if a.alerts != nil && a.mobileConfig.Peek().hasInbox() {
+		ui.Button(func() string {
+			if a.alerts.Get() {
+				return "系统通知 · 开"
+			}
+			return "系统通知 · 关"
+		}).Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
+			p := a.store.loadSettings()
+			p.PhoneNotifications = !a.alerts.Peek()
+			if err := a.store.saveSettings(p); err != nil {
+				problem.Set(humanError(err))
+				return
+			}
+			a.alerts.Set(p.PhoneNotifications)
+		})
+		ui.Text("仅在应用可见时每分钟检查，系统通知只显示未读数量。").Style(mutedStyle)
+	}
+	toggle("保存电视直播记录", p.SaveLive, func(s *settings, b bool) { s.SaveLive = b })
+	toggle("直播分组自动测速", p.LiveSpeed, func(s *settings, b bool) { s.LiveSpeed = b })
+	toggle("短剧使用普通播放器布局", p.NoVertical, func(s *settings, b bool) { s.NoVertical = b })
+	toggle("禁用自动加载弹幕", !p.autoComments(a.mobileConfig.Peek()), func(s *settings, b bool) { s.DisableDanmaku = &b })
+	limit := ui.NewSignal(p.commentLimit())
+	ui.Button(func() string {
+		if limit.Get() == 0 {
+			return "弹幕数量 · 不限"
+		}
+		return "弹幕数量 · " + strconv.Itoa(limit.Get())
+	}).Style(touchStyle, s.Width(s.Fill)).OnClick(func() {
+		values := []int{5000, 10000, 0, 1000, 3000}
+		next := values[(slices.Index(values, limit.Peek())+1)%len(values)]
+		p := a.store.loadSettings()
+		p.DanmakuLimit = &next
+		err := a.store.saveSettings(p)
+		problem.Set(humanError(err))
+		if err == nil {
+			limit.Set(next)
+		}
+	})
 	ui.Text("重新打开播放页生效。禁用 TMDB 背景会同时停止自动查询剧集 ID。").Style(mutedStyle, s.FontSize(12))
 	ui.Text(problem.Get).Style(dangerStyle)
 }

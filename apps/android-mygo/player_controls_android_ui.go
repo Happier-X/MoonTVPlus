@@ -12,6 +12,7 @@ import (
 )
 
 type androidPlayback struct {
+	quick              int64
 	buffer             *episodeBuffer
 	buffered           *ui.Signal[int]
 	boost              func(bool)
@@ -202,6 +203,15 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			})
 		}
 		if chrome.comments != nil {
+			if a.store != nil {
+				limit := a.store.loadSettings().commentLimit()
+				src := chrome.comments
+				if limit > 0 {
+					reduced := ui.NewSignalFunc([]timedComment(nil), nil)
+					ui.Effect(func() { reduced.Set(limitComments(src.Get(), limit)) })
+					chrome.comments = reduced
+				}
+			}
 			renderComments(state, chrome, rate)
 		}
 		surface := ui.ButtonBase().Style(videoOverlay).Label(func() string {
@@ -250,6 +260,9 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 						ui.Row().Style(rowStyle, s.Gap(2)).Children(func() {
 							playbackIconButton(fmt.Sprintf("快退 %d 秒", seekStep), videoBackSeek, videoInk, func() { showControls(); jump(-seekStep) })
 							ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() { androidProgressSlider(progress, scrubbing, seek, chrome.buffered) })
+							if chrome.quick > 0 && chrome.quick != seekStep {
+								ui.ButtonBase().Label(fmt.Sprintf("快捷快进 %d 秒", chrome.quick)).Style(s.Height(44), s.MinWidth(40), s.Justify(s.Center)).OnClick(func() { showControls(); jump(chrome.quick) }).Children(func() { ui.Text(fmt.Sprintf("+%ds", chrome.quick)).Style(s.TextColor(videoInk), s.FontSize(12)) })
+							}
 							playbackIconButton(fmt.Sprintf("快进 %d 秒", seekStep), videoForwardSeek, videoInk, func() { showControls(); jump(seekStep) })
 						})
 					})

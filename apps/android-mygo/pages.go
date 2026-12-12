@@ -508,7 +508,7 @@ func (a *app) scopedLibrary(favorite, special bool) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Dynamic(func() {
 					reload.Get()
-					includeLive := runtime.GOOS == "android" && favorite && a.mobileConfig.Get().CanWatchLive
+					includeLive := runtime.GOOS == "android" && a.mobileConfig.Get().CanWatchLive
 					if !favorite {
 						a.historyRevision.Get()
 					}

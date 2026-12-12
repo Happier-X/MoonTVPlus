@@ -25,7 +25,7 @@ func (p settings) speedIndex() int {
 }
 
 func (p settings) seekSeconds() int64 {
-	if slices.Contains(playbackSteps, p.SeekSeconds) {
+	if p.SeekSeconds > 0 && p.SeekSeconds <= 3600 {
 		return p.SeekSeconds
 	}
 	return playbackSteps[0]
@@ -71,6 +71,14 @@ func (a *app) playbackOptions(phone bool) {
 			}
 		})
 		ui.Text("短剧共用下集预缓冲开关，当前集缓冲充足才会准备下一集。").Style(mutedStyle)
+		quick := ui.NewSignal(prefs.quickSeconds())
+		ui.Button(func() string { return fmt.Sprintf("快捷快进 · %d 秒", quick.Get()) }).Style(touchStyle).OnClick(func() {
+			values := []int64{90, 120, 15, 30, 60}
+			next := values[(slices.Index(values, quick.Peek())+1)%len(values)]
+			if save(func(p *settings) { p.QuickSeconds = next }) {
+				quick.Set(next)
+			}
+		})
 		disabled := ui.NewSignal(prefs.DisableAutoSource)
 		ui.Button(func() string {
 			if disabled.Get() {
@@ -174,6 +182,9 @@ func (a *app) syncPreferences() {
 		a.androidHomePreferences(status)
 	}
 	ui.Show(canRead, func() {
+		if runtime.GOOS == "android" {
+			a.uploadPhoneSettings(page, busy, status)
+		}
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			ui.Button("读取云端浏览设置").Style(touchStyle).Disabled(busy).OnClick(func() {
 				busy.Set(true)
@@ -207,7 +218,11 @@ func (a *app) syncPreferences() {
 						if imported {
 							saved.HomeModules = modules
 						}
-						if len(loaded) == 0 && !imported {
+						applied := 0
+						if runtime.GOOS == "android" && out.Payload != nil {
+							applied = readPhoneSettings(&saved, out.Payload.Data)
+						}
+						if len(loaded) == 0 && !imported && applied == 0 {
 							status.Set("云端没有浏览设置")
 							return
 						}
@@ -223,7 +238,7 @@ func (a *app) syncPreferences() {
 						if imported {
 							a.homeModules.Set(modules)
 						}
-						status.Set("已读取云端浏览设置")
+						status.Set("已读取云端设置，重新打开页面生效")
 
 					}
 				})

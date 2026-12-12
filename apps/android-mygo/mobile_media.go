@@ -182,7 +182,7 @@ func (a *app) commentButton(d *searchResult, index int, comments *ui.Signal[[]ti
 		return "加载弹幕"
 	}).Style(touchStyle).Disabled(t.busy).OnClick(func() {
 		if len(comments.Peek()) > 0 {
-			comments.Set(nil)
+			comments.Set([]timedComment{})
 			return
 		}
 		t.busy.Set(true)
