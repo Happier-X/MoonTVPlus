@@ -24,9 +24,12 @@ func mediaGrid[T any](items []T, card func(T)) {
 		})
 		return
 	}
+	mobileGrid(items, 12, card)
+}
+func mobileGrid[T any](items []T, gap int, card func(T)) {
 	const columns = 3
 	for row := range slices.Chunk(items, columns) {
-		ui.Row().Style(rowStyle, s.Align(s.Start)).Children(func() {
+		ui.Row().Style(rowStyle, s.Gap(gap), s.Align(s.Start)).Children(func() {
 			for _, item := range row {
 				ui.Column().Style(equalCellStyle).Children(func() { card(item) })
 			}

@@ -358,28 +358,32 @@ func (a *app) searchPage() {
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		a.contentTitle("搜索")
-		ui.Row().Style(rowStyle).Children(func() {
-			ui.TextInput(a.query).
-				Placeholder("搜索电影、电视剧…").
-				Autocorrect(false).
-				OnSubmit(func() {
+		if a.mobileConfig != nil {
+			a.mobileSearchField(func() { onEdit() })
+		} else {
+			ui.Row().Style(rowStyle).Children(func() {
+				ui.TextInput(a.query).
+					Placeholder("搜索电影、电视剧…").
+					Autocorrect(false).
+					OnSubmit(func() {
+						a.searchNow()
+					}).
+					OnChange(func() { onEdit() }).Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
+				ui.Show(func() bool { return a.query.Get() != "" }, func() {
+					ui.Button("清除").Style(touchStyle).Disabled(a.busy).OnClick(func() {
+						a.query.Set("")
+						a.submittedQuery.Set("")
+						a.results.Set(nil)
+						a.searched.Set(false)
+						a.notice.Set("")
+						onEdit()
+					})
+				})
+				ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
 					a.searchNow()
-				}).
-				OnChange(func() { onEdit() }).Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
-			ui.Show(func() bool { return a.query.Get() != "" }, func() {
-				ui.Button("清除").Style(touchStyle).Disabled(a.busy).OnClick(func() {
-					a.query.Set("")
-					a.submittedQuery.Set("")
-					a.results.Set(nil)
-					a.searched.Set(false)
-					a.notice.Set("")
-					onEdit()
 				})
 			})
-			ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
-				a.searchNow()
-			})
-		})
+		}
 
 		a.searchHints(&onEdit)
 		a.noticeLine()
@@ -522,6 +526,10 @@ func (a *app) detailBody(detail *searchResult) {
 
 func (a *app) episodeGrid(detail *searchResult, current int, open func(int)) {
 	ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
+	if a.mobileConfig != nil && len(detail.Episodes) > 0 {
+		androidEpisodeChoices(detail, current, 0, len(detail.Episodes), open)
+		return
+	}
 	if len(detail.Episodes) == 0 {
 		ui.Text("暂无可播放剧集").Style(mutedStyle)
 		return

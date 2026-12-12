@@ -178,14 +178,19 @@ func watchChoiceBody(detail *searchResult, index int, sourceTab *ui.Signal[bool]
 
 func androidEpisodeChoices(detail *searchResult, current, start, end int, selectEpisode func(int)) {
 	for first := start; first < end; first += 3 {
-		ui.Row().Style(rowStyle, s.Gap(6)).Children(func() {
+		ui.Row().Style(rowStyle, s.Gap(4)).Children(func() {
 			for index := first; index < min(first+3, end); index++ {
-				label := episodeLabel(detail, index)
-				if index == current {
-					ui.PrimaryButton(label).Label("正在播放 "+label).Style(touchStyle, equalCellStyle).Disabled(true)
-				} else {
-					ui.Button(label).Style(touchStyle, equalCellStyle).OnClick(func() { selectEpisode(index) })
-				}
+				ui.Column().Style(equalCellStyle).Children(func() {
+					label := episodeLabel(detail, index)
+					if index == current {
+						ui.PrimaryButton(label).Label("正在播放 "+label).Style(touchStyle, s.Width(s.Fill)).Disabled(true)
+					} else {
+						ui.Button(label).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { selectEpisode(index) })
+					}
+				})
+			}
+			for pad := end - first; pad < 3; pad++ {
+				ui.Box().Style(equalCellStyle)
 			}
 		})
 	}

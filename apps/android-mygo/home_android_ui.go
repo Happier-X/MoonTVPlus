@@ -151,14 +151,14 @@ func (a *app) androidHomePage() {
 	a.mobileBrowseShell("首页", func() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 8), s.Gap(24)).Children(func() {
-				ui.Row().Style(rowStyle, s.Wrap(true), s.Justify(s.End)).Children(func() {
+				ui.Row().Style(rowStyle, s.Wrap(true), s.Gap(8), s.Justify(s.End)).Children(func() {
 
-					ui.Button("直链播放").Style(touchStyle).OnClick(func() { a.router.Push("/direct") })
+					ui.Button("直链播放").Style(homePill).OnClick(func() { a.router.Push("/direct") })
 					ui.Show(func() bool {
 						enabled := config.Get().EnableSourceSearch
 						return sourceSearch.Get() && (enabled == nil || *enabled)
 					}, func() {
-						ui.Button("源站寻片").Style(touchStyle).OnClick(func() { a.router.Push("/source-search") })
+						ui.Button("源站寻片").Style(homePill).OnClick(func() { a.router.Push("/source-search") })
 					})
 					a.aiButton(nil, 0)
 				})
@@ -173,6 +173,8 @@ func (a *app) androidHomePage() {
 
 	})
 }
+
+var homePill = s.Of(s.Height(36), s.MinHeight(36), s.Radius(18), s.Padding(0, 14), s.FontSize(14))
 
 func (a *app) homeHeading(title, more string) {
 	ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {

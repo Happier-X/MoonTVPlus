@@ -107,7 +107,7 @@ func (a *app) mobileResults(matches, all []searchResult) {
 	}
 	open := ui.NewSignal(false)
 	var choices []searchResult
-	mediaGrid(matches, func(item searchResult) {
+	mobileGrid(matches, 8, func(item searchResult) {
 		sources := groups[group(item)]
 		if len(sources) < 2 {
 			a.resultCard(item)

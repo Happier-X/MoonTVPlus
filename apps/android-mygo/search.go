@@ -265,7 +265,11 @@ func (a *app) searchResultsView() {
 					all := filterSearchResults(items, a.submittedQuery.Get(), source.Get(), year.Get(), kind.Get(), order.Get(), a.exactSearch.Get(), false)
 					a.mobileResults(matches, all)
 				} else {
-					mediaGrid(matches, a.resultCard)
+					if a.mobileConfig != nil {
+						mobileGrid(matches, 8, a.resultCard)
+					} else {
+						mediaGrid(matches, a.resultCard)
+					}
 				}
 			}
 		})
@@ -347,4 +351,27 @@ func filterSearchResults(items []searchResult, query, source, year, kind, order 
 		})
 	}
 	return visible
+}
+func (a *app) mobileSearchField(edit func()) {
+	ui.Row().Style(rowStyle, s.Height(48), s.Radius(24), s.Padding(0, 4), s.Gap(0), s.Background(s.Palette.Surface)).Children(func() {
+		headerButton("提交搜索", searchGlyph, s.Palette.Accent, func() {
+			if !a.busy.Peek() {
+				a.searchNow()
+			}
+		})
+		ui.TextInput(a.query).Autocorrect(false).Placeholder("搜索电影、电视剧…").OnSubmit(a.searchNow).OnChange(edit).Label("关键词").Style(equalCellStyle, s.Height(44), s.FontSize(14), s.Radius(22), s.Background(s.Palette.Surface))
+		ui.Show(func() bool { return a.query.Get() != "" }, func() {
+			headerButton("清除", videoClose, s.Palette.TextMuted, func() {
+				if a.busy.Peek() {
+					return
+				}
+				a.query.Set("")
+				a.submittedQuery.Set("")
+				a.results.Set(nil)
+				a.searched.Set(false)
+				a.notice.Set("")
+				edit()
+			})
+		})
+	})
 }
