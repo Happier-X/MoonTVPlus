@@ -85,6 +85,11 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 		}
 		return
 	}
+	a.playVerifiedMedia(episode, position, prefs, live, openPicker, chrome, save)
+}
+
+// Call only after the network URL policy or the private download catalog has validated the source.
+func (a *app) playVerifiedMedia(episode string, position int64, prefs settings, live bool, openPicker func(), chrome androidPlayback, save func(videoState)) {
 	attempt := ui.NewSignal(0)
 	rate := ui.NewSignal(prefs.speedIndex())
 	if live {
@@ -238,6 +243,32 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			})
 		})
 	}
+	if chrome.follow != nil {
+		follow := func(v roomVideo) {
+			wantPlay.Set(v.Playing)
+			cur := state.Peek()
+			if !cur.Ready {
+				return
+			}
+			if v.Time >= 0 && v.Time < 86400 {
+				target := time.Duration(v.Time * float64(time.Second))
+				if target < cur.Duration && (target > cur.Position+2*time.Second || target+2*time.Second < cur.Position) {
+					seek(target)
+				}
+			}
+			if v.Rate >= .5 && v.Rate <= 3 {
+				player.SetRate(v.Rate)
+			}
+			applyPlay()
+		}
+		wantPlay.Set(chrome.follow.Peek().Playing)
+		ui.Watch(chrome.follow.Get, func(v, _ roomVideo) { follow(v) })
+		ui.Watch(func() bool { return state.Get().Ready }, func(ok, _ bool) {
+			if ok {
+				follow(chrome.follow.Peek())
+			}
+		})
+	}
 	player.OnState(func(current platformVideoState) {
 		if closed || problem.Peek() != "" {
 			return
@@ -333,6 +364,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			Checkpoint: seekComplete || current.Ended,
 		}
 		save(last)
+		if chrome.publish != nil {
+			chrome.publish(current.Position, current.Playing && !current.Ended, playbackRates[rate.Peek()])
+		}
 		if !live && current.Playing && !outroHandled && outro > 0 && outro < current.Duration &&
 			current.Position >= current.Duration-outro && seekTimer == nil && !scrubbing.Peek() {
 			outroHandled = true

@@ -24,9 +24,12 @@ func mediaGrid[T any](items []T, card func(T)) {
 		})
 		return
 	}
+	mobileGrid(items, 12, card)
+}
+func mobileGrid[T any](items []T, gap int, card func(T)) {
 	const columns = 3
 	for row := range slices.Chunk(items, columns) {
-		ui.Row().Style(rowStyle, s.Align(s.Start)).Children(func() {
+		ui.Row().Style(rowStyle, s.Gap(gap), s.Align(s.Start)).Children(func() {
 			for _, item := range row {
 				ui.Column().Style(equalCellStyle).Children(func() { card(item) })
 			}
@@ -42,6 +45,10 @@ func posterCard(title, meta, poster string, open func()) {
 }
 
 func mediaPosterCard(title, meta, poster string, aspectRatio float64, open func()) {
+	if runtime.GOOS == "android" {
+		homeCard(title, meta, poster, aspectRatio, open)
+		return
+	}
 	ui.ButtonBase().Label(title).Style(s.Width(s.Fill), s.Radius(8)).
 		OnClick(open).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {

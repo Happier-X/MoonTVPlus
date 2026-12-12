@@ -79,67 +79,21 @@ func (l *latestRequest) stop() {
 }
 
 // sourceKeywordResults 展示某个来源下的关键词搜索结果：加载、空态、错误重试与翻页。
-func (a *app) sourceKeywordResults(endpoint, source, keyword string, session *latestRequest, revision *ui.Signal[int], leave func()) {
-	page, reload := ui.NewSignal(1), ui.NewSignal(0)
-	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-			ui.Text("搜索结果："+keyword).Style(titleStyle, s.Grow(1), s.MinWidth(0))
-			ui.Button("返回分类浏览").Style(touchStyle).OnClick(leave)
-		})
-		ui.Dynamic(func() {
-			index := page.Get()
-			reload.Get()
-			revision.Get()
-			path := sourceKeywordSearchPath(endpoint, source, keyword, index)
+func (a *app) sourceKeywordResults(endpoint, source, keyword string, scroll *ui.ScrollState, revision *ui.Signal[int], leave func()) {
+	ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+		ui.Text("搜索结果："+keyword).Style(titleStyle, s.Grow(1), s.MinWidth(0))
+		ui.Button("返回分类浏览").Style(touchStyle).OnClick(leave)
+	})
+	ui.Dynamic(func() {
+		revision.Get()
+		scrollFeed(a, scroll, func(ctx context.Context, c *apiClient, page int) ([]searchResult, bool, error) {
+			path := sourceKeywordSearchPath(endpoint, source, keyword, page)
 			if path == "" {
-				return
+				return nil, false, nil
 			}
-			result := ui.NewSignal[*sourceKeywordPage](nil)
-			problem := ui.NewSignal[error](nil)
-			ctx, cancel, token := session.start(sourceSearchTimeout)
-			a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-				out, err := requestJSON[sourceKeywordPage](ctx, client, path)
-				return func() {
-					if !session.current(token) {
-						return
-					}
-					if err != nil {
-						problem.Set(err)
-						return
-					}
-					result.Set(&out)
-				}
-			})
-			ui.Dynamic(func() {
-				data, err := result.Get(), problem.Get()
-				switch {
-				case err != nil:
-					a.catalogError(err, reload)
-				case data == nil:
-					ui.Text("正在搜索…").Style(mutedStyle)
-				default:
-					if len(data.Results) == 0 {
-						ui.Text("没有找到「" + keyword + "」相关内容").Style(mutedStyle)
-					} else {
-						mediaGrid(data.Results, a.resultCard)
-					}
-					previous, next := sourceKeywordPager(index, data.PageCount)
-					if !previous && !next {
-						return
-					}
-					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-						if previous {
-							ui.Button("上一页").Style(touchStyle).OnClick(func() { page.Set(index - 1) })
-						}
-						if data.PageCount > 1 {
-							ui.Text("第 "+strconv.Itoa(index)+" / "+strconv.Itoa(data.PageCount)+" 页").Style(mutedStyle, s.Grow(1))
-						}
-						if next {
-							ui.Button("下一页").Style(touchStyle).OnClick(func() { page.Set(index + 1) })
-						}
-					})
-				}
-			})
-		})
+			out, err := requestJSON[sourceKeywordPage](ctx, c, path)
+			_, more := sourceKeywordPager(page, out.PageCount)
+			return out.Results, more, err
+		}, a.resultCard)
 	})
 }

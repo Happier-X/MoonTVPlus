@@ -50,7 +50,7 @@ func TestReplaceDetailWithSameIDRemountsSource(t *testing.T) {
 }
 
 func TestMobileTabsDoNotAddBackHistory(t *testing.T) {
-	a := &app{router: ui.NewRouter("/"), notice: ui.NewSignal("")}
+	a := &app{mobileConfig: ui.NewSignal(androidHomeConfig{CanWatchLive: true}), router: ui.NewRouter("/"), notice: ui.NewSignal("")}
 	tester := ui.NewTester(func() {
 		a.mobileBrowseShell("MoonTVPlus", func() {})
 	}, 420, 780)
@@ -59,6 +59,10 @@ func TestMobileTabsDoNotAddBackHistory(t *testing.T) {
 	for _, tab := range []struct{ label, path string }{
 		{"电影", "/browse/movie"}, {"剧集", "/browse/tv"}, {"电视直播", "/live"},
 	} {
+		if tab.path == "/live" {
+			tester.Scroll(ui.Point{X: 210, Y: 748}, 112, 0)
+			tester.Advance(time.Second)
+		}
 		if err := tester.Click(tab.label); err != nil {
 			t.Fatal(err)
 		}

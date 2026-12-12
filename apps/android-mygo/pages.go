@@ -58,6 +58,9 @@ func (a *app) openPlayback(item searchResult, index int, position int64) {
 
 func playResultPath(item searchResult, index int, position int64) string {
 	path := playPath(item.Source, item.ID, index, position)
+	if item.short {
+		path += "&short=1"
+	}
 	if runtime.GOOS == "android" && item.Source != "directplay" && item.Title != "" && item.Year != "" {
 		path += "&title=" + url.QueryEscape(item.Title) + "&year=" + url.QueryEscape(item.Year)
 	}
@@ -131,41 +134,17 @@ var browseCategories = []browseCategory{
 
 func (c browseCategory) path() string { return "/browse/" + c.kind }
 
-func (a *app) browseShell(title string, content func()) {
+func (a *app) browseShell(title string, content func(*ui.ScrollState)) {
 	if runtime.GOOS == "windows" {
-		a.desktopBrowseShell(content)
+		a.desktopBrowseShell(func() { content(nil) })
 		return
 	}
 	a.mobileBrowseShell(title, func() {
-		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(20)).Children(content)
+		scroll := ui.NewScrollState()
+		ui.ScrollView().TrackScroll(scroll).Style(scrollBodyStyle).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(12)).Children(func() { content(scroll) })
 		})
 	})
-}
-
-func (a *app) mobileBrowseShell(title string, content func()) {
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Row().Style(rowStyle, s.Padding(12), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
-			ui.Text(title).Style(brandStyle, s.FontSize(22), s.Grow(1), s.MinWidth(0))
-			ui.Button("搜索").Style(touchStyle).OnClick(func() {
-				a.notice.Set("")
-				a.router.Push("/search")
-			})
-			ui.Button("我的").Style(touchStyle).OnClick(func() { a.router.Push("/account") })
-		})
-		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(content)
-		ui.Row().Style(rowStyle, s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
-			a.browseTab("首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z")
-			for _, category := range browseCategories {
-				a.browseTab(category.label, category.path(), category.icon)
-			}
-			a.browseTab("电视直播", "/live", "M3 5h18v14H3z M10 9l5 3-5 3z")
-		})
-	})
-}
-
-func (a *app) browseTab(label, path, shape string) {
-	a.browseTabStyled(label, path, shape, equalCellStyle)
 }
 
 func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
@@ -182,15 +161,15 @@ func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
 			if a.router.Path() == path {
 				return
 			}
-			if path == "/advanced" {
+			if path == "/advanced" || path == "/watch-room" {
 				a.router.Push(path)
 				return
 			}
 			a.router.Replace(path)
 		}).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
-			ui.Icon(icon).Style(s.Width(22), s.Height(22), color)
-			ui.Text(label).Style(s.FontSize(11), color)
+			ui.Icon(icon).Style(s.Width(24), s.Height(24), color)
+			ui.Text(label).Style(s.FontSize(12), color)
 		})
 	})
 }
@@ -241,7 +220,7 @@ func (a *app) homePage() {
 		a.androidHomePage()
 		return
 	}
-	a.browseShell("MoonTVPlus", func() {
+	a.browseShell("MoonTVPlus", func(_ *ui.ScrollState) {
 		ui.Button("直链播放").Style(touchStyle, s.AlignSelf(s.End)).OnClick(func() { a.router.Push("/direct") })
 		ui.Show(a.continueWatching, a.continueRow)
 		movie, tv, anime, show := browseCategories[0], browseCategories[1], browseCategories[2], browseCategories[3]
@@ -257,7 +236,7 @@ func (a *app) homePage() {
 func (a *app) browsePage(kind string) {
 	for _, category := range browseCategories {
 		if category.kind == kind {
-			a.browseShell(category.label, func() { a.browseCatalog(category) })
+			a.browseShell(category.label, func(scroll *ui.ScrollState) { a.browseCatalog(category, scroll) })
 			return
 		}
 	}
@@ -355,7 +334,7 @@ func (a *app) openHistoryEntry(entry libraryEntry) {
 		a.openDetail(entry.Source, entry.ID)
 		return
 	}
-	a.openPlayback(searchResult{Source: entry.Source, ID: entry.ID, Title: entry.Title, Year: entry.Year}, max(0, entry.Index-1), entry.resumeSeconds())
+	a.openPlayback(searchResult{short: entry.IsShort, Source: entry.Source, ID: entry.ID, Title: entry.Title, Year: entry.Year}, max(0, entry.Index-1), entry.resumeSeconds())
 }
 
 func (a *app) homeNav() {
@@ -363,10 +342,13 @@ func (a *app) homeNav() {
 		for _, link := range []struct{ title, path string }{
 			{"我的收藏", "/favorites"}, {"观看历史", "/history"}, {"电视直播", "/live"}, {"直链播放", "/direct"}, {"高级推荐", "/advanced"}, {"短剧", "/shorts"},
 		} {
-			if runtime.GOOS == "android" && link.path == "/live" {
+			if runtime.GOOS == "android" && (link.path == "/live" || link.path == "/advanced") {
 				continue
 			}
 			ui.Button(link.title).Style(touchStyle).OnClick(func() { a.router.Push(link.path) })
+		}
+		if runtime.GOOS == "android" {
+			a.mobileExtras(nil)
 		}
 	})
 }
@@ -382,12 +364,13 @@ func listPage[T any](a *app, fetch func(context.Context, *apiClient) ([]T, error
 		data := result.Get()
 		switch {
 		case data == nil:
-			ui.Text("正在加载…").Style(mutedStyle)
+			ui.Row().Style(rowStyle, s.Justify(s.Center), s.Padding(20)).Children(func() { ui.Text("正在加载…").Style(mutedStyle) })
 		case data.err != nil:
 			ui.Text(humanError(data.err)).Style(dangerStyle)
 			ui.Button("重试").Style(touchStyle).OnClick(retry)
 		case len(data.items) == 0:
-			ui.Text("暂无内容").Style(mutedStyle)
+			ui.Text("暂无内容").Style(mutedStyle, s.Padding(20), s.AlignSelf(s.Center))
+			ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Center)).OnClick(retry)
 		default:
 			render(data.items)
 		}
@@ -403,6 +386,10 @@ func (a *app) recommendationCard(item recommendation) {
 	if item.Rate != "" {
 		meta = strings.TrimSpace(meta + "  ★ " + item.Rate)
 	}
+	if a.mobileConfig != nil {
+		a.discoveryCard(item.Title, meta, item.Poster)
+		return
+	}
 	posterCard(item.Title, meta, item.Poster, func() {
 		a.query.Set(item.Title)
 		a.router.Push("/search")
@@ -410,8 +397,34 @@ func (a *app) recommendationCard(item recommendation) {
 	})
 }
 
-func (a *app) browseCatalog(category browseCategory) {
+func (a *app) browseCatalog(category browseCategory, scroll *ui.ScrollState) {
 	ui.Text(category.label).Style(titleStyle)
+	if runtime.GOOS == "android" {
+		tabs := []string{"最近热门", "全部"}
+		if category.kind == "anime" {
+			tabs = []string{"每日放送", "番剧", "动画电影"}
+		}
+		tab := ui.NewSignal(tabs[0])
+		ui.Row().Style(rowStyle).Children(func() {
+			for _, label := range tabs {
+				ui.Button(label).Style(touchStyle).Disabled(func() bool { return tab.Get() == label }).OnClick(func() { tab.Set(label) })
+			}
+		})
+		ui.Dynamic(func() {
+			switch tab.Get() {
+			case "动画电影":
+				a.discover("animeMovie", scroll)
+			case "全部", "番剧":
+				a.discover(category.kind, scroll)
+			default:
+				a.browseBoard(category, scroll)
+			}
+		})
+		return
+	}
+	a.browseBoard(category, scroll)
+}
+func (a *app) browseBoard(category browseCategory, scroll *ui.ScrollState) {
 	mode, region := ui.NewSignal(category.heading), ui.NewSignal("全部")
 	labels := []string{"全部"}
 	regions := []string{category.kind}
@@ -436,6 +449,13 @@ func (a *app) browseCatalog(category browseCategory) {
 		kind, board := "tv", category.kind
 		if category.kind == "movie" {
 			kind, board = "movie", strings.TrimSuffix(mode.Get(), "电影")
+		}
+		if scroll != nil {
+			scrollFeed(a, scroll, func(ctx context.Context, c *apiClient, page int) ([]recommendation, bool, error) {
+				items, err := c.doubanRecommendations(ctx, kind, board, selection, (page-1)*recommendationPageSize)
+				return items, len(items) == recommendationPageSize, err
+			}, a.recommendationCard)
+			return
 		}
 		page, reload := ui.NewSignal(0), ui.NewSignal(0)
 		ui.Dynamic(func() {
@@ -481,7 +501,8 @@ func (a *app) animeCatalog() {
 	})
 }
 
-func (a *app) libraryPage(favorite bool) {
+func (a *app) libraryPage(favorite bool) { a.scopedLibrary(favorite, false) }
+func (a *app) scopedLibrary(favorite, special bool) {
 	path, title := playRecordsPath, "观看历史"
 	if favorite {
 		path, title = "/api/favorites", "我的收藏"
@@ -491,44 +512,67 @@ func (a *app) libraryPage(favorite bool) {
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		a.contentTitle(title)
+		filter := ui.NewSignal("")
+		if runtime.GOOS == "android" {
+			ui.TextInput(filter).Placeholder("搜索片名或来源").Label("筛选"+title).Style(s.Width(s.Fill), s.MinHeight(44))
+		}
 		ui.Button("刷新").Style(touchStyle, s.AlignSelf(s.Start)).Disabled(mutating).OnClick(func() { reload.Set(reload.Get() + 1) })
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Dynamic(func() {
 					reload.Get()
+					includeLive := runtime.GOOS == "android" && favorite && a.mobileConfig.Get().CanWatchLive
 					if !favorite {
 						a.historyRevision.Get()
 					}
 					listPage(a, func(ctx context.Context, client *apiClient) ([]libraryEntry, error) {
-						return readLibrary(ctx, client, path)
+						return readScopedLibrary(ctx, client, path, includeLive && !special, special)
 					}, func() { reload.Set(reload.Get() + 1) }, func(entries []libraryEntry) {
-						keys := make([]string, 0, len(entries))
-						for _, entry := range entries {
-							keys = append(keys, entry.Source+"+"+entry.ID)
-						}
-						a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", keys, path, reload, mutating)
-						for _, entry := range entries {
-							ui.Column().Style(sectionStyle).Children(func() {
-								meta := entry.SourceName
-								if !favorite {
-									meta = entry.watchLabel()
-									if entry.SourceName != "" {
-										meta = entry.SourceName + " · " + meta
+						ui.Dynamic(func() {
+							q := strings.ToLower(strings.TrimSpace(filter.Get()))
+							entries := slices.DeleteFunc(slices.Clone(entries), func(e libraryEntry) bool { return !strings.Contains(strings.ToLower(e.Title+" "+e.SourceName), q) })
+							if len(entries) == 0 {
+								ui.Text("没有匹配的内容").Style(mutedStyle)
+								return
+							}
+							var controls func(libraryEntry)
+							if a.mobileConfig != nil {
+								controls = a.libraryManagement(entries, path, title, reload, mutating, q == "")
+							} else {
+								a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", visibleSelection(entries, nil), path, reload, mutating)
+							}
+							for _, entry := range entries {
+								ui.Column().Style(sectionStyle).Children(func() {
+									meta := entry.SourceName
+									if entry.Origin == "live" {
+										meta = "直播 · " + meta
 									}
-								}
-								a.mediaRow(entry.Title, meta, entry.Cover, func() {
-									if favorite {
-										a.openDetail(entry.Source, entry.ID)
+									if !favorite {
+										meta = entry.watchLabel()
+										if entry.SourceName != "" {
+											meta = entry.SourceName + " · " + meta
+										}
+									}
+									a.mediaRow(entry.Title, meta, entry.Cover, func() {
+										if entry.Origin == "live" {
+											a.router.Push("/live/channels?" + url.Values{"source": {strings.TrimPrefix(entry.Source, "live_")}, "channel": {strings.TrimPrefix(entry.ID, "live_")}}.Encode())
+										} else if favorite {
+											a.openDetail(entry.Source, entry.ID)
+										} else {
+											a.openHistoryEntry(entry)
+										}
+									})
+									if !favorite && entry.TotalTime > 0 {
+										ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
+									}
+									if controls != nil {
+										controls(entry)
 									} else {
-										a.openHistoryEntry(entry)
+										a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
 									}
 								})
-								if !favorite && entry.TotalTime > 0 {
-									ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
-								}
-								a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
-							})
-						}
+							}
+						})
 					})
 				})
 			})
@@ -536,7 +580,10 @@ func (a *app) libraryPage(favorite bool) {
 	})
 }
 
-func (a *app) removeLibraryEntries(label, message string, keys []string, path string, reload *ui.Signal[int], busy *ui.Signal[bool]) {
+func (a *app) removeLibraryEntries(label, message string, keys []string, path string, reload *ui.Signal[int], busy *ui.Signal[bool], done ...func()) {
+	if len(keys) == 0 {
+		return
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	ui.OnCleanup(stop)
 	problem := ui.NewSignal("")
@@ -573,13 +620,16 @@ func (a *app) removeLibraryEntries(label, message string, keys []string, path st
 					if a.api != client {
 						return
 					}
+					busy.Set(false)
 					if history && err == nil {
-						a.historyRevision.Set(a.historyRevision.Get() + 1)
+						a.historyRevision.Set(a.historyRevision.Peek() + 1)
 					}
 					if ctx.Err() != nil {
 						return
 					}
-					busy.Set(false)
+					if err == nil && len(done) > 0 {
+						done[0]()
+					}
 					if err == nil {
 						if !history {
 							reload.Set(reload.Get() + 1)
@@ -673,13 +723,9 @@ func (a *app) livePage(source string) {
 			})
 			a.playVideo(channel.URL, true, channel.Name)
 			stop := func() { selected.Set(liveItem{}) }
-			if runtime.GOOS == "android" {
-				ui.Shortcut(0, ui.KeyBack, stop)
-			} else {
-				ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
-					ui.Button("返回频道列表").Style(touchStyle).OnClick(stop)
-				})
-			}
+			ui.Show(func() bool { return !a.fullscreen.Get() }, func() {
+				ui.Button("返回频道列表").Style(touchStyle).OnClick(stop)
+			})
 		})
 		ui.Show(func() bool { return selected.Get().URL == "" }, func() {
 			if source != "" {

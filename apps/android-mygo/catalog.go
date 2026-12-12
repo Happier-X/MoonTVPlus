@@ -167,6 +167,18 @@ func (entry libraryEntry) watchLabel() string {
 }
 
 func readLibrary(ctx context.Context, client *apiClient, path string) ([]libraryEntry, error) {
+	return readAccountLibrary(ctx, client, path, false)
+}
+func readAccountLibrary(ctx context.Context, client *apiClient, path string, live bool) ([]libraryEntry, error) {
+	return readScopedLibrary(ctx, client, path, live, false)
+}
+func readScopedLibrary(ctx context.Context, client *apiClient, path string, live, special bool) ([]libraryEntry, error) {
+	if err := client.scope.load(ctx, client); err != nil {
+		return nil, err
+	}
+	if special && !client.scope.enabled() {
+		return nil, errSpecialDisabled
+	}
 	if path == playRecordsPath {
 		if err := client.waitHistoryMutations(ctx); err != nil {
 			return nil, err
@@ -179,7 +191,7 @@ func readLibrary(ctx context.Context, client *apiClient, path string) ([]library
 	entries := make([]libraryEntry, 0, len(records))
 	for key, entry := range records {
 		source, id, ok := strings.Cut(key, "+")
-		if ok && source != "" && id != "" && entry != nil && entry.Origin != "live" {
+		if ok && source != "" && id != "" && entry != nil && client.scope.special(source) == special && (entry.Origin != "live" || live && path == "/api/favorites" && validChannelKey(source, id)) {
 			entry.Source, entry.ID = source, id
 			entries = append(entries, *entry)
 		}
@@ -220,6 +232,12 @@ func (c *apiClient) setFavorite(ctx context.Context, detail *searchResult, remov
 			"vod_remarks": detail.Remarks,
 		},
 	}
+	if detail.live {
+		f := body["favorite"].(map[string]any)
+		f["origin"] = "live"
+		f["total_episodes"] = 1
+		f["search_title"] = ""
+	}
 	_, err := c.do(ctx, http.MethodPost, "/api/favorites", body)
 	return err
 }
@@ -250,10 +268,14 @@ func (c *apiClient) vodURL(detail *searchResult, index int) string {
 }
 
 type liveItem struct {
-	Key   string `json:"key"`
-	Name  string `json:"name"`
-	Group string `json:"group"`
-	URL   string `json:"url"`
+	Logo      string `json:"logo"`
+	ProxyMode string `json:"proxyMode"`
+	ID        string `json:"id"`
+	TVGID     string `json:"tvgId"`
+	Key       string `json:"key"`
+	Name      string `json:"name"`
+	Group     string `json:"group"`
+	URL       string `json:"url"`
 }
 
 func (c *apiClient) liveItems(ctx context.Context, source string) ([]liveItem, error) {

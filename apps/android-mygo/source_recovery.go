@@ -170,7 +170,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		cancelWork = cancel
 		title := identity.Title
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			items, err := client.search(ctx, title)
+			items, err := client.searchScoped(ctx, title, client.scope.special(original.Source))
 			return func() {
 				if !valid(generation) {
 					return
@@ -200,9 +200,17 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		view.Set(androidPlayAttempt{message: message})
 		ctx, cancel := context.WithCancel(page)
 		cancelWork = cancel
+		loadSkip := a.mobileConfig != nil && a.mobileConfig.Peek().StorageType != "" && a.mobileConfig.Peek().StorageType != "localstorage"
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
 			fresh, stopFresh := context.WithTimeout(ctx, androidSourceTimeout)
 			detail, err := client.detail(fresh, item.Source, item.ID, true)
+			if err == nil && item.Source != "directplay" {
+				err = client.resolveScript(fresh, &detail, index)
+				detail.short = original.short
+				if err == nil && !detail.short && loadSkip {
+					detail.skip = client.videoSkip(fresh, item.Source, item.ID)
+				}
+			}
 			stopFresh()
 			// Older entries can lack route metadata. Cached details can identify
 			// the film even when a fresh episode request fails.
@@ -282,7 +290,7 @@ func (a *app) androidPlayPage(original searchResult, index int, position int64, 
 		ctx, cancel := context.WithTimeout(page, androidSourceTimeout)
 		title := identity.Title
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			items, err := client.search(ctx, title)
+			items, err := client.searchScoped(ctx, title, client.scope.special(original.Source))
 			return func() {
 				manualSearching.Set(false)
 				if err != nil {

@@ -1,6 +1,13 @@
 package dev.mygo
 
 import android.content.pm.ActivityInfo
+import android.content.Intent
+import android.provider.Settings
+import android.net.Uri
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import java.util.UUID
 import android.view.WindowInsets
 import androidx.activity.ComponentActivity
 import androidx.core.view.ViewCompat
@@ -10,6 +17,7 @@ import org.json.JSONObject
 import java.util.Calendar
 
 class MoonAndroidPlugin : MyGoPlugin {
+    private val rooms = MoonRoomHost()
     private var previousOrientation: Int? = null
 
     private fun navigateUp(reply: PluginReply) {
@@ -50,16 +58,128 @@ class MoonAndroidPlugin : MyGoPlugin {
         }
     }
 
+    private fun pickSubtitle(reply: PluginReply) {
+        val activity = PluginHost.activity as? ComponentActivity
+            ?: return reply.failure(PluginFailure("NoActivity", "No activity"))
+        val key = "moon-subtitle-" + UUID.randomUUID().toString()
+        lateinit var launcher: androidx.activity.result.ActivityResultLauncher<Array<String>>
+        val observer = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                launcher.unregister()
+                reply.failure(PluginFailure("Cancelled", "Activity destroyed"))
+            }
+        }
+        fun cleanup() {
+            activity.lifecycle.removeObserver(observer)
+            launcher.unregister()
+        }
+        launcher = activity.activityResultRegistry.register(key, ActivityResultContracts.OpenDocument()) { uri ->
+            cleanup()
+            if (uri == null || uri.scheme != "content") {
+                reply.success("")
+                return@register
+            }
+            Thread {
+                val result = runCatching {
+                    val limit = 2 * 1024 * 1024
+                    requireNotNull(activity.contentResolver.openInputStream(uri)).use { input ->
+                        val data = ByteArray(limit + 1)
+                        var size = 0
+                        while (size <= limit) {
+                            val n = input.read(data, size, data.size - size)
+                            if (n <= 0) break
+                            size += n
+                        }
+                        require(size <= limit)
+                        String(data, 0, size, Charsets.UTF_8)
+                    }
+                }
+                activity.runOnUiThread {
+                    result.fold({ reply.success(it) }, { reply.failure(PluginFailure("Read", "Unreadable subtitle")) })
+                }
+            }.start()
+        }
+        activity.lifecycle.addObserver(observer)
+        runCatching { launcher.launch(arrayOf("*/*")) }.onFailure {
+            cleanup()
+            reply.failure(PluginFailure("Unavailable", "No document picker"))
+        }
+    }
+
+    private fun launchAction(method: String, args: JSONObject, reply: PluginReply) {
+        val activity = PluginHost.activity as? ComponentActivity
+            ?: return reply.failure(PluginFailure("NoActivity", "No activity"))
+        val intent = when (method) {
+            "siteLogin" -> {
+                val base = Uri.parse(args.optString("base"))
+                if (base.scheme != "https" || base.host.isNullOrEmpty() || base.userInfo != null ||
+                    !base.path.isNullOrEmpty() || base.query != null || base.fragment != null) {
+                    return reply.failure(PluginFailure("Invalid", "Invalid login origin"))
+                }
+                val path = args.optString("path")
+                if (path !in setOf("register", "login", "qr-login")) {
+                    return reply.failure(PluginFailure("Invalid", "Invalid login path"))
+                }
+                val target = base.buildUpon().appendPath(path)
+                if (path == "qr-login") {
+                    val token = args.optString("token")
+                    if (token.isBlank()) return reply.failure(PluginFailure("Invalid", "Missing session"))
+                    target.appendQueryParameter("token", token)
+                }
+                Intent(Intent.ACTION_VIEW, target.build()).addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            "openLive" -> {
+                val url = Uri.parse(args.optString("url"))
+                if (url.scheme != "https" || url.host.isNullOrEmpty() || url.userInfo != null) {
+                    return reply.failure(PluginFailure("Invalid", "Invalid media URL"))
+                }
+                val mime = if (args.optBoolean("flv")) "video/x-flv" else "application/x-mpegURL"
+                val target = Intent(Intent.ACTION_VIEW).setDataAndType(url, mime)
+                Intent.createChooser(target, "选择直播播放器")
+            }
+            "castSettings" -> Intent(Settings.ACTION_CAST_SETTINGS)
+            "telegram", "telegramBind" -> {
+                val bot = args.optString("bot")
+                val token = args.optString("token")
+                if (!bot.matches(Regex("[A-Za-z0-9_]{1,64}")) || token.isBlank()) {
+                    return reply.failure(PluginFailure("Invalid", "Invalid Telegram link"))
+                }
+                val link = Uri.Builder().scheme("https").authority("t.me").appendPath(bot)
+                    .appendQueryParameter("start", (if (method == "telegramBind") "bind_" else "login_") + token).build()
+                Intent(Intent.ACTION_VIEW, link)
+            }
+            else -> return reply.failure(PluginFailure("Unknown", "Unknown action"))
+        }
+        runCatching { activity.startActivity(intent) }
+            .onSuccess { reply.success(null) }
+            .onFailure { reply.failure(PluginFailure("Unavailable", "No handler")) }
+    }
+
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         when (method) {
             "releaseUpdateDevice", "releaseUpdateValidate", "releaseUpdateInstall" -> {
                 callMoonUpdate(method, args, reply)
                 return
             }
+            "roomMedia" -> {
+                rooms.call(args)
+                reply.success(null)
+                return
+            }
+            "audioTracks" -> {
+                val activity = PluginHost.activity as? ComponentActivity
+                    ?: return reply.failure(PluginFailure("NoActivity", "No activity"))
+                runCatching { MoonMediaTracks.audioTracks(activity.window.decorView, args) }
+                    .onSuccess { reply.success(it) }
+                    .onFailure { reply.failure(PluginFailure("NoTracks", "No active audio tracks")) }
+                return
+            }
             "calendarWeekday" -> {
                 reply.success(Calendar.getInstance().get(Calendar.DAY_OF_WEEK) - Calendar.SUNDAY)
                 return
             }
+            "pickSubtitle" -> return pickSubtitle(reply)
+            "castSettings", "telegram", "telegramBind", "openLive", "siteLogin" -> return launchAction(method, args, reply)
             "navigateUp" -> return navigateUp(reply)
             "fullscreen" -> setFullscreen(args.optBoolean("enabled"))
             else -> return reply.failure(PluginFailure("NoMethod", method))

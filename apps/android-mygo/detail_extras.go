@@ -13,22 +13,26 @@ import (
 func (a *app) detailExtras(detail *searchResult) {
 	if detail.DoubanID > 0 {
 		id := strconv.FormatInt(detail.DoubanID, 10)
-		a.optionalDetail("豆瓣短评", func(ctx context.Context, client *apiClient) ([]string, error) {
-			config, err := requestJSON[struct{ EnableComments bool }](ctx, client, "/api/server-config")
-			if err != nil || !config.EnableComments {
-				return nil, err
-			}
-			result, err := requestJSON[struct {
-				Comments []struct{ UserName, Content string }
-			}](ctx, client, "/api/douban-comments?id="+id+"&start=0&limit=8")
-			var lines []string
-			for _, item := range result.Comments {
-				if content := plainDescription(item.Content); content != "" {
-					lines = append(lines, strings.TrimSpace(item.UserName+"  "+content))
+		if a.mobileConfig != nil {
+			a.doubanInfo(id)
+		} else {
+			a.optionalDetail("豆瓣短评", func(ctx context.Context, client *apiClient) ([]string, error) {
+				config, err := requestJSON[struct{ EnableComments bool }](ctx, client, "/api/server-config")
+				if err != nil || !config.EnableComments {
+					return nil, err
 				}
-			}
-			return lines, err
-		}, nil)
+				result, err := requestJSON[struct {
+					Comments []struct{ UserName, Content string }
+				}](ctx, client, "/api/douban-comments?id="+id+"&start=0&limit=8")
+				var lines []string
+				for _, item := range result.Comments {
+					if content := plainDescription(item.Content); content != "" {
+						lines = append(lines, strings.TrimSpace(item.UserName+"  "+content))
+					}
+				}
+				return lines, err
+			}, nil)
+		}
 		a.optionalDetail("相关推荐", func(ctx context.Context, client *apiClient) ([]string, error) {
 			result, err := requestJSON[struct{ Recommendations []struct{ Title string } }](ctx, client, "/api/douban-recommendations?id="+id)
 			var titles []string
@@ -43,6 +47,10 @@ func (a *app) detailExtras(detail *searchResult) {
 			a.router.Push("/search")
 			a.searchNow()
 		})
+	}
+	if a.mobileConfig != nil {
+		a.tmdbSheet(detail, func(i int) { a.openPlayback(*detail, i, 0) })
+		return
 	}
 	a.optionalDetail("TMDB 补充资料", func(ctx context.Context, client *apiClient) ([]string, error) {
 		return client.tmdbDetail(ctx, detail)

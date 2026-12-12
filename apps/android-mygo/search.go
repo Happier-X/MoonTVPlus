@@ -46,7 +46,7 @@ func (c *apiClient) streamSearch(ctx context.Context, query string, onSource fun
 	if response.StatusCode != http.StatusOK {
 		return &apiError{Status: response.StatusCode, Message: http.StatusText(response.StatusCode)}
 	}
-	return readSearchStream(response.Body, onSource)
+	return readSearchStream(response.Body, func(items []searchResult) { onSource(c.scope.filter(items, false)) })
 }
 
 func readSearchStream(body io.Reader, onSource func([]searchResult)) error {
@@ -164,11 +164,31 @@ func (a *app) searchHints(onEdit *func()) {
 		}
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			for _, word := range words[:min(len(words), 5)] {
-				ui.Button(word).Style(touchStyle).OnClick(func() {
-					cancelPrevious()
-					suggestions.Set(nil)
-					a.query.Set(word)
-					a.searchNow()
+				if strings.TrimSpace(word) == "" {
+					continue
+				}
+				ui.Row().Style(s.Align(s.Center)).Children(func() {
+					ui.Button(word).Style(touchStyle).OnClick(func() {
+						cancelPrevious()
+						suggestions.Set(nil)
+						a.query.Set(word)
+						a.searchNow()
+					})
+					if empty && a.mobileConfig != nil {
+						ui.Button("×").Label("删除历史 " + word).Style(s.MinHeight(44)).OnClick(func() {
+							ctx, cancel := context.WithTimeout(pageCtx, 15*time.Second)
+							a.runRequest(ctx, cancel, func(ctx context.Context, c *apiClient) func() {
+								_, err := c.do(ctx, "DELETE", "/api/searchhistory?keyword="+url.QueryEscape(word), nil)
+								return func() {
+									if err != nil {
+										a.notice.Set(humanError(err))
+										return
+									}
+									history.Set(slices.DeleteFunc(slices.Clone(history.Peek()), func(v string) bool { return v == word }))
+								}
+							})
+						})
+					}
 				})
 			}
 		})
@@ -241,7 +261,16 @@ func (a *app) searchResultsView() {
 			}
 			if len(matches) > 0 {
 				ui.Text(fmt.Sprintf("%d 条结果 / 筛选前 %d 条", len(matches), len(items))).Style(mutedStyle)
-				mediaGrid(matches, a.resultCard)
+				if a.mobileConfig != nil && a.aggregateSearch.Get() {
+					all := filterSearchResults(items, a.submittedQuery.Get(), source.Get(), year.Get(), kind.Get(), order.Get(), a.exactSearch.Get(), false)
+					a.mobileResults(matches, all)
+				} else {
+					if a.mobileConfig != nil {
+						mobileGrid(matches, 8, a.resultCard)
+					} else {
+						mediaGrid(matches, a.resultCard)
+					}
+				}
 			}
 		})
 	})
@@ -322,4 +351,27 @@ func filterSearchResults(items []searchResult, query, source, year, kind, order 
 		})
 	}
 	return visible
+}
+func (a *app) mobileSearchField(edit func()) {
+	ui.Row().Style(rowStyle, s.Height(48), s.Radius(24), s.Padding(0, 4), s.Gap(0), s.Background(s.Palette.Surface)).Children(func() {
+		headerButton("提交搜索", searchGlyph, s.Palette.Accent, func() {
+			if !a.busy.Peek() {
+				a.searchNow()
+			}
+		})
+		ui.TextInput(a.query).Autocorrect(false).Placeholder("搜索电影、电视剧…").OnSubmit(a.searchNow).OnChange(edit).Label("关键词").Style(equalCellStyle, s.Height(44), s.FontSize(14), s.BorderWidth(0), s.Radius(22), s.Background(s.Palette.Surface))
+		ui.Show(func() bool { return a.query.Get() != "" }, func() {
+			headerButton("清除", videoClose, s.Palette.TextMuted, func() {
+				if a.busy.Peek() {
+					return
+				}
+				a.query.Set("")
+				a.submittedQuery.Set("")
+				a.results.Set(nil)
+				a.searched.Set(false)
+				a.notice.Set("")
+				edit()
+			})
+		})
+	})
 }

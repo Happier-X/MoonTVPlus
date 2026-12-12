@@ -2,8 +2,29 @@
   "mobile": {
     "id": "moonandroid",
     "android": {
-      "sources": ["MoonAndroidPlugin.kt", "MoonUpdate.kt"],
-      "class": "MoonAndroidPlugin"
+      "sources": [
+        "MoonAndroidPlugin.kt",
+        "MoonUpdate.kt",
+        "MoonMediaTracks.java",
+        "MoonRoom.kt",
+        "MoonPeer.kt",
+        "MoonVoice.kt",
+        "MoonProjection.kt"
+      ],
+      "class": "MoonAndroidPlugin",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"
+      ],
+      "dependencies": [
+        "io.getstream:stream-webrtc-android:1.3.10"
+      ],
+      "application": [
+        "<service android:name=\"dev.mygo.MoonProjection\" android:exported=\"false\" android:foregroundServiceType=\"mediaProjection\" />"
+      ]
     }
   }
 }

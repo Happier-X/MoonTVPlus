@@ -23,12 +23,15 @@ var (
 	mutedStyle   = s.TextColor(s.Palette.TextMuted)
 	dangerStyle  = s.TextColor(s.Palette.Danger)
 	rowStyle     = s.Of(s.Width(s.Fill), s.Gap(10), s.Align(s.Center))
-	touchStyle   = s.Of(s.MinHeight(48), s.Radius(24))
+	touchStyle   = s.Of(s.MinHeight(44), s.Radius(12))
 	brandStyle   = s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.TextColor(s.Hex("#27ae60")))
 	primaryStyle = s.Of(touchStyle, s.Radius(8), s.Width(s.Fill), s.Background(s.Hex("#15803d")), s.TextColor(s.Hex("#ffffff")))
 )
 
 type app struct {
+	chats          map[string][]chatLine
+	chatKeys       []string
+	cards          cardActions
 	win            *mygo.Window
 	fullscreen     *ui.Signal[bool]
 	exitFullscreen func()
@@ -38,6 +41,9 @@ type app struct {
 	api            *apiClient
 	update         releaseUpdateUI
 	screen         screenAwake
+	mobileConfig   *ui.Signal[androidHomeConfig]
+	categories     *ui.Signal[[]customCategory]
+	specialCount   *ui.Signal[int]
 
 	confirmedPlain   string
 	siteURL          *ui.Signal[string]
@@ -195,6 +201,43 @@ func (a *app) fullscreenBackShortcut(platform string) {
 
 func (a *app) signedInRoutes() {
 	if runtime.GOOS == "android" {
+		a.chats = make(map[string][]chatLine)
+		ui.OnCleanup(func() { a.chats = nil; a.chatKeys = nil })
+		a.mobileConfig = ui.NewSignal(androidHomeConfig{})
+		a.categories = ui.NewSignalFunc([]customCategory(nil), nil)
+		a.specialCount = ui.NewSignal(0)
+		scope := &sourceScope{}
+		prefs := a.store.loadSettings()
+		if prefs.SpecialSite == a.api.base {
+			scope.until.Store(prefs.SpecialUntil)
+		}
+		a.api.scope = scope
+		a.load(func(ctx context.Context, c *apiClient) func() {
+			err := scope.load(ctx, c)
+			return func() {
+				if err != nil {
+					if errors.Is(err, errSiteWarning) {
+						a.notice.Set(errSiteWarning.Error())
+						a.signedIn.Set(false)
+						return
+					}
+					a.specialCount.Set(-1)
+					return
+				}
+				a.categories.Set(scope.categories)
+				a.specialCount.Set(len(*scope.keys.Load()))
+			}
+		})
+		a.siteAnnouncement()
+		a.cardActions()
+		a.load(func(ctx context.Context, client *apiClient) func() {
+			cfg, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
+			return func() {
+				if err == nil {
+					a.mobileConfig.Set(cfg)
+				}
+			}
+		})
 		ui.OnCleanup(func() { a.setVideoFullscreen(false) })
 	}
 	a.router.View(func(r *ui.Route) {
@@ -202,8 +245,41 @@ func (a *app) signedInRoutes() {
 		case r.Match("/"):
 			r.Title("MoonTVPlus")
 			a.homePage()
+		case runtime.GOOS == "android" && r.Match("/under"):
+			a.subpage("特殊源", func() {
+				ui.Show(func() bool { return a.router.Path() == r.Path() && !a.api.scope.enabled() }, func() { ui.Text("特殊源已关闭") }, a.specialSearch)
+			})
+		case runtime.GOOS == "android" && (r.Match("/under/favorites") || r.Match("/under/history")):
+			favorite := r.Match("/under/favorites")
+			a.subpage("特殊源", func() {
+				if a.api.scope.enabled() {
+					a.scopedLibrary(favorite, true)
+				} else {
+					ui.Text("特殊源已关闭")
+				}
+			})
+		case runtime.GOOS == "android" && r.Match("/custom"):
+			a.customPage()
 		case r.Match("/browse/{kind}"):
 			a.browsePage(r.Param("kind"))
+		case runtime.GOOS == "android" && r.Match("/scan-login"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("扫码授权", a.scanLogin) })
+		case runtime.GOOS == "android" && r.Match("/notifications"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("通知中心", a.notificationPage) })
+		case runtime.GOOS == "android" && r.Match("/security"):
+			a.subpage("账号安全", func() { a.securityPage("") })
+		case runtime.GOOS == "android" && r.Match("/admin/site") && a.mobileConfig.Peek().canAdmin():
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("站点与用户组", a.adminSite) })
+		case runtime.GOOS == "android" && r.Match("/admin/users"):
+			a.subpage("用户管理", a.manageUsers)
+		case runtime.GOOS == "android" && r.Match("/admin/devices") && a.mobileConfig.Peek().canAdmin():
+			a.subpage("用户设备", func() { a.securityPage(r.Query("username")) })
+		case runtime.GOOS == "android" && r.Match("/phone-play/{key}"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("本机播放", func() { a.phoneDownloads(r.Param("key")) }) })
+		case runtime.GOOS == "android" && r.Match("/phone-downloads"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("本机下载", func() { a.phoneDownloads("") }) })
+		case runtime.GOOS == "android" && r.Match("/downloads"):
+			a.subpage("离线任务", a.downloadList)
 		case r.Match("/account"):
 			r.Title("我的")
 			a.subpage("我的", a.accountPage)
@@ -228,11 +304,19 @@ func (a *app) signedInRoutes() {
 			a.subpage("高级推荐", func() { a.siteCatalog("高级推荐", "/api/advanced-recommendation", false) })
 		case runtime.GOOS == "android" && r.Match("/source-search"):
 			a.subpage("源站寻片", func() { a.siteCatalog("源站寻片", sourceSearchEndpoint, false) })
+		case runtime.GOOS == "android" && r.Match("/short/{source}/{id}"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.resumeShort(r.Param("source"), r.Param("id")) })
 		case r.Match("/shorts"):
 			a.subpage("短剧", func() { a.siteCatalog("短剧", "/api/duanju", true) })
 		case r.Match("/direct"):
 			r.Title("直链播放")
 			a.subpage("直链播放", a.directPage)
+		case runtime.GOOS == "android" && r.Match("/watch-room"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("观影室", a.roomPage) })
+		case runtime.GOOS == "android" && r.Match("/web-live"):
+			a.mobileBrowseShell("网络直播", a.webLive)
+		case runtime.GOOS == "android" && r.Match("/web-live/watch"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("网络直播", func() { a.webStream(r.Query("platform"), r.Query("roomId")) }) })
 		case r.Match("/live"):
 			r.Title("电视直播")
 			if runtime.GOOS == "android" {
@@ -242,7 +326,13 @@ func (a *app) signedInRoutes() {
 			}
 		case r.Match("/live/channels"):
 			r.Title("频道")
-			a.subpage("频道列表", func() { a.livePage(r.Query("source")) })
+			a.subpage("频道列表", func() {
+				if runtime.GOOS == "android" {
+					a.androidPlaybackWhileVisible(r.Path(), func() { a.mobileTV(r.Query("source"), r.Query("channel")) })
+				} else {
+					a.livePage(r.Query("source"))
+				}
+			})
 		default:
 			ui.Text("页面不存在").Style(mutedStyle)
 		}
@@ -251,6 +341,14 @@ func (a *app) signedInRoutes() {
 
 // accountPage 是站点地址配置与登录页。
 func (a *app) accountPage() {
+	if runtime.GOOS == "android" {
+		ui.Show(func() bool { return !a.signedIn.Get() && a.notice.Get() == errSiteWarning.Error() }, a.siteWarning, a.accountForm)
+		return
+	}
+	a.accountForm()
+}
+
+func (a *app) accountForm() {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		form := ui.Column().Style(pageStyle)
 		if runtime.GOOS == "windows" {
@@ -267,6 +365,9 @@ func (a *app) accountPage() {
 				})
 				ui.Text("本地设置").Style(titleStyle)
 				ui.Column().Style(sectionStyle).Children(a.preferences)
+				if runtime.GOOS == "android" {
+					a.specialSettings()
+				}
 				ui.Column().Style(sectionStyle).Children(func() {
 					ui.Text("通用与首页设置").Style(titleStyle)
 					a.syncPreferences()
@@ -290,6 +391,9 @@ func (a *app) accountPage() {
 				ui.PrimaryButton("登录").Style(primaryStyle).Disabled(a.busy).OnClick(func() {
 					a.signIn()
 				})
+				if runtime.GOOS == "android" {
+					a.loginMethods()
+				}
 			})
 
 			if runtime.GOOS == "android" && previewLANHTTP != "1" {
@@ -308,28 +412,32 @@ func (a *app) searchPage() {
 	ui.Column().Style(pageStyle).Children(func() {
 		a.backButton()
 		a.contentTitle("搜索")
-		ui.Row().Style(rowStyle).Children(func() {
-			ui.TextInput(a.query).
-				Placeholder("搜索电影、电视剧…").
-				Autocorrect(false).
-				OnSubmit(func() {
+		if a.mobileConfig != nil {
+			a.mobileSearchField(func() { onEdit() })
+		} else {
+			ui.Row().Style(rowStyle).Children(func() {
+				ui.TextInput(a.query).
+					Placeholder("搜索电影、电视剧…").
+					Autocorrect(false).
+					OnSubmit(func() {
+						a.searchNow()
+					}).
+					OnChange(func() { onEdit() }).Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
+				ui.Show(func() bool { return a.query.Get() != "" }, func() {
+					ui.Button("清除").Style(touchStyle).Disabled(a.busy).OnClick(func() {
+						a.query.Set("")
+						a.submittedQuery.Set("")
+						a.results.Set(nil)
+						a.searched.Set(false)
+						a.notice.Set("")
+						onEdit()
+					})
+				})
+				ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
 					a.searchNow()
-				}).
-				OnChange(func() { onEdit() }).Label("搜索").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(48))
-			ui.Show(func() bool { return a.query.Get() != "" }, func() {
-				ui.Button("清除").Style(touchStyle).Disabled(a.busy).OnClick(func() {
-					a.query.Set("")
-					a.submittedQuery.Set("")
-					a.results.Set(nil)
-					a.searched.Set(false)
-					a.notice.Set("")
-					onEdit()
 				})
 			})
-			ui.PrimaryButton("搜索").Style(touchStyle).Disabled(a.busy).OnClick(func() {
-				a.searchNow()
-			})
-		})
+		}
 
 		a.searchHints(&onEdit)
 		a.noticeLine()
@@ -350,6 +458,11 @@ func (a *app) resultCard(item searchResult) {
 	}
 	if item.Remarks != "" {
 		meta = append(meta, item.Remarks)
+	}
+	if a.mobileConfig != nil {
+		open := func() { a.openDetail(item.Source, item.ID) }
+		homeCard(item.Title, strings.Join(meta, " · "), item.Poster, 2.0/3, open, a.holdCard(item, false, open))
+		return
 	}
 	posterCard(item.Title, strings.Join(meta, " · "), item.Poster, func() {
 		a.openDetail(item.Source, item.ID)
@@ -418,7 +531,7 @@ func (a *app) detailBody(detail *searchResult) {
 	ui.Dynamic(func() {
 		a.historyRevision.Get()
 		a.load(func(ctx context.Context, client *apiClient) func() {
-			entries, err := readLibrary(ctx, client, playRecordsPath)
+			entries, err := readScopedLibrary(ctx, client, playRecordsPath, false, client.scope.special(detail.Source))
 			return func() {
 				if err == nil {
 					for _, entry := range entries {
@@ -449,6 +562,7 @@ func (a *app) detailBody(detail *searchResult) {
 							a.openPlayback(*detail, max(0, record.Index-1), record.resumeSeconds())
 						})
 					}
+					a.aiButton(detail, 0)
 					a.favoriteButton(detail)
 				})
 				a.sourceChoices(detail, func(item searchResult) {
@@ -471,6 +585,10 @@ func (a *app) detailBody(detail *searchResult) {
 
 func (a *app) episodeGrid(detail *searchResult, current int, open func(int)) {
 	ui.Textf("选集 · %d 集", len(detail.Episodes)).Style(titleStyle)
+	if a.mobileConfig != nil && len(detail.Episodes) > 0 {
+		androidEpisodeChoices(detail, current, 0, len(detail.Episodes), open)
+		return
+	}
 	if len(detail.Episodes) == 0 {
 		ui.Text("暂无可播放剧集").Style(mutedStyle)
 		return
@@ -492,7 +610,7 @@ func (a *app) playPage(route *ui.Route) {
 	if runtime.GOOS == "android" {
 		ui.Column().Style(pageStyle, s.Of(s.Padding(0), s.Gap(0))).Children(func() {
 			a.androidPlaybackWhileVisible(route.Path(), func() {
-				a.androidPlayPage(searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year")},
+				a.androidPlayPage(searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year"), short: route.Query("short") == "1"},
 					index, position, route.Query("manualSource") == "1")
 			})
 		})
@@ -534,7 +652,12 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	if runtime.GOOS == "android" {
 		chrome.episode = androidWatchEpisode(detail, index)
 	}
-	prefs := a.store.loadSettings()
+	prefs := applyVideoSkip(a.store.loadSettings(), detail.skip)
+	if detail.short {
+		prefs.AutoNext = true
+		prefs.IntroSeconds = 0
+		prefs.OutroSeconds = 0
+	}
 	next := func() { a.router.Replace(playResultPath(*detail, index+1, 0)) }
 	advanced := false
 	page, closePage := context.WithCancel(context.Background())
@@ -551,7 +674,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		sourceStatus.Set("正在查找可换片源…")
 		ctx, cancel := context.WithTimeout(page, 15*time.Second)
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
-			items, err := client.search(ctx, detail.Title)
+			items, err := client.searchScoped(ctx, detail.Title, client.scope.special(detail.Source))
 			return func() {
 				searching.Set(false)
 				if err != nil {
@@ -610,6 +733,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	}
 	chooseSource := func(item searchResult) {
 		picking.Set(false)
+		item.short = detail.short
 		a.router.Replace(manualSourcePath(item, index, lastPosition))
 	}
 	if runtime.GOOS == "android" {
@@ -631,8 +755,49 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 		if index+1 < len(detail.Episodes) {
 			chrome.nextEpisode = func() { selectEpisode(index + 1) }
 		}
-		a.playVideoWithSettings(media, position, prefs, false, func() { openChoices(len(detail.Episodes) <= 1) }, chrome, save)
-		a.androidWatchDetails(detail, index, choice, sourceTab)
+		chrome.short = detail.short
+		if detail.short {
+			chrome.swipe = shortSwipe(index, len(detail.Episodes), selectEpisode)
+		}
+		chrome.commentStyle = ui.NewSignal(prefs.Comments.normalized())
+		chrome.subtitles = ui.NewSignalFunc([]subtitleCue(nil), nil)
+		chrome.comments = ui.NewSignalFunc([]timedComment(nil), nil)
+		selected := ui.NewSignal(media)
+		ui.Dynamic(func() {
+			url := selected.Get()
+			a.playVideoWithSettings(url, lastPosition, prefs, false, func() { openChoices(len(detail.Episodes) <= 1) }, chrome, save)
+		})
+		tools := func() {
+			if len(detail.qualities) > 0 {
+				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+					ui.Text("画质")
+					for _, q := range detail.qualities {
+						copyDetail := *detail
+						copyDetail.Episodes = []string{q.URL}
+						target := client.vodURL(&copyDetail, 0)
+						if platformMediaURLProblem(target, client.base) == "" {
+							ui.Button(q.Name).Style(touchStyle).Disabled(func() bool { return selected.Get() == target }).OnClick(func() { selected.Set(target) })
+						}
+					}
+				})
+			}
+			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+				a.commentButton(detail, index, chrome.comments)
+				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
+				a.phoneDownloadButton(*detail, index, false)
+				a.phoneDownloadButton(*detail, index, true)
+				a.projectionTools(chrome.subtitles)
+				a.audioButton()
+				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
+					a.skipPanel(detail, prefs)
+				}
+			})
+		}
+		if detail.short {
+			a.shortControls(detail, index, choice, openChoices, tools)
+		} else {
+			a.androidWatchDetails(detail, index, choice, sourceTab, tools)
+		}
 		a.androidWatchPicker(detail, index, picking, pickerTab, choice)
 		return
 	}
@@ -719,6 +884,9 @@ func (a *app) saveProgress(client *apiClient, detail *searchResult, index int, c
 		SearchTitle:   detail.Title,
 	}
 
+	if detail.short {
+		record.IsShort = true
+	}
 	source, id := detail.Source, detail.ID
 	write := client.queueHistoryMutation(func() error {
 		if client.currentToken() == "" {
@@ -781,27 +949,30 @@ func (a *app) signIn() {
 				a.notice.Set(humanError(loginErr))
 				return
 			}
-			if !result.OK || result.Token == "" {
-				a.notice.Set("站点没有返回客户端会话")
-				return
-			}
-			if result.Auth.Username != "" {
-				username = result.Auth.Username
-				a.username.Set(username)
-			}
-			if err := a.saveAccountSettings(base, username, a.query.Get()); err != nil {
-				log.Printf("保存站点设置失败：%v", err)
-			} else if err := a.store.saveToken(result.Token); err != nil {
-				// 存不下来不拦本次会话：token 仍在内存里，下次启动需要重新登录。
-				log.Printf("保存登录会话失败（本次会话仍可用）：%v", err)
-			}
-			a.api = newAPIClient(base, result.Token)
-			a.bindSession(a.api)
-			a.password.Set("")
-			a.signedIn.Set(true)
-			a.notice.Set("")
+			a.finishLogin(base, username, result)
 		})
 	}()
+}
+func (a *app) finishLogin(base, username string, result loginResult) {
+	if !result.OK || result.Token == "" {
+		a.notice.Set("站点没有返回客户端会话")
+		return
+	}
+	if result.Auth.Username != "" {
+		username = result.Auth.Username
+		a.username.Set(username)
+	}
+	if err := a.saveAccountSettings(base, username, a.query.Get()); err != nil {
+		log.Printf("保存站点设置失败：%v", err)
+	} else if err := a.store.saveToken(result.Token); err != nil {
+		// 存不下来不拦本次会话：token 仍在内存里，下次启动需要重新登录。
+		log.Printf("保存登录会话失败（本次会话仍可用）：%v", err)
+	}
+	a.api = newAPIClient(base, result.Token)
+	a.bindSession(a.api)
+	a.password.Set("")
+	a.signedIn.Set(true)
+	a.notice.Set("")
 }
 
 func (a *app) signOut() {
@@ -899,6 +1070,8 @@ func humanError(err error) string {
 		return ""
 	}
 	switch {
+	case errors.Is(err, errSiteWarning):
+		return errSiteWarning.Error()
 	case errors.Is(err, context.DeadlineExceeded):
 		return "站点响应超时，请检查站点地址与网络"
 	case errors.Is(err, errSessionExpired):

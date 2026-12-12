@@ -9,6 +9,13 @@ import (
 )
 
 type androidPlayback struct {
+	commentStyle       *ui.Signal[commentOptions]
+	swipe              func(ui.Touch)
+	subtitles          *ui.Signal[[]subtitleCue]
+	publish            func(time.Duration, bool, float64)
+	follow             *ui.Signal[roomVideo]
+	short              bool
+	comments           *ui.Signal[[]timedComment]
 	title, episode     string
 	picking            *ui.Signal[bool]
 	recovery           *androidRecoveryHooks
@@ -140,10 +147,26 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			scrubbing.Set(false)
 		}
 	})
-	a.androidVideoFrame().Children(func() {
+	frame := a.androidVideoFrame()
+	if chrome.short {
+		frame.Style(s.Grow(1), s.MinHeight(0), s.MaxHeight(s.Fill), s.Shrink(1))
+	}
+	frame.Children(func() {
 		// The Android host composites the Go surface above this native texture.
 		// A clickable sibling adds a pointer cover to the native placement.
 		ui.WebView(view).Style(videoOverlay)
+		if chrome.subtitles != nil {
+			current := ui.NewMemo(func() string { return subtitleAt(chrome.subtitles.Get(), state.Get().Position.Milliseconds()) })
+			ui.Show(func() bool { return current.Get() != "" }, func() {
+				ui.Text(current.Get).Style(s.Position(s.Absolute), s.Bottom(28), s.Left(12), s.Right(12), s.Padding(3), s.FontSize(16), s.TextAlign(s.Center), s.TextColor(videoInk), s.Background(s.RGBA(0, 0, 0, .62)))
+			})
+		}
+		if chrome.comments != nil {
+			renderComments(state, chrome, rate)
+		}
+		if chrome.swipe != nil {
+			frame.OnTouch(chrome.swipe)
+		}
 		ui.ButtonBase().Style(videoOverlay).Label(func() string {
 			if visible.Get() {
 				return "隐藏播放控件"

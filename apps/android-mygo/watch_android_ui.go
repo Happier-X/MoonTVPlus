@@ -70,7 +70,7 @@ type androidWatchChoices struct {
 	chooseSource  func(searchResult)
 }
 
-func (a *app) androidWatchDetails(detail *searchResult, index int, choice androidWatchChoices, sourceTab *ui.Signal[bool]) {
+func (a *app) androidWatchDetails(detail *searchResult, index int, choice androidWatchChoices, sourceTab *ui.Signal[bool], tools func()) {
 	if detail.Source == "directplay" {
 		return
 	}
@@ -81,10 +81,14 @@ func (a *app) androidWatchDetails(detail *searchResult, index int, choice androi
 					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 						ui.Text(strings.Join(compactPlaybackMeta(androidWatchEpisode(detail, index), searchSource(*detail)), " · ")).
 							Style(s.Grow(1), s.MinWidth(0), s.FontWeight(s.Bold))
+						if index > 0 {
+							ui.Button("上一集").Style(touchStyle).OnClick(func() { choice.selectEpisode(index - 1) })
+						}
 						if index+1 < len(detail.Episodes) {
 							playbackIconButton("下一集", videoNext, s.Palette.Text, func() { choice.selectEpisode(index + 1) })
 						}
 					})
+					tools()
 					watchChoiceTabs(detail, sourceTab, choice)
 					height := 224
 					if len(detail.Episodes) <= 1 {
@@ -100,12 +104,17 @@ func (a *app) androidWatchDetails(detail *searchResult, index int, choice androi
 						ui.Text(strings.Join(meta, " · ")).Style(mutedStyle)
 					}
 					ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
+						a.aiButton(detail, index+1)
 						a.favoriteButton(detail)
 						ui.Button("详情").Style(touchStyle).OnClick(func() { a.openDetail(detail.Source, detail.ID) })
 					})
 					if desc := plainDescription(detail.Desc); desc != "" {
 						ui.Text("简介").Role(ui.RoleHeading).Level(3).Style(s.FontWeight(s.Bold))
 						ui.Text(desc).Style(mutedStyle)
+					}
+					a.tmdbSheet(detail, choice.selectEpisode)
+					if detail.DoubanID > 0 {
+						a.doubanInfo(fmt.Sprint(detail.DoubanID))
 					}
 				})
 			})
@@ -173,14 +182,21 @@ func watchChoiceBody(detail *searchResult, index int, sourceTab *ui.Signal[bool]
 
 func androidEpisodeChoices(detail *searchResult, current, start, end int, selectEpisode func(int)) {
 	for first := start; first < end; first += 3 {
-		ui.Row().Style(rowStyle, s.Gap(6)).Children(func() {
+		ui.Row().Style(rowStyle, s.Gap(4)).Children(func() {
 			for index := first; index < min(first+3, end); index++ {
-				label := episodeLabel(detail, index)
-				if index == current {
-					ui.PrimaryButton(label).Label("正在播放 "+label).Style(touchStyle, equalCellStyle).Disabled(true)
-				} else {
-					ui.Button(label).Style(touchStyle, equalCellStyle).OnClick(func() { selectEpisode(index) })
-				}
+				ui.Column().Style(equalCellStyle).Children(func() {
+					label := episodeLabel(detail, index)
+					if index == current {
+						ui.Box().Label("正在播放 "+label).Style(touchStyle, s.Width(s.Fill), s.Radius(12), s.Background(s.Hex("#15803d")), s.Align(s.Center), s.Justify(s.Center), s.Padding(0, 8)).Children(func() {
+							ui.Text(label).Style(s.TextColor(s.Hex("#ffffff")), s.SingleLine(true), s.FontWeight(s.Bold), s.FontSize(14))
+						})
+					} else {
+						ui.Button(label).Style(touchStyle, s.Width(s.Fill)).OnClick(func() { selectEpisode(index) })
+					}
+				})
+			}
+			for pad := end - first; pad < 3; pad++ {
+				ui.Box().Style(equalCellStyle)
 			}
 		})
 	}

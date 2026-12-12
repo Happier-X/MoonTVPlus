@@ -61,8 +61,7 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 	searchable := endpoint == sourceSearchEndpoint
 	draft, keyword := ui.NewSignal(""), ui.NewSignal("")
 	revision := ui.NewSignal(0)
-	session := &latestRequest{}
-	ui.OnCleanup(session.stop)
+	scroll := ui.NewScrollState()
 	submit := func() {
 		text := strings.TrimSpace(draft.Get())
 		if text == "" {
@@ -95,7 +94,7 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 				})
 			})
 		}
-		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
+		ui.ScrollView().TrackScroll(scroll).Style(scrollBodyStyle).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Dynamic(func() {
 					reload.Get()
@@ -133,24 +132,24 @@ func (a *app) siteCatalog(title, endpoint string, shortDrama bool) {
 					}
 					if searchable {
 						if word := keyword.Get(); word != "" {
-							a.sourceKeywordResults(endpoint, key, word, session, revision, leave)
+							a.sourceKeywordResults(endpoint, key, word, scroll, revision, leave)
 							return
 						}
-						a.catalogCategories(endpoint, key, shortDrama)
+						a.catalogCategories(endpoint, key, shortDrama, scroll)
 						return
 					}
 					if shortDrama {
-						a.catalogCategories(endpoint, key, shortDrama)
+						a.catalogCategories(endpoint, key, shortDrama, scroll)
 						return
 					}
-					a.catalogVideos(endpoint, key, "", false)
+					a.catalogVideos(endpoint, key, "", false, scroll)
 				})
 			})
 		})
 	})
 }
 
-func (a *app) catalogCategories(endpoint, source string, shortDrama bool) {
+func (a *app) catalogCategories(endpoint, source string, shortDrama bool, scroll *ui.ScrollState) {
 	reload := ui.NewSignal(0)
 	ui.Dynamic(func() {
 		reload.Get()
@@ -189,13 +188,31 @@ func (a *app) catalogCategories(endpoint, source string, shortDrama bool) {
 		})
 		ui.Dynamic(func() {
 			if category := selected.Get(); category != "" {
-				a.catalogVideos(endpoint, source, category, shortDrama)
+				a.catalogVideos(endpoint, source, category, shortDrama, scroll)
 			}
 		})
 	})
 }
 
-func (a *app) catalogVideos(endpoint, source, category string, shortDrama bool) {
+func (a *app) catalogVideos(endpoint, source, category string, shortDrama bool, scroll *ui.ScrollState) {
+	if a.mobileConfig != nil {
+		card := a.resultCard
+		if shortDrama {
+			card = a.shortCard
+		}
+		scrollFeed(a, scroll, func(ctx context.Context, c *apiClient, page int) ([]searchResult, bool, error) {
+			path := catalogVideoPath(endpoint, source, category, page, shortDrama)
+			if path == "" {
+				return nil, false, nil
+			}
+			out, err := requestJSON[catalogVideoPage](ctx, c, path)
+			if shortDrama {
+				out.Results = out.Data
+			}
+			return out.Results, page < out.PageCount, err
+		}, card)
+		return
+	}
 	page, reload := ui.NewSignal(1), ui.NewSignal(0)
 	ui.Dynamic(func() {
 		index := page.Get()
@@ -230,7 +247,11 @@ func (a *app) catalogVideos(endpoint, source, category string, shortDrama bool) 
 				if len(data.Results) == 0 {
 					ui.Text("暂无内容").Style(mutedStyle)
 				}
-				mediaGrid(data.Results, a.resultCard)
+				if shortDrama && a.mobileConfig != nil {
+					mediaGrid(data.Results, a.shortCard)
+				} else {
+					mediaGrid(data.Results, a.resultCard)
+				}
 				ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 					if index > 1 {
 						ui.Button("上一页").Style(touchStyle).OnClick(func() { page.Set(index - 1) })

@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -124,26 +125,22 @@ func (a *app) androidHomePreferences(status *ui.Signal[string]) {
 }
 
 type androidHomeConfig struct {
-	SiteName, TMDBImageBaseURL                  string
-	CanWatchLive, AdvancedRecommendationEnabled bool
-	EnableSourceSearch                          *bool
+	EnableComments                                                                                   bool
+	SiteName, TMDBImageBaseURL                                                                       string
+	CanWatchLive, AdvancedRecommendationEnabled                                                      bool
+	EnableSourceSearch                                                                               *bool
+	CanWatchWebLive, AIEnabled, AIEnableHomepageEntry, AIEnableVideoCardEntry, AIEnablePlayPageEntry bool
+	AnnouncementDisplayMode, Announcement, StorageType, ManageUsersRole                              string
+	EnableOfflineDownload, CanManageOfflineDownload                                                  bool
+	WatchRoom                                                                                        struct {
+		Enabled                       bool
+		ServerType, ExternalServerURL string
+	}
 }
 
 func (a *app) androidHomePage() {
-	config := ui.NewSignal(androidHomeConfig{})
+	config := a.mobileConfig
 	sourceSearch := ui.NewSignal(false)
-	tabWidth := func() int { width, _ := a.win.Size(); return max(56, width/5) }
-	navWidth := ui.NewSignal(tabWidth())
-	ui.OnCleanup(a.win.OnResize(func() { navWidth.Set(tabWidth()) }))
-	homeTabStyle := s.Of(s.Shrink(0), s.Dynamic(func() s.Attr { return s.Width(navWidth.Get()) }))
-	a.load(func(ctx context.Context, client *apiClient) func() {
-		out, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
-		return func() {
-			if err == nil {
-				config.Set(out)
-			}
-		}
-	})
 	a.load(func(ctx context.Context, client *apiClient) func() {
 		out, err := requestJSON[struct{ Sources []catalogOption }](ctx, client, sourceSearchEndpoint+"/sources")
 		return func() {
@@ -152,23 +149,19 @@ func (a *app) androidHomePage() {
 			}))
 		}
 	})
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-		ui.Row().Style(rowStyle, s.Padding(8, 12), s.Background(s.Palette.Surface), s.Shrink(0)).Children(func() {
-			ui.Button("搜索").Style(touchStyle).OnClick(func() { a.notice.Set(""); a.router.Push("/search") })
-			ui.Text(func() string { return firstNonempty(config.Get().SiteName, "MoonTVPlus") }).
-				Role(ui.RoleHeading).Level(1).Style(brandStyle, s.FontSize(20), s.SingleLine(true), s.TextAlign(s.Center), s.Grow(1), s.MinWidth(0))
-			ui.Button("我的").Style(touchStyle).OnClick(func() { a.router.Push("/account") })
-		})
+	a.mobileBrowseShell("首页", func() {
 		ui.ScrollView().Style(scrollBodyStyle).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(24)).Children(func() {
-				ui.Row().Style(rowStyle, s.Wrap(true), s.Justify(s.End)).Children(func() {
-					ui.Button("直链播放").Style(touchStyle).OnClick(func() { a.router.Push("/direct") })
+			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 8), s.Gap(24)).Children(func() {
+				ui.Row().Style(rowStyle, s.Wrap(true), s.Gap(8), s.Justify(s.End)).Children(func() {
+
+					ui.Button("直链播放").Style(homePill).OnClick(func() { a.router.Push("/direct") })
 					ui.Show(func() bool {
 						enabled := config.Get().EnableSourceSearch
 						return sourceSearch.Get() && (enabled == nil || *enabled)
 					}, func() {
-						ui.Button("源站寻片").Style(touchStyle).OnClick(func() { a.router.Push("/source-search") })
+						ui.Button("源站寻片").Style(homePill).OnClick(func() { a.router.Push("/source-search") })
 					})
+					a.aiButton(nil, 0)
 				})
 				ui.Show(a.continueWatching, a.continueRow)
 				ui.Dynamic(func() {
@@ -178,26 +171,17 @@ func (a *app) androidHomePage() {
 				})
 			})
 		})
-		ui.Row().Role(ui.RoleScroll).Label("首页导航").Style(rowStyle, s.Overflow(s.ScrollX), s.Background(s.Palette.Surface), s.Gap(0), s.Shrink(0)).Children(func() {
-			a.browseTabStyled("首页", "/", "M3 11l9-8 9 8v9h-6v-6H9v6H3z", homeTabStyle)
-			for _, category := range browseCategories {
-				a.browseTabStyled(category.label, category.path(), category.icon, homeTabStyle)
-			}
-			ui.Show(func() bool { return config.Get().CanWatchLive }, func() {
-				a.browseTabStyled("电视直播", "/live", "M3 5h18v14H3z M10 9l5 3-5 3z", homeTabStyle)
-			})
-			ui.Show(func() bool { return config.Get().AdvancedRecommendationEnabled }, func() {
-				a.browseTabStyled("高级推荐", "/advanced", "M12 3l2.8 5.7 6.2 .9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z", homeTabStyle)
-			})
-		})
+
 	})
 }
 
+var homePill = s.Of(s.Height(36), s.MinHeight(36), s.Radius(18), s.Padding(0, 14), s.FontSize(14))
+
 func (a *app) homeHeading(title, more string) {
 	ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-		ui.Text(title).Role(ui.RoleHeading).Level(2).Style(titleStyle, s.Grow(1), s.MinWidth(0))
+		ui.Text(title).Role(ui.RoleHeading).Level(2).Style(titleStyle, s.FontSize(18), s.Grow(1), s.MinWidth(0))
 		if more != "" {
-			ui.Button("查看更多 ›").Label("查看更多" + title).Style(touchStyle).OnClick(func() { a.router.Push(more) })
+			ui.ButtonBase().Label("查看更多"+title).Style(s.MinHeight(44), s.Justify(s.Center), s.Padding(0, 10)).OnClick(func() { a.router.Push(more) }).Children(func() { ui.Text("查看更多 ›").Style(mutedStyle, s.FontSize(14)) })
 		}
 	})
 }
@@ -220,7 +204,9 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 				if len(item.Episodes) > 1 {
 					meta = firstNonempty(item.Year, item.SourceName) + fmt.Sprintf(" · %d 集", len(item.Episodes))
 				}
-				homeCard(item.Title, meta, item.Poster, 2.0/3.0, func() { a.openDetail(item.Source, item.ID) })
+				item.short = true
+				open := func() { a.openShort(item) }
+				homeCard(item.Title, meta, item.Poster, 2.0/3, open, a.holdCard(item, false, open))
 			})
 		})
 	case "upcomingContent":
@@ -236,7 +222,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 				if strings.HasPrefix(item.Poster, "/") {
 					poster = strings.TrimRight(firstNonempty(tmdbBase(), "https://image.tmdb.org"), "/") + "/t/p/w342" + item.Poster
 				}
-				homeCard(title, homeRating(item.Date, item.Rating), poster, 2.0/3.0, func() { a.searchFromHome(title) })
+				a.discoveryCard(title, homeRating(item.Date, item.Rating), poster)
 			})
 		})
 	default:
@@ -256,7 +242,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 					if item.Rate != "" {
 						meta = strings.TrimSpace(meta + "  ★ " + item.Rate)
 					}
-					homeCard(item.Title, meta, item.Poster, 2.0/3.0, func() { a.searchFromHome(item.Title) })
+					a.discoveryCard(item.Title, meta, item.Poster)
 				})
 			})
 		})
@@ -276,15 +262,19 @@ func (a *app) searchFromHome(title string) {
 	a.searchNow()
 }
 
-func homeCard(title, meta, poster string, ratio float64, open func()) {
-	ui.ButtonBase().Label(strings.TrimSpace(title+" "+meta)).Style(s.Width(s.Fill), s.Radius(12)).OnClick(open).Children(func() {
+func homeCard(title, meta, poster string, ratio float64, open func(), hold ...func()) {
+	button := ui.ButtonBase().Label(strings.TrimSpace(title+" "+meta)).Style(s.Width(s.Fill), s.Radius(12)).OnClick(open)
+	if len(hold) > 0 {
+		button.OnLongPress(hold[0])
+	}
+	button.Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 			ui.Box().Style(s.Width(s.Fill), s.AspectRatio(ratio), s.Radius(12), s.Overflow(s.Clip), s.Background(s.Palette.Border)).Children(func() {
 				if isAllowedPlaybackURL(poster) {
 					netimage.Image(poster, netimage.Options{MaxSide: 360}).Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(12))
 				}
 			})
-			ui.Text(title).Style(s.FontWeight(s.Bold), s.SingleLine(true))
+			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Bold), s.SingleLine(true))
 			if meta != "" {
 				ui.Text(meta).Style(mutedStyle, s.FontSize(12), s.SingleLine(true))
 			}
@@ -298,9 +288,41 @@ func (a *app) androidHomeContinueCards(items []libraryEntry) {
 		if entry.TotalTime > 0 {
 			meta += fmt.Sprintf(" · %.0f%%", 100*entry.watchProgress())
 		}
-		homeCard(entry.Title, meta, entry.Cover, 3.0/2.0, func() { a.openHistoryEntry(entry) })
+		open := func() { a.openHistoryEntry(entry) }
+		item := searchResult{Source: entry.Source, SourceName: entry.SourceName, ID: entry.ID, Title: entry.Title, Year: entry.Year, Poster: entry.Cover, short: entry.IsShort}
+		homeCard(entry.Title, meta, entry.Cover, 3.0/2, open, a.holdCard(item, true, open))
 		if entry.TotalTime > 0 {
 			ui.ProgressBar(entry.watchProgress()).Label("观看进度").Style(s.Width(s.Fill), s.Height(4))
 		}
 	})
+}
+func (a *app) siteAnnouncement() {
+	open := ui.NewSignal(false)
+	var message, key string
+	ui.Watch(a.mobileConfig.Get, func(c, _ androidHomeConfig) {
+		if c.Announcement == "" {
+			return
+		}
+		message = plainDescription(c.Announcement)
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(a.api.base+"\x00"+c.Announcement)))
+		if message != "" && (c.AnnouncementDisplayMode == "every" || a.store.loadSettings().AnnouncementDigest != key) {
+			open.Set(true)
+		}
+	})
+	ui.Dialog(open, func(panel ui.Element) {
+		panel.Style(s.Width(s.Percent(90)), s.MaxHeight(s.Percent(75)), s.Gap(12), s.Padding(16)).Children(func() {
+			ui.Text("站点公告").Style(titleStyle)
+			ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Shrink(1)).Children(func() { ui.Text(message) })
+			ui.Button("我知道了").Style(primaryStyle).OnClick(func() {
+				p := a.store.loadSettings()
+				p.AnnouncementDigest = key
+				_ = a.store.saveSettings(p)
+				open.Set(false)
+			})
+		})
+	})
+}
+func (a *app) discoveryCard(title, meta, poster string) {
+	open := func() { a.searchFromHome(title) }
+	homeCard(title, meta, poster, 2.0/3, open, a.holdCard(searchResult{Title: title, Poster: poster, Remarks: meta}, false, open))
 }

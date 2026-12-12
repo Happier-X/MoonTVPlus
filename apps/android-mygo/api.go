@@ -48,6 +48,10 @@ var (
 // searchResult 是 SearchResult 的首版子集：只取界面会显示和播放要用的字段。
 // 字段来源：src/lib/types.ts:228-258。
 type searchResult struct {
+	qualities     []streamQuality
+	skip          *skipConfig
+	short         bool
+	live          bool
 	ID            string   `json:"id"`
 	Title         string   `json:"title"`
 	Poster        string   `json:"poster"`
@@ -79,6 +83,7 @@ type loginResult struct {
 // playRecord 是 PlayRecord 的首版子集，字段来源 src/lib/types.ts:4-22；
 // key 由 source + "+" + id 组成，来源 src/lib/db.client.ts:657-659。
 type playRecord struct {
+	IsShort       bool    `json:"is_duanju,omitempty"`
 	Title         string  `json:"title"`
 	SourceName    string  `json:"source_name"`
 	Cover         string  `json:"cover"`
@@ -112,6 +117,7 @@ func isSessionFailure(err error) bool {
 }
 
 type apiClient struct {
+	scope       *sourceScope
 	base        string
 	http        *http.Client
 	mu          sync.RWMutex
@@ -161,6 +167,8 @@ func newAPIClient(base, token string) *apiClient {
 	}
 }
 
+var errSiteWarning = errors.New("站点未配置访问控制，请联系管理员设置 PASSWORD 后重试")
+
 // Keep redirects on the configured host and prevent HTTPS downgrades.
 func newHTTPSClient() *http.Client {
 	return &http.Client{
@@ -171,6 +179,9 @@ func newHTTPSClient() *http.Client {
 			}
 			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
 				return errors.New("站点重定向到了其他域名")
+			}
+			if req.URL.Path == "/warning" {
+				return errSiteWarning
 			}
 			if len(via) >= 10 {
 				return errors.New("重定向次数过多")
@@ -217,11 +228,30 @@ func (c *apiClient) login(ctx context.Context, username, password string) (login
 	if err := json.Unmarshal(data, &out); err != nil {
 		return loginResult{}, fmt.Errorf("登录响应格式无效：%w", err)
 	}
+	if out.OK && out.Token == "" {
+		resp, err := c.open(ctx, "GET", "/", "text/html", nil)
+		if err == nil {
+			resp.Body.Close()
+		} else if errors.Is(err, errSiteWarning) {
+			return loginResult{}, errSiteWarning
+		}
+	}
 	return out, nil
 }
 
 func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, error) {
-	data, err := c.do(ctx, http.MethodGet, "/api/search?q="+url.QueryEscape(query), nil)
+	return c.searchScoped(ctx, query, false)
+}
+
+func (c *apiClient) searchScoped(ctx context.Context, query string, special bool) ([]searchResult, error) {
+	path := "/api/search?q=" + url.QueryEscape(query)
+	if special {
+		if !c.scope.enabled() {
+			return nil, errSpecialDisabled
+		}
+		path += "&special=1"
+	}
+	data, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +261,7 @@ func (c *apiClient) search(ctx context.Context, query string) ([]searchResult, e
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("搜索响应格式无效：%w", err)
 	}
-	return out.Results, nil
+	return c.scope.filter(out.Results, special), nil
 }
 
 // detail 取详情；fresh 为真时走播放页专用的 /api/source-detail 并带 fresh=1，
@@ -244,6 +274,12 @@ func (c *apiClient) detail(ctx context.Context, source, id string, fresh bool) (
 	if fresh {
 		path = "/api/source-detail?source=" + url.QueryEscape(source) +
 			"&id=" + url.QueryEscape(id) + "&fresh=1"
+	}
+	if c.scope.special(source) {
+		if !c.scope.enabled() {
+			return searchResult{}, errSpecialDisabled
+		}
+		path += "&special=1"
 	}
 	data, err := c.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
@@ -355,6 +391,15 @@ func (c *apiClient) open(ctx context.Context, method, path, accept string, in an
 		req.Header.Set("Cookie", "auth="+token)
 	}
 
+	if req.URL.Query().Get("special") == "1" && c.scope.enabled() {
+		req.AddCookie(&http.Cookie{Name: "special_source", Value: "1"})
+	}
+	if path == "/api/ai/chat" {
+		// Use the chat context for the entire stream, including slow generation.
+		client := *c.http
+		client.Timeout = 90 * time.Second
+		return client.Do(req)
+	}
 	return c.http.Do(req)
 }
 
