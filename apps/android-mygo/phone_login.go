@@ -62,6 +62,16 @@ func (c *apiClient) browserSession(ctx context.Context, launch func(string) erro
 	if err != nil || json.Unmarshal(data, &challenge) != nil || challenge.Token == "" || len(challenge.Token) > 256 || qrLoginToken(c.base, challenge.QRURL) != challenge.Token {
 		return zero, errors.New("站点未返回同源授权信息")
 	}
+	confirmed := false
+	defer func() {
+		if !confirmed {
+			// The screen may already have closed. Invalidate the outstanding
+			// challenge with a separate, short-lived request to the same site.
+			abort, stop := context.WithTimeout(context.Background(), 4*time.Second)
+			defer stop()
+			_, _ = c.doOnce(abort, "POST", "/api/auth/qr/cancel", map[string]string{"token": challenge.Token})
+		}
+	}()
 	if err = launch(challenge.Token); err != nil {
 		return zero, errors.New("无法打开系统浏览器")
 	}
@@ -77,7 +87,8 @@ func (c *apiClient) browserSession(ctx context.Context, launch func(string) erro
 				return zero, errors.New("授权查询失败")
 			}
 			result, err := browserLoginStatus(resp)
-			if err != nil || result.OK {
+			confirmed = result.OK
+			if err != nil || confirmed {
 				return result, err
 			}
 		}

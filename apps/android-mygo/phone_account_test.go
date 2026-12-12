@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -65,5 +66,32 @@ func TestPhoneDetailParsing(t *testing.T) {
 		if !strings.Contains(labels, value) {
 			t.Fatal(labels)
 		}
+	}
+}
+
+func TestSiteAuthorizationCancel(t *testing.T) {
+	c := newAPIClient("https://demo.example", "")
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	cancelled := false
+	c.http.Transport = updateRoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method != "POST" || r.URL.Host != "demo.example" {
+			t.Fatal("foreign request")
+		}
+		body := `{"token":"abc","qrUrl":"https://demo.example/qr-login?token=abc"}`
+		switch r.URL.Path {
+		case "/api/auth/qr/create":
+		case "/api/auth/qr/cancel":
+			var msg struct{ Token string }
+			cancelled = json.NewDecoder(r.Body).Decode(&msg) == nil && msg.Token == "abc" && r.Context().Err() == nil
+			body = `{"ok":true}`
+		default:
+			t.Fatal(r.URL.Path)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	_, err := c.browserSession(ctx, func(string) error { stop(); return nil })
+	if !errors.Is(err, context.Canceled) || !cancelled {
+		t.Fatal("challenge left open", err)
 	}
 }
