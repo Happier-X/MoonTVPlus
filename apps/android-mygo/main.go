@@ -58,6 +58,7 @@ type app struct {
 	historyRevision  *ui.Signal[int]
 	busy             *ui.Signal[bool]
 
+	resultsClient                *apiClient
 	cancelSearch                 context.CancelFunc
 	exactSearch, aggregateSearch *ui.Signal[bool]
 	query, submittedQuery        *ui.Signal[string]
@@ -664,8 +665,10 @@ func (a *app) playPage(route *ui.Route) {
 	if runtime.GOOS == "android" {
 		ui.Column().Style(pageStyle, s.Of(s.Padding(0), s.Gap(0))).Children(func() {
 			a.androidPlaybackWhileVisible(route.Path(), func() {
-				a.androidPlayPage(searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year"), short: route.Query("short") == "1"},
-					index, position, route.Query("manualSource") == "1")
+				douban, _ := strconv.ParseInt(route.Query("douban"), 10, 64)
+				item := searchResult{Source: source, ID: id, Title: route.Query("title"), Year: route.Query("year"), DoubanID: douban, short: route.Query("short") == "1"}
+				item.routeEpisode = route.Query("episodeLabel")
+				a.androidPlayPage(item, index, position, route.Query("manualSource") == "1")
 			})
 		})
 		return
@@ -723,13 +726,33 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 	sourceStatus := ui.NewSignal("")
 	searching := ui.NewSignal(false)
 	searched := false
+	var cancelSources context.CancelFunc
+	if recovery != nil {
+		stop := func() {
+			if cancelSources != nil {
+				cancelSources()
+				cancelSources = nil
+				searching.Set(false)
+			}
+		}
+		ui.OnCleanup(mygo.App.OnDidResignActive(stop))
+		ui.Watch(picking.Get, func(open, previous bool) {
+			if !open && previous {
+				stop()
+			}
+		})
+	}
 	findSources := func() {
 		if searching.Peek() {
 			return
 		}
+		if recovery != nil {
+			recovery.quiet()
+		}
 		searching.Set(true)
 		sourceStatus.Set("正在查找可换片源…")
 		ctx, cancel := context.WithTimeout(page, 15*time.Second)
+		cancelSources = cancel
 		a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
 			items, err := client.searchScoped(ctx, detail.Title, client.scope.special(detail.Source))
 			return func() {
@@ -744,6 +767,10 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				}
 				searched = true
 				matches := playbackSources(*detail, index, items)
+				if recovery != nil {
+					recovery.remember(items)
+					matches = androidManualSources(*detail, index, items)
+				}
 				sources.Set(matches)
 				if len(matches) == 0 {
 					sourceStatus.Set("暂无包含当前分集的其他片源")
@@ -1042,6 +1069,7 @@ func (a *app) signOut() {
 		a.cancelSearch()
 		a.cancelSearch = nil
 	}
+	a.resultsClient = nil
 	a.api.setToken("")
 	if err := a.store.clearToken(); err != nil {
 		log.Printf("清除登录会话失败：%v", err)
@@ -1087,6 +1115,7 @@ func (a *app) searchNow() {
 		err := client.streamSearch(ctx, query, func(batch []searchResult) {
 			a.win.Update(func() {
 				if a.api == client && current.Err() == nil {
+					a.resultsClient = client
 					a.results.Set(append(slices.Clone(a.results.Get()), batch...))
 				}
 			})
