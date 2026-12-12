@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -27,10 +28,11 @@ type chatLine struct {
 }
 
 type chatTool struct {
-	Name   string          `json:"name"`
-	Args   json.RawMessage `json:"args,omitempty"`
-	Result string          `json:"result,omitempty"`
-	OK     *bool           `json:"ok,omitempty"`
+	interrupted bool
+	Name        string          `json:"name"`
+	Args        json.RawMessage `json:"args,omitempty"`
+	Result      string          `json:"result,omitempty"`
+	OK          *bool           `json:"ok,omitempty"`
 }
 type chatEvent struct {
 	Text, Error, Type, Status, Summary, Content, CompressedSummary string
@@ -70,32 +72,89 @@ func (line *chatLine) update(e chatEvent) {
 	}
 }
 
+func (call chatTool) summary() (string, string) {
+	label := map[string]string{
+		"get_current_time": "获取当前时间", "web_search": "联网搜索", "fetch_page": "抓取网页",
+		"douban_lookup": "豆瓣数据", "tmdb_lookup": "TMDB 数据", "get_user_favorites": "读取收藏", "get_user_recent": "最近观看",
+	}[call.Name]
+	if label == "" {
+		label = truncateRunes(call.Name, 48)
+	}
+	var args struct {
+		Query, URL string
+		ID         json.RawMessage
+		Trending   bool
+	}
+	_ = json.Unmarshal(call.Args, &args)
+	key := ""
+	switch call.Name {
+	case "web_search":
+		key = args.Query
+	case "fetch_page":
+		if u, e := url.Parse(args.URL); e == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" {
+			// Query strings, fragments and credentials can contain private data.
+			key = u.Hostname()
+		}
+	case "tmdb_lookup", "douban_lookup":
+		key = args.Query
+		if call.Name == "tmdb_lookup" && args.Trending {
+			key = "热榜"
+		} else if key == "" {
+			id := strings.Trim(string(args.ID), "\"")
+			if atoi(id) > 0 {
+				key = "ID " + id
+			}
+		}
+	}
+	return label, truncateRunes(strings.Join(strings.Fields(key), " "), 60)
+}
+
+// A stream can close between a tool's start and done messages. Keep the
+// interrupted state in the local transcript without claiming a result.
+func (line *chatLine) finishTools() {
+	for i := range line.Tools {
+		if line.Tools[i].OK == nil {
+			line.Tools[i].interrupted = true
+		}
+	}
+}
+
 func chatSteps(calls []chatTool) {
 	for _, call := range calls {
-		label := map[string]string{"web_search": "搜索网页", "fetch_page": "读取网页", "douban_lookup": "查询豆瓣", "tmdb_lookup": "查询 TMDB"}[call.Name]
-		if label == "" {
-			label = call.Name
-		}
+		label, key := call.summary()
 		status := "执行中"
-		if call.OK != nil {
+		if call.interrupted {
+			status = "已中断"
+		} else if call.OK != nil {
 			if *call.OK {
 				status = "完成"
 			} else {
 				status = "失败"
 			}
 		}
-		if len(call.Args) == 0 && call.Result == "" {
-			ui.Text(label + " · " + status).Style(mutedStyle)
-			continue
-		}
-		open := ui.NewSignal(false)
-		ui.Button(label + " · " + status).Style(touchStyle).OnClick(func() { open.Set(!open.Peek()) })
-		ui.Show(open, func() {
-			if len(call.Args) > 0 {
-				ui.Text(string(call.Args)).Style(mutedStyle)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+			ui.Row().Style(rowStyle, s.Width(s.Fill)).Children(func() {
+				if status == "执行中" {
+					ui.Spinner().Style(s.Width(16), s.Height(16))
+				}
+				ui.Text(label).Style(equalCellStyle, s.SingleLine(true))
+				state := ui.Text(status).Style(mutedStyle)
+				if status == "失败" || status == "已中断" {
+					state.Style(dangerStyle)
+				}
+			})
+			if key != "" {
+				ui.Text(key).Style(mutedStyle, s.Width(s.Fill), s.SingleLine(true))
 			}
 			if call.Result != "" {
-				ui.Text(call.Result)
+				open := ui.NewSignal(false)
+				ui.Button(func() string {
+					if open.Get() {
+						return "收起结果"
+					}
+					return "查看结果"
+				}).Style(touchStyle).OnClick(func() { open.Set(!open.Peek()) })
+				ui.Show(open, func() { ui.Text(call.Result).Style(s.Width(s.Fill)) })
 			}
 		})
 	}
@@ -276,9 +335,12 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 						if err != nil || buf.Len() == 0 {
 							history.Set(prior)
 							input.Set(q)
+							line.finishTools()
+							steps.Set(line.Tools)
 							t.status.Set("未收到有效回复，请重试")
 							return
 						}
+						line.finishTools()
 						line.Content = buf.String()
 						done := append(history.Peek(), line)
 						done = slices.Clone(done[max(0, len(done)-16):])
@@ -290,7 +352,7 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 			ui.Column().Style(pageStyle).Children(func() {
 				ui.Row().Style(rowStyle).Children(func() {
 					ui.Text(heading).Style(titleStyle, equalCellStyle, s.SingleLine(true))
-					ui.Button("清空").Disabled(t.busy).OnClick(func() { a.rememberChat(key, nil); history.Set(nil); t.status.Set("") })
+					ui.Button("清空").Disabled(t.busy).OnClick(func() { a.rememberChat(key, nil); history.Set(nil); steps.Set(nil); t.status.Set("") })
 					ui.Button("关闭").OnClick(func() { open.Set(false) })
 				})
 				ui.ScrollView().TrackScroll(scroll).Style(scrollBodyStyle).Children(func() {

@@ -352,6 +352,7 @@ func (a *app) correctionButton(d *searchResult, v *phoneEpisodeView) {
 					ui.Button("只用弹幕分集名").Style(touchStyle).OnClick(func() { save(phoneCorrection{PreferDanmaku: true}) })
 					ui.Button("本剧禁用分集名").Style(touchStyle).OnClick(func() { save(phoneCorrection{Disabled: true}) })
 					ui.Button("恢复自动匹配").Style(touchStyle).OnClick(func() { save(phoneCorrection{}) })
+					correctionTransfer(d.Title, old, save, problem)
 					ui.Button("取消").OnClick(func() { show.Set(false) })
 				})
 			})

@@ -117,7 +117,8 @@ func (a *app) filterEpisodes(v *phoneEpisodeView, d *searchResult) {
 							})
 						}
 					})
-					ui.Text(problem.Get).Style(dangerStyle)
+					filterTransfer(rules, reverse, problem)
+					ui.Text(problem.Get).Style(mutedStyle)
 					ui.Row().Style(rowStyle).Children(func() {
 						ui.Button("取消").Style(touchStyle).OnClick(func() { show.Set(false) })
 						ui.Button("保存规则").Style(primaryStyle).OnClick(func() {

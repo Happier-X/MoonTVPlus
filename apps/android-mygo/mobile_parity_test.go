@@ -80,12 +80,12 @@ func TestPhoneChatSheet(t *testing.T) {
 	a.rememberChat("home", []chatLine{{Role: "user", Content: "问片"}, {Role: "assistant", Content: "**详情**", Tools: []chatTool{{Name: "tmdb_lookup", OK: &ok, Result: "资料"}}}})
 	tt := ui.NewTester(func() { a.aiButton(nil, 0) }, 390, 844)
 	defer tt.Close()
-	for _, label := range []string{"AI 问片", "查询 TMDB · 完成", "清空"} {
+	for _, label := range []string{"AI 问片", "查看结果", "清空"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err, tt.Texts())
 		}
 		tt.Advance(time.Second)
-		if label == "查询 TMDB · 完成" && !tt.HasText("资料") {
+		if label == "查看结果" && (!tt.HasText("资料") || !tt.HasText("TMDB 数据") || !tt.HasText("完成")) {
 			t.Fatal(tt.Texts())
 		}
 	}
