@@ -203,7 +203,9 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 				if len(item.Episodes) > 1 {
 					meta = firstNonempty(item.Year, item.SourceName) + fmt.Sprintf(" · %d 集", len(item.Episodes))
 				}
-				homeCard(item.Title, meta, item.Poster, 2.0/3.0, func() { a.openShort(item) })
+				item.short = true
+				open := func() { a.openShort(item) }
+				homeCard(item.Title, meta, item.Poster, 2.0/3, open, a.holdCard(item, false, open))
 			})
 		})
 	case "upcomingContent":
@@ -219,7 +221,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 				if strings.HasPrefix(item.Poster, "/") {
 					poster = strings.TrimRight(firstNonempty(tmdbBase(), "https://image.tmdb.org"), "/") + "/t/p/w342" + item.Poster
 				}
-				homeCard(title, homeRating(item.Date, item.Rating), poster, 2.0/3.0, func() { a.searchFromHome(title) })
+				a.discoveryCard(title, homeRating(item.Date, item.Rating), poster)
 			})
 		})
 	default:
@@ -239,7 +241,7 @@ func (a *app) androidHomeSection(section homeSection, tmdbBase func() string) {
 					if item.Rate != "" {
 						meta = strings.TrimSpace(meta + "  ★ " + item.Rate)
 					}
-					homeCard(item.Title, meta, item.Poster, 2.0/3.0, func() { a.searchFromHome(item.Title) })
+					a.discoveryCard(item.Title, meta, item.Poster)
 				})
 			})
 		})
@@ -259,8 +261,12 @@ func (a *app) searchFromHome(title string) {
 	a.searchNow()
 }
 
-func homeCard(title, meta, poster string, ratio float64, open func()) {
-	ui.ButtonBase().Label(strings.TrimSpace(title+" "+meta)).Style(s.Width(s.Fill), s.Radius(12)).OnClick(open).Children(func() {
+func homeCard(title, meta, poster string, ratio float64, open func(), hold ...func()) {
+	button := ui.ButtonBase().Label(strings.TrimSpace(title+" "+meta)).Style(s.Width(s.Fill), s.Radius(12)).OnClick(open)
+	if len(hold) > 0 {
+		button.OnLongPress(hold[0])
+	}
+	button.Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 			ui.Box().Style(s.Width(s.Fill), s.AspectRatio(ratio), s.Radius(12), s.Overflow(s.Clip), s.Background(s.Palette.Border)).Children(func() {
 				if isAllowedPlaybackURL(poster) {
@@ -281,7 +287,9 @@ func (a *app) androidHomeContinueCards(items []libraryEntry) {
 		if entry.TotalTime > 0 {
 			meta += fmt.Sprintf(" · %.0f%%", 100*entry.watchProgress())
 		}
-		homeCard(entry.Title, meta, entry.Cover, 3.0/2.0, func() { a.openHistoryEntry(entry) })
+		open := func() { a.openHistoryEntry(entry) }
+		item := searchResult{Source: entry.Source, SourceName: entry.SourceName, ID: entry.ID, Title: entry.Title, Year: entry.Year, Poster: entry.Cover, short: entry.IsShort}
+		homeCard(entry.Title, meta, entry.Cover, 3.0/2, open, a.holdCard(item, true, open))
 		if entry.TotalTime > 0 {
 			ui.ProgressBar(entry.watchProgress()).Label("观看进度").Style(s.Width(s.Fill), s.Height(4))
 		}
@@ -312,4 +320,8 @@ func (a *app) siteAnnouncement() {
 			})
 		})
 	})
+}
+func (a *app) discoveryCard(title, meta, poster string) {
+	open := func() { a.searchFromHome(title) }
+	homeCard(title, meta, poster, 2.0/3, open, a.holdCard(searchResult{Title: title, Poster: poster, Remarks: meta}, false, open))
 }

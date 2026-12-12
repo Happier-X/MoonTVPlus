@@ -386,6 +386,10 @@ func (a *app) recommendationCard(item recommendation) {
 	if item.Rate != "" {
 		meta = strings.TrimSpace(meta + "  ★ " + item.Rate)
 	}
+	if a.mobileConfig != nil {
+		a.discoveryCard(item.Title, meta, item.Poster)
+		return
+	}
 	posterCard(item.Title, meta, item.Poster, func() {
 		a.query.Set(item.Title)
 		a.router.Push("/search")
@@ -529,14 +533,11 @@ func (a *app) libraryPage(favorite bool) {
 								ui.Text("没有匹配的内容").Style(mutedStyle)
 								return
 							}
-							keys := make([]string, 0, len(entries))
-							for _, entry := range entries {
-								keys = append(keys, entry.Source+"+"+entry.ID)
-							}
-							if q == "" {
-								a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", keys, path, reload, mutating)
+							var controls func(libraryEntry)
+							if a.mobileConfig != nil {
+								controls = a.libraryManagement(entries, path, title, reload, mutating, q == "")
 							} else {
-								ui.Text(fmt.Sprintf("匹配 %d 条", len(entries))).Style(mutedStyle)
+								a.removeLibraryEntries("清空", "确定清空当前列表中的"+title+"？此操作不可恢复。", visibleSelection(entries, nil), path, reload, mutating)
 							}
 							for _, entry := range entries {
 								ui.Column().Style(sectionStyle).Children(func() {
@@ -557,7 +558,11 @@ func (a *app) libraryPage(favorite bool) {
 									if !favorite && entry.TotalTime > 0 {
 										ui.ProgressBar(entry.watchProgress()).Style(s.Width(s.Fill))
 									}
-									a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
+									if controls != nil {
+										controls(entry)
+									} else {
+										a.removeLibraryEntries("移除", "确定移除「"+entry.Title+"」？", []string{entry.Source + "+" + entry.ID}, path, reload, mutating)
+									}
 								})
 							}
 						})
@@ -568,7 +573,10 @@ func (a *app) libraryPage(favorite bool) {
 	})
 }
 
-func (a *app) removeLibraryEntries(label, message string, keys []string, path string, reload *ui.Signal[int], busy *ui.Signal[bool]) {
+func (a *app) removeLibraryEntries(label, message string, keys []string, path string, reload *ui.Signal[int], busy *ui.Signal[bool], done ...func()) {
+	if len(keys) == 0 {
+		return
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	ui.OnCleanup(stop)
 	problem := ui.NewSignal("")
@@ -605,13 +613,16 @@ func (a *app) removeLibraryEntries(label, message string, keys []string, path st
 					if a.api != client {
 						return
 					}
+					busy.Set(false)
 					if history && err == nil {
-						a.historyRevision.Set(a.historyRevision.Get() + 1)
+						a.historyRevision.Set(a.historyRevision.Peek() + 1)
 					}
 					if ctx.Err() != nil {
 						return
 					}
-					busy.Set(false)
+					if err == nil && len(done) > 0 {
+						done[0]()
+					}
 					if err == nil {
 						if !history {
 							reload.Set(reload.Get() + 1)

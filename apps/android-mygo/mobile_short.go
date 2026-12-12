@@ -15,7 +15,9 @@ func (a *app) openShort(item searchResult) {
 }
 
 func (a *app) shortCard(item searchResult) {
-	homeCard(item.Title, firstNonempty(item.Remarks, item.SourceName), item.Poster, 2.0/3, func() { a.openShort(item) })
+	item.short = true
+	open := func() { a.openShort(item) }
+	homeCard(item.Title, firstNonempty(item.Remarks, item.SourceName), item.Poster, 2.0/3, open, a.holdCard(item, false, open))
 }
 
 func (a *app) resumeShort(source, id string) {

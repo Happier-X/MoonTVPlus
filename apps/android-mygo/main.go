@@ -29,6 +29,7 @@ var (
 )
 
 type app struct {
+	cards          cardActions
 	win            *mygo.Window
 	fullscreen     *ui.Signal[bool]
 	exitFullscreen func()
@@ -208,6 +209,7 @@ func (a *app) signedInRoutes() {
 			return func() { a.categories.Set(items) }
 		})
 		a.siteAnnouncement()
+		a.cardActions()
 		a.load(func(ctx context.Context, client *apiClient) func() {
 			cfg, err := requestJSON[androidHomeConfig](ctx, client, "/api/server-config")
 			return func() {
@@ -404,6 +406,11 @@ func (a *app) resultCard(item searchResult) {
 	}
 	if item.Remarks != "" {
 		meta = append(meta, item.Remarks)
+	}
+	if a.mobileConfig != nil {
+		open := func() { a.openDetail(item.Source, item.ID) }
+		homeCard(item.Title, strings.Join(meta, " · "), item.Poster, 2.0/3, open, a.holdCard(item, false, open))
+		return
 	}
 	posterCard(item.Title, strings.Join(meta, " · "), item.Poster, func() {
 		a.openDetail(item.Source, item.ID)
