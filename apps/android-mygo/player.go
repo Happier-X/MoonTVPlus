@@ -303,7 +303,7 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 					seek(target)
 				}
 			}
-			if v.Rate >= .5 && v.Rate <= 3 {
+			if v.Playing && active && v.Rate >= .5 && v.Rate <= 3 {
 				player.SetRate(v.Rate)
 			}
 			applyPlay()
@@ -345,9 +345,6 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 			return
 		}
 		if !previous.Ready {
-			if attachBuffer != nil {
-				attachBuffer()
-			}
 			if chrome.recovery == nil {
 				startup.Stop()
 			}
@@ -365,6 +362,9 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 				rateDirty = false
 			}
 			if firstPlay {
+				if attachBuffer != nil {
+					attachBuffer()
+				}
 				firstPlay = false
 				if !live && current.Duration > 0 {
 					intro := time.Duration(prefs.IntroSeconds) * time.Second
@@ -390,8 +390,8 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 
 		seekComplete := false
 		if !seekDeadline.IsZero() {
-			// Android reports no seek-complete event through the plugin. Wait
-			// for playback ticks before replacing the last confirmed position.
+			// Seek callbacks and ticks can arrive out of order. Only accept
+			// the position close to the latest requested target.
 			delta := current.Position - seekTarget
 			seekComplete = delta >= -time.Second && delta <= 2*time.Second
 			if !seekComplete && !current.Ended && (!current.Playing || time.Now().Before(seekDeadline)) {

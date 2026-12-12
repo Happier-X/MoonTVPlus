@@ -87,7 +87,7 @@ func applyVideoSkip(p settings, conf *skipConfig) settings {
 	return p
 }
 
-func (a *app) skipPanel(d *searchResult, prefs settings) {
+func (a *app) skipPanel(d *searchResult, prefs settings, buffer *episodeBuffer) {
 	if strings.Contains(d.Source+d.ID, "+") {
 		return
 	}
@@ -112,7 +112,12 @@ func (a *app) skipPanel(d *searchResult, prefs settings) {
 						return
 					}
 					cfg := skipConfig{i+o > 0, float64(i), -float64(o)}
-					t.send("POST", "/api/skipconfigs", map[string]any{"key": d.Source + "+" + d.ID, "config": cfg}, "已保存", func() { prefs = applyVideoSkip(prefs, &cfg) })
+					t.send("POST", "/api/skipconfigs", map[string]any{"key": d.Source + "+" + d.ID, "config": cfg}, "已保存", func() {
+						prefs = applyVideoSkip(prefs, &cfg)
+						if buffer != nil {
+							buffer.current.skip = &cfg
+						}
+					})
 				})
 				t.feedback()
 			})

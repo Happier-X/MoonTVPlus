@@ -76,3 +76,29 @@ func TestPreparedEpisodeOwnership(t *testing.T) {
 		t.Fatal("handoff must transfer the same instance once")
 	}
 }
+
+func TestPreloadSafetyAndPlaybackPriority(t *testing.T) {
+	const site = "https://site.example"
+	for _, raw := range []string{"https://cdn.example/1.m3u8?temporary=1", "https://cdn.example/a.MP4"} {
+		if !supportedPreload(raw, site) {
+			t.Error("supported direct episode rejected")
+		}
+	}
+	for _, raw := range []string{"http://cdn.example/1.mp4", "https://site.example/api/proxy/vod/a.m3u8", "https://cdn.example/live.flv", "file:///a.mp4"} {
+		if supportedPreload(raw, site) {
+			t.Error("unsafe prefetch")
+		}
+	}
+	for _, cur := range []platformVideoState{
+		{Playing: false, Position: 91 * time.Second, Duration: 100 * time.Second},
+		{Playing: true, Position: 91 * time.Second, Duration: 100 * time.Second},
+		{Playing: true, Position: 20 * time.Second, Duration: 100 * time.Second},
+	} {
+		ctx, stop := context.WithCancel(t.Context())
+		b := episodeBuffer{previous: cur.Position - time.Second, staged: ui.NewSignal[*preparedEpisode](nil), cancel: stop}
+		b.tick(&app{}, cur, 93)
+		if ctx.Err() == nil || b.tried {
+			t.Fatal("background work should yield")
+		}
+	}
+}

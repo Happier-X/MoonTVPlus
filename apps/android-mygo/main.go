@@ -796,7 +796,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 				a.projectionTools(chrome.subtitles)
 				a.audioButton()
 				if c := a.mobileConfig.Peek(); !detail.short && c.StorageType != "" && c.StorageType != "localstorage" {
-					a.skipPanel(detail, prefs)
+					a.skipPanel(detail, prefs, chrome.buffer)
 				}
 			})
 		}

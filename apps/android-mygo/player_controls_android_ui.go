@@ -14,7 +14,7 @@ type androidPlayback struct {
 	boost              func(bool)
 	level              func(string, float64)
 	onBackground       func(func())
-	scrollParent       bool
+	readOnly           bool
 	commentStyle       *ui.Signal[commentOptions]
 	swipe              func(ui.Touch)
 	subtitles          *ui.Signal[[]subtitleCue]
@@ -147,7 +147,9 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 		}
 	})
 
-	seekable := ui.NewMemo(func() bool { return chrome.follow == nil && canScrubVideo(live, state.Get(), problem.Get()) })
+	seekable := ui.NewMemo(func() bool {
+		return !chrome.readOnly && chrome.follow == nil && canScrubVideo(live, state.Get(), problem.Get())
+	})
 	ui.Watch(seekable.Get, func(allowed, _ bool) {
 		if !allowed {
 			scrubbing.Set(false)
@@ -177,7 +179,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 			}
 			return "显示播放控件"
 		})
-		a.pictureGestures(surface, chrome, live, state, problem, progress, playing.Get, func() bool { return rateOpen.Get() || scrubbing.Get() }, func() {
+		a.pictureGestures(frame, surface, chrome, live, state, problem, progress, playing.Get, func() bool { return rateOpen.Get() || scrubbing.Get() }, func() {
 			if visible.Peek() {
 				visible.Set(false)
 			} else {
@@ -202,7 +204,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 						})
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-						ui.Show(func() bool { return chrome.follow == nil && state.Get().Ready }, func() {
+						ui.Show(func() bool { return !chrome.readOnly && chrome.follow == nil && state.Get().Ready }, func() {
 							playbackToggleButton(state, wantPlay, func() { showControls(); togglePlay() })
 						})
 						ui.Text(func() string {
@@ -219,7 +221,7 @@ func (a *app) androidVideoControls(view ui.NativeWebView, chrome androidPlayback
 							}
 						}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12), s.TextColor(videoInk), s.SingleLine(true))
 						if !live {
-							ui.Show(func() bool { return chrome.follow == nil && state.Get().Ready }, func() {
+							ui.Show(func() bool { return !chrome.readOnly && chrome.follow == nil && state.Get().Ready }, func() {
 								ui.ButtonBase().Style(s.MinWidth(48), s.Height(48)).
 									Label(func() string { return fmt.Sprintf("播放倍速 %g 倍", playbackRates[rate.Get()]) }).
 									OnClick(func() { showControls(); rateOpen.Set(true) }).Children(func() {

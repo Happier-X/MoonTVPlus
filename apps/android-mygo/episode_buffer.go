@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -41,6 +43,7 @@ type preparedEpisode struct {
 	player  *platformPlayer
 	state   platformVideoState
 	expires time.Time
+	readyBy time.Time
 	stop    func()
 }
 
@@ -110,6 +113,7 @@ func (b *episodeBuffer) handoff(a *app) {
 	b.staged.Set(nil)
 	b.drop()
 	a.prepared.release()
+	p.detail.skip = b.current.skip
 	a.prepared = p
 	p.stop()
 	p.stop = b.view.After(2*time.Second, func() {
@@ -123,6 +127,14 @@ func (b *episodeBuffer) handoff(a *app) {
 func wifiForVideo(ctx context.Context) bool {
 	var ok bool
 	return mygo.Native(moonAndroidPlugin).Call(ctx, "videoWifi", nil, &ok) == nil && ok
+}
+
+func supportedPreload(raw, site string) bool {
+	if mediaURLProblem(raw, site) != "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (isDirectVideoFile(u.Path) || strings.HasSuffix(strings.ToLower(u.Path), ".m3u8"))
 }
 
 func nearEpisodeEnd(position, duration time.Duration) bool {
@@ -165,7 +177,7 @@ func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
 		}
 		d.Source, d.ID, d.skip = item.Source, item.ID, item.skip
 		media := client.vodURL(&d, index)
-		if mediaURLProblem(media, client.base) != "" || !wifiForVideo(work) {
+		if !supportedPreload(media, client.base) || !wifiForVideo(work) {
 			return
 		}
 		view.Post(func() {
@@ -176,7 +188,7 @@ func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
 			if err != nil {
 				return
 			}
-			p := &preparedEpisode{client: client, detail: d, index: index, media: media, player: player, expires: time.Now().Add(5 * time.Minute)}
+			p := &preparedEpisode{client: client, detail: d, index: index, media: media, player: player, expires: time.Now().Add(5 * time.Minute), readyBy: time.Now().Add(12 * time.Second)}
 			player.OnState(func(st platformVideoState) {
 				if p.player != nil {
 					p.state = st
@@ -188,7 +200,7 @@ func (b *episodeBuffer) tick(a *app, cur platformVideoState, buffered int) {
 				if ctx.Err() != nil {
 					return
 				}
-				if time.Now().After(p.expires) || p.state.Playing || p.state.Error != "" || (!p.state.Ready && time.Until(p.expires) < 5*time.Minute-12*time.Second) {
+				if time.Now().After(p.expires) || p.state.Playing || p.state.Error != "" || (!p.state.Ready && time.Now().After(p.readyBy)) {
 					b.drop()
 					return
 				}

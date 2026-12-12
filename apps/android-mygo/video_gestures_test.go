@@ -7,7 +7,7 @@ import (
 )
 
 func TestPictureGestures(t *testing.T) {
-	for _, scenario := range []string{"portrait", "fullscreen", "live", "member", "short"} {
+	for _, scenario := range []string{"portrait", "fullscreen", "live", "member", "roomLive", "short"} {
 		t.Run(scenario, func(t *testing.T) {
 			full := scenario == "fullscreen"
 			a := &app{fullscreen: ui.NewSignal(full)}
@@ -22,6 +22,9 @@ func TestPictureGestures(t *testing.T) {
 					t.Errorf("level %v", d)
 				}
 			}}
+			if scenario == "roomLive" {
+				c.readOnly = true
+			}
 			if scenario == "member" {
 				c.follow = ui.NewSignal(roomVideo{})
 			}
@@ -34,7 +37,7 @@ func TestPictureGestures(t *testing.T) {
 				w, h = 844, 390
 			}
 			tt := ui.NewTester(func() {
-				a.androidVideoControls(nil, c, scenario == "live", state, ui.NewSignal(""), progress, ui.NewSignal(true), ui.NewSignal(false), ui.NewSignal(0), nil, nil, func() { taps++ }, func(int) {}, func() { seeks++ }, 10, func(int64) {})
+				a.androidVideoControls(nil, c, scenario == "live" || c.readOnly, state, ui.NewSignal(""), progress, ui.NewSignal(true), ui.NewSignal(false), ui.NewSignal(0), nil, nil, func() { taps++ }, func(int) {}, func() { seeks++ }, 10, func(int64) {})
 			}, float32(w), float32(h))
 			defer tt.Close()
 			tt.Advance(5 * time.Second)
@@ -43,7 +46,7 @@ func TestPictureGestures(t *testing.T) {
 				tt.Advance(time.Millisecond)
 			}
 			down, move, up := ui.TouchBegan, ui.TouchMoved, ui.TouchEnded
-			allowed := scenario != "member" && scenario != "live"
+			allowed := scenario != "member" && scenario != "live" && !c.readOnly
 			touch(down, 100, 90)
 			touch(move, 295, 91)
 			if seeks != 0 || progress.Peek() != .4 {
@@ -108,7 +111,7 @@ func TestPictureGestures(t *testing.T) {
 				touch(down, 160, 90)
 				touch(up, 160, 90)
 			}
-			if (scenario == "member" && taps != 0) || (scenario != "member" && taps != 1) {
+			if ((scenario == "member" || c.readOnly) && taps != 0) || (scenario != "member" && !c.readOnly && taps != 1) {
 				t.Fatalf("toggle %d", taps)
 			}
 		})

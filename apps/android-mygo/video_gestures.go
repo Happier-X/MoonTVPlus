@@ -83,7 +83,7 @@ func videoLevels(view *ui.Context, feedback *ui.Signal[string]) (func(string, fl
 
 // Only the uncovered picture receives these touches. Transport buttons
 // and the slider are higher siblings with their own pointer handlers.
-func (a *app) pictureGestures(surface ui.Element, chrome androidPlayback, live bool,
+func (a *app) pictureGestures(frame, surface ui.Element, chrome androidPlayback, live bool,
 	state *ui.Signal[platformVideoState], problem *ui.Signal[string], progress *ui.Signal[float64],
 	playing func() bool, changing func() bool, single, double, seek func()) {
 	view := ui.Current()
@@ -127,7 +127,9 @@ func (a *app) pictureGestures(surface ui.Element, chrome androidPlayback, live b
 	blocked := func() bool {
 		return !active.Get() || problem.Get() != "" || changing() || (chrome.picking != nil && chrome.picking.Get())
 	}
-	canSeek := func() bool { return chrome.follow == nil && canScrubVideo(live, state.Peek(), problem.Peek()) }
+	canSeek := func() bool {
+		return !chrome.readOnly && chrome.follow == nil && canScrubVideo(live, state.Peek(), problem.Peek())
+	}
 	ui.Watch(func() bool { return a.fullscreen.Get() }, func(_, _ bool) { cancel() })
 	ui.Effect(func() {
 		if blocked() || (!playing() && mode == motionFast) {
@@ -142,6 +144,16 @@ func (a *app) pictureGestures(surface ui.Element, chrome androidPlayback, live b
 		chrome.onBackground(func() { cancel(); restore(); clear(fingers) })
 	}
 	ui.OnCleanup(func() { cancel(); restore(); stop(&releaseClick) })
+	// Touches starting on a transport button or slider go to the frame,
+	// never to the picture sibling. A second finger there cancels a drag.
+	frame.OnTouch(func(t ui.Touch) {
+		if t.Phase == ui.TouchBegan {
+			fingers[t.ID] = true
+			cancel()
+		} else if t.Phase >= ui.TouchEnded {
+			delete(fingers, t.ID)
+		}
+	})
 	surface.OnClick(func() {
 		if !suppressClick && !blocked() {
 			single()
@@ -206,7 +218,7 @@ func (a *app) pictureGestures(surface ui.Element, chrome androidPlayback, live b
 				mode = motionSeek
 			case y > 1.25*x && chrome.swipe != nil:
 				mode = motionSkip
-			case y > 1.25*x && !chrome.scrollParent:
+			case y > 1.25*x:
 				if t.StartX < bounds.W/2 {
 					mode = motionLight
 				} else {
@@ -253,7 +265,7 @@ func (a *app) pictureGestures(surface ui.Element, chrome androidPlayback, live b
 		case motionTap:
 			if tap != nil && math.Hypot(float64(t.X-last.X), float64(t.Y-last.Y)) < 40 {
 				stop(&tap)
-				if chrome.follow == nil && state.Peek().Ready {
+				if !chrome.readOnly && chrome.follow == nil && state.Peek().Ready {
 					double()
 				} else {
 					single()
