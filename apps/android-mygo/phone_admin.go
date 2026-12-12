@@ -29,6 +29,7 @@ type adminSource struct {
 type adminSnapshot struct {
 	Role   string
 	Config struct {
+		AIConfig, EmailConfig, TelegramConfig       integration
 		SiteConfig                                  map[string]json.RawMessage
 		SourceConfig                                []adminSource
 		LiveConfig, WebLiveConfig, CustomCategories []adminSource
@@ -152,6 +153,7 @@ func (a *app) adminSite() {
 				})
 				a.siteFields(data, t, refresh)
 				a.sourceSections(data, t, refresh)
+				a.advancedAdmin(data, t, refresh)
 				ui.Text("用户组").Style(titleStyle)
 				editGroup := func(g adminGroup, adding bool) {
 					expanded := ui.NewSignal(false)
