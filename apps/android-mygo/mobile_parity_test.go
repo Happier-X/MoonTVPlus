@@ -41,6 +41,35 @@ func TestMobileMenuAccessAndBack(t *testing.T) {
 	}
 }
 
+func TestPhoneWarningBack(t *testing.T) {
+	a := &app{siteURL: ui.NewSignal("https://demo.example"), notice: ui.NewSignal(errSiteWarning.Error()), password: ui.NewSignal("test")}
+	tt := ui.NewTester(a.siteWarning, 390, 844)
+	defer tt.Close()
+	if !tt.HasText("站点未启用访问控制") || a.password.Peek() != "" {
+		t.Fatal(tt.Texts())
+	}
+	if err := tt.Click("返回站点设置"); err != nil || a.notice.Peek() != "" {
+		t.Fatal(err)
+	}
+}
+
+func TestPhoneQueueSheet(t *testing.T) {
+	cfg := androidHomeConfig{EnableOfflineDownload: true, CanManageOfflineDownload: true, ManageUsersRole: "admin"}
+	a := &app{mobileConfig: ui.NewSignal(cfg)}
+	d := searchResult{ID: "id", Source: "test", Episodes: []string{"https://example.org/movie.mp4", "https://example.org/next.m3u8", "https://example.org/last.m3u8"}}
+	tt := ui.NewTester(func() { a.phoneDownloadButton(d, 0, true) }, 390, 844)
+	defer tt.Close()
+	for _, label := range []string{"下载到站点", "第 2 集", "清空选择", "全选", "提交 2 集到站点"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err, tt.Texts())
+		}
+		tt.Advance(time.Second)
+	}
+	if !tt.HasText("创建任务") || tt.HasText("第 1 集") {
+		t.Fatal(tt.Texts())
+	}
+}
+
 func TestPhoneChatSheet(t *testing.T) {
 	a := &app{chats: map[string][]chatLine{}, mobileConfig: ui.NewSignal(androidHomeConfig{AIEnabled: true, AIEnableHomepageEntry: true})}
 	ok := true

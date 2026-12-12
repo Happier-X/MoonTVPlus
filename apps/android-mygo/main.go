@@ -341,6 +341,14 @@ func (a *app) signedInRoutes() {
 
 // accountPage 是站点地址配置与登录页。
 func (a *app) accountPage() {
+	if runtime.GOOS == "android" {
+		ui.Show(func() bool { return !a.signedIn.Get() && a.notice.Get() == errSiteWarning.Error() }, a.siteWarning, a.accountForm)
+		return
+	}
+	a.accountForm()
+}
+
+func (a *app) accountForm() {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		form := ui.Column().Style(pageStyle)
 		if runtime.GOOS == "windows" {
@@ -385,12 +393,6 @@ func (a *app) accountPage() {
 				})
 				if runtime.GOOS == "android" {
 					a.loginMethods()
-					ui.Show(func() bool { return a.notice.Get() == errSiteWarning.Error() }, func() {
-						ui.Column().Style(sectionStyle).Children(func() {
-							ui.Text("安全合规配置警告").Style(titleStyle, dangerStyle)
-							ui.Text("当前站点没有访问控制。请先配置站点密码，并限制未授权访问。")
-						})
-					})
 				}
 			})
 

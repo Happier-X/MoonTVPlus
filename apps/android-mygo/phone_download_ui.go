@@ -38,16 +38,16 @@ func (a *app) phoneDownloadButton(d searchResult, current int, server bool) {
 			ui.Text(label).Style(titleStyle)
 			ui.Text(hint).Style(mutedStyle)
 			ui.Row().Style(rowStyle).Children(func() {
-				ui.Button("全选").Disabled(busy).OnClick(func() {
+				ui.Button("全选").Style(touchStyle).Disabled(busy).OnClick(func() {
 					all := make([]int, 0, len(d.Episodes))
-					for i := range all {
+					for i := range d.Episodes {
 						if eligible(i) {
 							all = append(all, i)
 						}
 					}
 					choices.Set(all)
 				})
-				ui.Button("清空选择").Disabled(busy).OnClick(func() { choices.Set(nil) })
+				ui.Button("清空选择").Style(touchStyle).Disabled(busy).OnClick(func() { choices.Set(nil) })
 			})
 			ui.Dynamic(func() {
 				if server {

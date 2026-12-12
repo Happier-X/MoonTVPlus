@@ -188,3 +188,21 @@ func (a *app) siteLoginMethods(register bool) {
 		}})
 	})
 }
+
+func (a *app) siteWarning() {
+	a.password.Set("")
+	back := func() { a.notice.Set("") }
+	ui.Shortcut(0, ui.KeyEscape, back)
+	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(18), s.Gap(16)).Children(func() {
+			ui.Text("安全合规配置警告").Style(titleStyle, dangerStyle)
+			ui.Text(a.siteURL).Style(mutedStyle)
+			ui.Column().Style(sectionStyle).Children(func() {
+				ui.Text("站点未启用访问控制").Style(titleStyle)
+				ui.Text("未经授权的访问可能导致内容被传播、服务器资源被滥用，影响正常服务。站点还可能收到权利方通知或被服务商停用。")
+			})
+			ui.Text("请联系站点管理员配置 PASSWORD 环境变量，启用访问控制后再登录。")
+			ui.Button("返回站点设置").Style(touchStyle, s.Width(s.Fill)).OnClick(back)
+		})
+	})
+}
