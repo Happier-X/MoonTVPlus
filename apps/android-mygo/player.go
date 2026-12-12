@@ -183,8 +183,29 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		applyPlay()
 		keepAwake()
 	})
+	var cancelMotion func()
+	chrome.onBackground = func(fn func()) { cancelMotion = fn }
+	boosted := false
+	chrome.boost = func(on bool) {
+		if closed || boosted == on {
+			return
+		}
+		boosted = on
+		if !active || !state.Peek().Playing || !wantPlay.Peek() {
+			rateDirty = true
+			return
+		}
+		if on {
+			player.SetRate(3)
+		} else {
+			player.SetRate(playbackRates[rate.Peek()])
+		}
+	}
 	offInactive := mygo.App.OnDidResignActive(func() {
 		active = false
+		if cancelMotion != nil {
+			cancelMotion()
+		}
 		applyPlay()
 		keepAwake()
 		checkpoint()
@@ -365,7 +386,11 @@ func (a *app) mountVideo(episode string, resume int64, prefs settings, live bool
 		}
 		save(last)
 		if chrome.publish != nil {
-			chrome.publish(current.Position, current.Playing && !current.Ended, playbackRates[rate.Peek()])
+			speed := playbackRates[rate.Peek()]
+			if boosted {
+				speed = 3
+			}
+			chrome.publish(current.Position, current.Playing && !current.Ended, speed)
 		}
 		if !live && current.Playing && !outroHandled && outro > 0 && outro < current.Duration &&
 			current.Position >= current.Duration-outro && seekTimer == nil && !scrubbing.Peek() {

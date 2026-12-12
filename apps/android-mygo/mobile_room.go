@@ -400,7 +400,7 @@ func (a *app) roomPlayer(video *ui.Signal[roomVideo], owner bool, send func(stri
 				return
 			}
 			v := video.Peek()
-			chrome := androidPlayback{title: v.Name, episode: fmt.Sprintf("第%d集", k.Episode)}
+			chrome := androidPlayback{scrollParent: true, title: v.Name, episode: fmt.Sprintf("第%d集", k.Episode)}
 			if owner {
 				var sent time.Time
 				chrome.publish = func(pos time.Duration, playing bool, rate float64) {

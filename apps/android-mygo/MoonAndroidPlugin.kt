@@ -2,6 +2,9 @@ package dev.mygo
 
 import android.content.pm.ActivityInfo
 import android.content.Intent
+import android.media.AudioManager
+import kotlin.math.roundToInt
+import androidx.lifecycle.Lifecycle
 import android.provider.Settings
 import android.net.Uri
 import androidx.activity.result.contract.ActivityResultContracts
@@ -19,6 +22,65 @@ import java.util.Calendar
 class MoonAndroidPlugin : MyGoPlugin {
     private val rooms = MoonRoomHost()
     private var previousOrientation: Int? = null
+
+    // One visible official player owns the window override. Never write
+    // Settings.System or keep a reference to a destroyed Activity.
+    private var levelOwner = -1L
+    private var levelDrag = -1L
+    private var levelStart = 0f
+    private var restoreLight: (() -> Unit)? = null
+
+    private fun videoLevel(activity: ComponentActivity, args: JSONObject): Int {
+        val owner = args.getLong("Owner")
+        if (owner < levelOwner) return 0
+        if (owner != levelOwner) {
+            restoreLight?.invoke()
+            levelOwner = owner
+            levelDrag = -1
+        }
+        val kind = args.getString("Kind")
+        if (kind.isEmpty()) {
+            restoreLight?.invoke()
+            levelDrag = -1
+            return 0
+        }
+        check(activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+        val drag = args.getLong("Drag")
+        val delta = args.getDouble("Delta").toFloat().coerceIn(-1f, 1f)
+        if (kind == "音量") {
+            val audio = activity.getSystemService(AudioManager::class.java)
+            check(!audio.isVolumeFixed)
+            val stream = AudioManager.STREAM_MUSIC
+            val max = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+            if (drag != levelDrag) levelStart = audio.getStreamVolume(stream).toFloat() / max
+            levelDrag = drag
+            val value = ((levelStart + delta).coerceIn(0f, 1f) * max).roundToInt()
+            if (value != audio.getStreamVolume(stream)) audio.setStreamVolume(stream, value, 0)
+            return audio.getStreamVolume(stream) * 100 / max
+        }
+        val window = activity.window
+        val attrs = window.attributes
+        if (restoreLight == null) {
+            val original = attrs.screenBrightness
+            val observer = object : DefaultLifecycleObserver {
+                override fun onPause(owner: LifecycleOwner) { restoreLight?.invoke() }
+            }
+            restoreLight = {
+                activity.lifecycle.removeObserver(observer)
+                window.attributes = window.attributes.apply { screenBrightness = original }
+                restoreLight = null
+            }
+            activity.lifecycle.addObserver(observer)
+        }
+        if (drag != levelDrag) {
+            levelStart = attrs.screenBrightness.takeIf { it >= 0f }
+                ?: (Settings.System.getInt(activity.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128) / 255f)
+        }
+        levelDrag = drag
+        attrs.screenBrightness = (levelStart + delta).coerceIn(.02f, 1f)
+        window.attributes = attrs
+        return (attrs.screenBrightness * 100).roundToInt()
+    }
 
     private fun navigateUp(reply: PluginReply) {
         val activity = PluginHost.activity as? ComponentActivity
@@ -172,6 +234,12 @@ class MoonAndroidPlugin : MyGoPlugin {
                 runCatching { MoonMediaTracks.audioTracks(activity.window.decorView, args) }
                     .onSuccess { reply.success(it) }
                     .onFailure { reply.failure(PluginFailure("NoTracks", "No active audio tracks")) }
+                return
+            }
+            "videoLevel" -> {
+                runCatching { videoLevel(PluginHost.activity as ComponentActivity, args) }
+                    .onSuccess { reply.success(it) }
+                    .onFailure { reply.failure(PluginFailure("Unavailable", "Level unavailable")) }
                 return
             }
             "calendarWeekday" -> {
