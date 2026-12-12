@@ -110,7 +110,7 @@ func (a *app) downloadButton(d *searchResult, index int) {
 	t := a.task()
 	confirm := ui.NewSignal(false)
 	title := fmt.Sprintf("%s_第%d集", d.Title, index+1)
-	ui.Button("离线下载").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
+	ui.Button("下载到站点").Style(touchStyle).Disabled(t.busy).OnClick(func() { confirm.Set(true) })
 	ui.AlertDialog(confirm, "下载到站点服务器", title, ui.AlertButton{Label: "取消"}, ui.AlertButton{Label: "创建任务", OnClick: func() {
 		t.send("POST", offlinePath, map[string]any{"source": d.Source, "videoId": d.ID, "episodeIndex": index, "title": title, "m3u8Url": raw,
 			"metadata": map[string]any{"videoTitle": d.Title, "cover": d.Poster, "description": d.Desc, "year": d.Year, "totalEpisodes": len(d.Episodes)}}, "任务已创建", nil)
@@ -124,8 +124,9 @@ func (a *app) downloadList() {
 		return
 	}
 	type job struct {
-		ID, Title, Status string
-		Progress          float64
+		ID, Title, Status, Source, VideoID string
+		EpisodeIndex                       int
+		Progress                           float64
 	}
 	t := a.task()
 	reload := ui.NewSignal(0)
@@ -147,6 +148,10 @@ func (a *app) downloadList() {
 								ui.Text(fmt.Sprintf("%s · %.1f%%", v.Status, v.Progress)).Style(mutedStyle)
 								if v.ID == "" {
 									return
+								}
+								if v.Status == "completed" && v.Source != "" && v.VideoID != "" && v.EpisodeIndex >= 0 {
+									m := phoneMovie{Title: v.Title, Source: v.Source, ID: v.VideoID, Episode: v.EpisodeIndex, Server: true}
+									a.phoneSaveControl("保存到本机", []phoneMovie{m}, searchResult{})
 								}
 								path := offlinePath + "?taskId=" + url.QueryEscape(v.ID)
 								ui.Row().Style(rowStyle).Children(func() {

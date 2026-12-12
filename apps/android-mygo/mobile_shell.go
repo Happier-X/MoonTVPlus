@@ -109,6 +109,7 @@ func headerButton(label string, icon *ui.SVG, color s.Color, click func()) {
 }
 
 var menuIconPaths = map[string]string{
+	"本机下载":  "M6 2h12v20H6z M12 6v9 M9 12l3 3 3-3",
 	"观影室":   "M3 4h18v13H3z M8 21h8 M12 17v4 M10 8l5 3-5 3z",
 	"用户管理":  "M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2 M16 4a4 4 0 0 1 0 8 M18 15q4 1 4 6",
 	"账号安全":  "M12 2l8 3v6q0 7-8 11-8-4-8-11V5z M8 12l3 3 5-6",
@@ -163,6 +164,7 @@ func (a *app) mobileExtras(menu *ui.Signal[bool]) {
 			link("离线任务", "/downloads")
 		}
 		if menu != nil {
+			link("本机下载", "/phone-downloads")
 			link("短剧", "/shorts")
 			link("直链播放", "/direct")
 		}

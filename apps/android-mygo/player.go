@@ -85,6 +85,11 @@ func (a *app) playVideoWithSettings(episode string, position int64, prefs settin
 		}
 		return
 	}
+	a.playVerifiedMedia(episode, position, prefs, live, openPicker, chrome, save)
+}
+
+// Call only after the network URL policy or the private download catalog has validated the source.
+func (a *app) playVerifiedMedia(episode string, position int64, prefs settings, live bool, openPicker func(), chrome androidPlayback, save func(videoState)) {
 	attempt := ui.NewSignal(0)
 	rate := ui.NewSignal(prefs.speedIndex())
 	if live {

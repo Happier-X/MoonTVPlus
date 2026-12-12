@@ -263,6 +263,10 @@ func (a *app) signedInRoutes() {
 			a.subpage("用户管理", a.manageUsers)
 		case runtime.GOOS == "android" && r.Match("/admin/devices") && a.mobileConfig.Peek().canAdmin():
 			a.subpage("用户设备", func() { a.securityPage(r.Query("username")) })
+		case runtime.GOOS == "android" && r.Match("/phone-play/{key}"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("本机播放", func() { a.phoneDownloads(r.Param("key")) }) })
+		case runtime.GOOS == "android" && r.Match("/phone-downloads"):
+			a.androidPlaybackWhileVisible(r.Path(), func() { a.subpage("本机下载", func() { a.phoneDownloads("") }) })
 		case runtime.GOOS == "android" && r.Match("/downloads"):
 			a.subpage("离线任务", a.downloadList)
 		case r.Match("/account"):
@@ -761,6 +765,7 @@ func (a *app) playBody(detail *searchResult, index int, position int64, media st
 			ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 				a.commentButton(detail, index, chrome.comments)
 				a.commentSettings(detail, chrome.commentStyle, chrome.comments)
+				a.phoneDownloadButton(*detail, index)
 				a.downloadButton(detail, index)
 				a.projectionTools(chrome.subtitles)
 				a.audioButton()
