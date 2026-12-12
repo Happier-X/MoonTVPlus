@@ -12,6 +12,7 @@ internal class MoonPeer(
     private var remote = false
     private var closed = false
     private var outgoing: MediaStreamTrack? = null
+    private var sender: RtpSender? = null
     private val pc: PeerConnection
 
     init {
@@ -48,9 +49,19 @@ internal class MoonPeer(
     private fun attach() {
         val track = if (kind == "screen") room.video else room.audio
         if (track != null && outgoing !== track) {
-            pc.addTrack(track, listOf("moon"))
+            sender = pc.addTrack(track, listOf("moon"))
+            if (kind == "voice") pc.setAudioRecording(true)
             outgoing = track
         }
+    }
+
+    // Keep the receive side of this peer alive when the local mic stops.
+    fun detachMic() {
+        if (closed || kind != "voice" || outgoing == null) return
+        pc.setAudioRecording(false)
+        sender?.let { check(pc.removeTrack(it)) }
+        sender = null
+        outgoing = null
     }
 
     fun offer() {

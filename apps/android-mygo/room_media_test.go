@@ -67,6 +67,24 @@ func TestRoomMediaAuthorization(t *testing.T) {
 		t.Fatal(frames)
 	}
 }
+func TestRoomCaptureStopUnderLoad(t *testing.T) {
+	m := testRoomMedia(true, func(string) {})
+	m.listening.Set(true)
+	for range 200 {
+		m.receive("voice:audio-chunk", json.RawMessage(`{"userId":"member"}`))
+	}
+	m.call("stopMic", nil)
+	m.call("stopScreen", nil)
+	var stops []string
+	for len(m.commands) > 0 {
+		if op := (<-m.commands)["op"].(string); op != "signal" {
+			stops = append(stops, op)
+		}
+	}
+	if strings.Join(stops, ",") != "stopMic,stopScreen" {
+		t.Fatal(stops)
+	}
+}
 func TestProjectionStartsOnlyAfterGrant(t *testing.T) {
 	var frames []string
 	m := testRoomMedia(true, func(v string) { frames = append(frames, v) })

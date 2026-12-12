@@ -173,7 +173,14 @@ internal class MoonRoom(val id: String, val activity: ComponentActivity) : Defau
         micRequest?.unregister()
         micRequest = null
         relay.stop()
-        drop("voice")
+        audio?.setEnabled(false)
+        if (listening && !closed) {
+            peers.filterValues { it.kind == "voice" }.forEach { (key, peer) ->
+                runCatching { peer.detachMic() }.onFailure { peers.remove(key)?.close() }
+            }
+        } else {
+            drop("voice")
+        }
         audio?.dispose()
         audio = null
         voiceSource?.dispose()

@@ -35,6 +35,10 @@ func (m *roomMedia) call(op string, values roomCommand) {
 	}
 	values["session"] = m.id
 	values["op"] = op
+	// Remote messages must not fill the slots needed to stop capture.
+	if op == "signal" && len(m.commands) >= cap(m.commands)-8 {
+		return
+	}
 	select {
 	case m.commands <- values:
 	default:
