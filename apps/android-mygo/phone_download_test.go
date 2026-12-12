@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
 	"io"
 	"net/http"
 	"net/url"
@@ -56,7 +59,7 @@ func TestPhoneMovieStorage(t *testing.T) {
 }
 func TestPhonePlaylistIsolation(t *testing.T) {
 	u, _ := url.Parse("https://site.example/hls")
-	for _, bad := range []string{"#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\na.ts\n#EXT-X-ENDLIST", "http://cdn.example/x.ts\n#EXT-X-ENDLIST", "live.ts", "file:///x\n#EXT-X-ENDLIST", "#EXT-X-MAP:URI=\"init\"\nfile.ts\n#EXT-X-ENDLIST"} {
+	for _, bad := range []string{"#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\"\na.ts\n#EXT-X-ENDLIST", "http://cdn.example/x.ts\n#EXT-X-ENDLIST", "live.ts", "file:///x\n#EXT-X-ENDLIST", "#EXT-X-MAP:URI=\"init\"\nfile.ts\n#EXT-X-ENDLIST"} {
 		if _, err := parseMoviePlaylist(u, strings.NewReader("#EXTM3U\n"+bad)); err == nil {
 			t.Fatal(bad)
 		}
@@ -69,6 +72,43 @@ func TestPhonePlaylistIsolation(t *testing.T) {
 	}
 	for _, bad := range []string{strings.Replace(raw, "site.", "other.", 1), strings.Replace(raw, "cms", "other", 1), strings.Replace(raw, "playlist.m3u8", "../file", 1), strings.Replace(raw, "local?", "abc?", 1)} {
 		if _, err := v.serverPart(site, bad); err == nil {
+			t.Fatal(bad)
+		}
+	}
+}
+func TestPlaylistIdentityKey(t *testing.T) {
+	base, _ := url.Parse("https://site.example/f/playlist.m3u8")
+	data := `#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:23
+#EXT-X-KEY:METHOD=AES-128,URI="key?a=1,2"
+seg.ts
+#EXT-X-KEY:METHOD=AES-128,URI="second",IV=0x1a
+next.ts
+#EXT-X-KEY:METHOD=NONE
+last.ts
+#EXT-X-ENDLIST`
+	v, err := parseMoviePlaylist(base, strings.NewReader(data))
+	if err != nil || len(v.parts) != 3 {
+		t.Fatal(v, err)
+	}
+	a, b, c := v.parts[0], v.parts[1], v.parts[2]
+	if a.key != "https://site.example/f/key?a=1,2" || binary.BigEndian.Uint64(a.iv[8:]) != 23 || b.iv[15] != 26 || c.key != "" {
+		t.Fatal(v)
+	}
+	key := []byte("0123456789abcdef")
+	block, _ := aes.NewCipher(key)
+	ts := make([]byte, 376)
+	ts[0] = 0x47
+	ts[188] = 0x47
+	encrypted := append(bytes.Clone(ts), bytes.Repeat([]byte{8}, 8)...)
+	cipher.NewCBCEncrypter(block, a.iv[:]).CryptBlocks(encrypted, encrypted)
+	reader := partReader{block: block}
+	var dst bytes.Buffer
+	if _, err := reader.copyPart(&dst, bytes.NewReader(encrypted), a); err != nil || !bytes.Equal(ts, dst.Bytes()) {
+		t.Fatal("segment mismatch", err)
+	}
+	for _, bad := range []string{`METHOD=AES-128,URI="http://test/key"`, `METHOD=AES-128,URI="key",KEYFORMAT="other"`, `METHOD=AES-128,URI="key",IV=0xzz`} {
+		if _, err := parsePlaylistKey(base, bad); err == nil {
 			t.Fatal(bad)
 		}
 	}

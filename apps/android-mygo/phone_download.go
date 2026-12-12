@@ -68,7 +68,7 @@ func (m phoneMovie) serverURL(base string) string {
 	return base + offlinePath + "/local?" + url.Values{"source": {m.Source}, "videoId": {m.ID}, "episodeIndex": {strconv.Itoa(m.Episode)}, "file": {"playlist.m3u8"}}.Encode()
 }
 
-var serverMediaFile = regexp.MustCompile(`^(playlist\.m3u8|segment_[0-9]+\.ts)$`)
+var serverMediaFile = regexp.MustCompile(`^(playlist\.m3u8|key\.key|segment_[0-9]+\.ts)$`)
 
 func (m phoneMovie) serverPart(base, raw string) (string, error) {
 	site, err := url.Parse(base)
@@ -114,11 +114,13 @@ func (m phoneMovie) fetcher(c *apiClient) movieFetch {
 
 type moviePlaylist struct {
 	variant string
-	parts   []string
+	parts   []hlsPart
 }
 
 func parseMoviePlaylist(base *url.URL, r io.Reader) (moviePlaylist, error) {
 	var out moviePlaylist
+	var key playlistKey
+	var seq uint64
 	master, end, header := false, false, false
 	scanner := bufio.NewScanner(io.LimitReader(r, 4<<20))
 	for scanner.Scan() {
@@ -130,8 +132,20 @@ func parseMoviePlaylist(base *url.URL, r io.Reader) (moviePlaylist, error) {
 			end = true
 		case strings.HasPrefix(line, "#EXT-X-STREAM-INF:"):
 			master = true
-		case strings.HasPrefix(line, "#EXT-X-KEY:") && line != "#EXT-X-KEY:METHOD=NONE", strings.HasPrefix(line, "#EXT-X-BYTERANGE:"), strings.HasPrefix(line, "#EXT-X-MAP:"), strings.HasPrefix(line, "#EXT-X-MEDIA:TYPE=AUDIO"):
-			return out, errors.New("该播放列表含加密、分轨或分段范围，暂不支持本机合并")
+		case strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"):
+			n, err := strconv.ParseUint(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"), 10, 64)
+			if err != nil {
+				return out, errors.New("播放列表序号无效")
+			}
+			seq = n
+		case strings.HasPrefix(line, "#EXT-X-KEY:"):
+			k, err := parsePlaylistKey(base, strings.TrimPrefix(line, "#EXT-X-KEY:"))
+			if err != nil {
+				return out, err
+			}
+			key = k
+		case strings.HasPrefix(line, "#EXT-X-BYTERANGE:"), strings.HasPrefix(line, "#EXT-X-MAP:"), strings.HasPrefix(line, "#EXT-X-MEDIA:TYPE=AUDIO"):
+			return out, errors.New("该播放列表含分轨或分段范围，暂不支持本机合并")
 		case line == "" || strings.HasPrefix(line, "#"):
 			continue
 		default:
@@ -143,7 +157,8 @@ func parseMoviePlaylist(base *url.URL, r io.Reader) (moviePlaylist, error) {
 				out.variant = u.String()
 				return out, nil
 			}
-			out.parts = append(out.parts, u.String())
+			out.parts = append(out.parts, key.part(u.String(), seq))
+			seq++
 		}
 	}
 	if scanner.Err() != nil || len(out.parts) == 0 || !end {
@@ -153,7 +168,7 @@ func parseMoviePlaylist(base *url.URL, r io.Reader) (moviePlaylist, error) {
 }
 func writePhoneMovie(ctx context.Context, raw string, fetch movieFetch, out io.Writer, progress func(int64)) (int64, error) {
 	var total int64
-	var parts []string
+	var parts []hlsPart
 	for depth := 0; depth < 4; depth++ {
 		resp, err := fetch(ctx, raw)
 		if err != nil {
@@ -187,24 +202,26 @@ func writePhoneMovie(ctx context.Context, raw string, fetch movieFetch, out io.W
 	if len(parts) == 0 {
 		return 0, errors.New("播放列表嵌套过多")
 	}
+	var reader partReader
 	for _, part := range parts {
 		if err := ctx.Err(); err != nil {
 			return total, err
 		}
-		resp, err := fetch(ctx, part)
+		if err := reader.prepare(ctx, fetch, part.key); err != nil {
+			return total, err
+		}
+		resp, err := fetch(ctx, part.raw)
 		if err != nil {
 			return total, errors.New("分片下载失败")
 		}
-		r := bufio.NewReader(resp.Body)
-		header, _ := r.Peek(189)
-		if resp.StatusCode != 200 || len(header) < 189 || header[0] != 0x47 || header[188] != 0x47 {
+		if resp.StatusCode != 200 {
 			resp.Body.Close()
-			return total, errors.New("非完整的 MPEG-TS 分片")
+			return total, errors.New("分片下载失败")
 		}
-		n, err := io.Copy(out, r)
+		n, err := reader.copyPart(out, resp.Body, part)
 		resp.Body.Close()
-		if err != nil || n%188 != 0 {
-			return total, errors.New("分片写入失败或不完整")
+		if err != nil {
+			return total, err
 		}
 		total += n
 		progress(total)
