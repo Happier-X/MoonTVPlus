@@ -1,6 +1,8 @@
-# MoonTVPlus · MyGo 预览客户端 首轮验收说明（ACCEPTANCE）
+# MoonTVPlus · 客户端预览版 首轮验收说明（ACCEPTANCE）
 
-适用范围：`apps/android-mygo` 的首轮预览候选（源码提交 `6f73cf3` + 本文件所在提交）。
+> 这是早期预览版的历史记录。当前共享模块位于 `apps/client`，Android 构建及发布以 [客户端说明](README.md) 为准，Windows 构建见 [Windows 说明](WINDOWS.md)。
+
+适用范围：`apps/client` 的首轮预览候选（源码提交 `6f73cf3` + 本文件所在提交）。
 本文是给负责人/质量审核工程师的验收口径，写清"这一轮承诺什么、不承诺什么、结论怎么记录"。
 
 - 本轮**只写代码与文档**：未编译、未打包、未跑测试、未启动设备/模拟器/浏览器/服务、未安装工具链、未触发远端工作流。

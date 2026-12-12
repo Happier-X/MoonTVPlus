@@ -1,51 +1,24 @@
-# MyGo 依赖解析：只生成 go.sum，产物是 artifact，不是提交。
-#
-# 状态：**草案，未推送、未触发、未运行**（只做文件 + 静态核查）。
-# 这就是 DEPENDENCIES.md §4「CI 不直推、不自动提交」里的那个 CI 草案文件本身。
-#
-# ── 为什么触发/流程说明写在这里，而不是 apps/android-mygo/DEPENDENCIES.md ──
-# 冻结基线 df20c49 的 apps/android-mygo 子树 SHA 是
-#   4f8167fcacc897bbbba1b94780fd2bddb0ce9e67
-# 本工作流第一步就断言这个值。只要在 apps/android-mygo 下动一个字节（连
-# 文档也算），子树 SHA 就会变，校验必然在解析依赖之前失败。因此说明文字放在
-# 本文件头部：相对 df20c49，本分支只新增这一个 .github 下的文件，应用子树
-# 保持逐字节不变。
-#
-# ── 触发面（刻意最小化）──
-#   - 只有 push 到一个非默认的**一次性**分支 `mygo-deps/go-sum` 才会触发；
-#   - 没有 schedule / workflow_dispatch / pull_request / tag / 其它分支模式；
-#   - job 级再挡一次：if: github.ref == 'refs/heads/mygo-deps/go-sum'。
-#   - 该分支由负责人在需要时创建，跑完**必须删除**（本地与远端都删）。
-#   - 在它被创建之前，任何正常推送（含本工作区的 `Happier-X/android-mygo`、
-#     主干 `main` 与 `release/*`）都不会命中本工作流。
-#
-# ── 产物与边界 ──
-#   - 产物是 **artifact** `mygo-go-sum-<run_id>`（go.sum / go.mod.diff / env.txt
-#     等，保留 7 天），**不是提交**；
-#   - permissions: contents: read、persist-credentials: false；不引用任何 secrets；
-#     全程不 commit、不 push、不调用写 API。生成物由开发本地核对后用自己的签名提交。
-#   - 三个第三方 action 全部钉到经 `gh api` 核验过的完整 commit SHA（后面带版本注释），
-#     避免 tag 被移动导致代码漂移；复审时可再复核一次 SHA。
-
-name: MyGo go.sum (draft, one-shot branch)
-
+# 仅一次性 client-deps/go-sum 分支可运行。冻结客户端子树以限制参与构建的源码。
+# 准备新基线时单独核对 git rev-parse HEAD:apps/client，更新下方 expected。
+# 只上传 client-go-sum-<run_id>，不推送仓库，不使用签名凭据。
+name: Resolve client go.sum (one-shot branch)
 on:
   push:
-    branches: [ mygo-deps/go-sum ]
+    branches: [ client-deps/go-sum ]
 
 # 只读权限，工作流没有任何写仓库的能力。
 permissions:
   contents: read
 
 concurrency:
-  group: mygo-deps-go-sum
+  group: client-deps-go-sum
   cancel-in-progress: false
 
 jobs:
   go-sum:
     name: Resolve deps and produce go.sum (artifact only)
     # 第二道守卫：只认这一个 ref。
-    if: github.ref == 'refs/heads/mygo-deps/go-sum'
+    if: github.ref == 'refs/heads/client-deps/go-sum'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -69,31 +42,31 @@ jobs:
           check-latest: false
           cache: false
 
-      - name: Verify frozen subtree of apps/android-mygo
+      - name: Verify frozen subtree of apps/client
         shell: bash
         run: |
           set -euo pipefail
-          expected="4f8167fcacc897bbbba1b94780fd2bddb0ce9e67"
-          actual="$(git rev-parse HEAD:apps/android-mygo)"
+          expected="f3a7284b43c9d38a2d00a85c222533c980de538a"
+          actual="$(git rev-parse HEAD:apps/client)"
           echo "HEAD=$(git rev-parse HEAD)"
-          echo "apps/android-mygo tree = ${actual}"
+          echo "apps/client tree = ${actual}"
           if [ "${actual}" != "${expected}" ]; then
-            echo "::error::apps/android-mygo 子树与冻结版本不一致：expected ${expected}, actual ${actual}。拒绝在未冻结的代码上生成 go.sum。"
+            echo "::error::apps/client 子树与冻结版本不一致：expected ${expected}, actual ${actual}。拒绝在未冻结的代码上生成 go.sum。"
             exit 1
           fi
-          echo "OK: apps/android-mygo 子树等于冻结 tree ${expected}"
+          echo "OK: apps/client 子树等于冻结 tree ${expected}"
 
       - name: Record environment to env.txt
         shell: bash
         run: |
           set -euo pipefail
-          out="${RUNNER_TEMP}/mygo-deps-out"
+          out="${RUNNER_TEMP}/client-deps-out"
           mkdir -p "${out}"
           {
             echo "# commit"
             git rev-parse HEAD
-            echo "# apps/android-mygo tree"
-            git rev-parse HEAD:apps/android-mygo
+            echo "# apps/client tree"
+            git rev-parse HEAD:apps/client
             echo "# go version"
             go version
             echo "# go env"
@@ -106,21 +79,21 @@ jobs:
           cat "${out}/env.txt"
 
       - name: go mod download all
-        working-directory: apps/android-mygo
+        working-directory: apps/client
         shell: bash
         run: |
           set -euo pipefail
           go mod download all
 
       - name: go mod tidy (generates go.sum)
-        working-directory: apps/android-mygo
+        working-directory: apps/client
         shell: bash
         run: |
           set -euo pipefail
           go mod tidy
 
       - name: go mod tidy -diff (must be empty = idempotent)
-        working-directory: apps/android-mygo
+        working-directory: apps/client
         shell: bash
         run: |
           set -euo pipefail
@@ -145,21 +118,21 @@ jobs:
           echo "OK: go mod tidy -diff 输出为空"
 
       - name: go mod verify
-        working-directory: apps/android-mygo
+        working-directory: apps/client
         shell: bash
         run: |
           set -euo pipefail
           go mod verify
 
       - name: Collect go.sum, go.mod.diff, env.txt
-        working-directory: apps/android-mygo
+        working-directory: apps/client
         shell: bash
         run: |
           set -euo pipefail
-          out="${RUNNER_TEMP}/mygo-deps-out"
+          out="${RUNNER_TEMP}/client-deps-out"
           mkdir -p "${out}"
           if [ ! -f go.sum ]; then
-            echo "::error::apps/android-mygo/go.sum 未生成。"
+            echo "::error::apps/client/go.sum 未生成。"
             exit 1
           fi
           cp go.sum "${out}/go.sum"
@@ -175,13 +148,13 @@ jobs:
       - name: Upload artifacts (no commit, no push)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mygo-go-sum-${{ github.run_id }}
+          name: client-go-sum-${{ github.run_id }}
           retention-days: 7
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/mygo-deps-out/go.sum
-            ${{ runner.temp }}/mygo-deps-out/go.sum.sha256
-            ${{ runner.temp }}/mygo-deps-out/go.mod.diff
-            ${{ runner.temp }}/mygo-deps-out/env.txt
-            ${{ runner.temp }}/mygo-deps-out/go-version.txt
-            ${{ runner.temp }}/mygo-deps-out/git-status.txt
+            ${{ runner.temp }}/client-deps-out/go.sum
+            ${{ runner.temp }}/client-deps-out/go.sum.sha256
+            ${{ runner.temp }}/client-deps-out/go.mod.diff
+            ${{ runner.temp }}/client-deps-out/env.txt
+            ${{ runner.temp }}/client-deps-out/go-version.txt
+            ${{ runner.temp }}/client-deps-out/git-status.txt

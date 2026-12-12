@@ -46,7 +46,7 @@
 
 ## 第一轮验证证据
 
-- 以 125fe582 为起点，工作树仅改 apps/android-mygo。版本及版本码保持 1.9.52 / 64，未发布。
+- 以 125fe582 为起点，工作树仅改 apps/client。版本及版本码保持 1.9.52 / 64，未发布。
 - Go 1.27.5 的 go mod tidy -diff、go mod verify、go vet -p 1 ./... 和 Windows go build -p 1 -o NUL . 均通过。
 - 首轮 go test -p 1 -timeout 45s -json ./... 通过 101 项（含子测试）。后续原生桥及交互增量测试 4 项通过。mobile_parity_test.go 包含注册与管理权限、390×844 聚合选源、菜单返回、二维码、脚本解析、短剧、片尾、弹幕、字幕、Telegram、AI 响应、观影室帧和自定义分类。测试用接口响应只在测试进程中使用。
 - go tool mygo build -platform android/arm64 -debug 编译通过。最终构建 64 秒。aapt 确认 arm64-v8a、调试标记和 CAMERA 权限。DEX 包含 VideoPlayerPlugin、CameraPlugin、MoonAndroidPlugin、pickSubtitle 和 castSettings。相机权限使清单隐含了摄像头硬件特性，无摄像头的设备可能受分发过滤影响。
@@ -77,7 +77,7 @@
 
 ## 第二轮验证证据
 
-- 远端 main 复核为 125fe582，版本 1.9.52 / 64。仅修改 apps/android-mygo，未触发发版。
+- 远端 main 复核为 125fe582，版本 1.9.52 / 64。仅修改 apps/client，未触发发版。
 - Go 1.27.5 执行 go vet -p 1 ./...、go test -p 1 -timeout 45s -json ./...、Windows go build -p 1 -o NUL .，分别用时约 5、2、2 秒，测试通过 117 项（含子测试）。随后新增 TestPhoneRaster 并单独通过。菜单及选集样式修正后，增量检查了渲染、布局、权限菜单、横屏选集、底栏与返回，go vet 和 Windows 编译通过。
 - Android ARM64 Debug 完整构建用时 59 秒。检查 APK 的 arm64-v8a 库与 DEX 中的 VideoPlayerPlugin、PlayerView、MoonMediaTracks、audioTracks、selectTrack、getSelectedTrack、openLive、telegramBind。最后一批 Go 样式改动用 NDK 29、Android API 26 增量编译 ARM64 共享库，用时 10 秒。没有再次打包、签正式包或测试 R8。
 - 390×844 的 MyGo Tester 实测顶部按钮 40×40、底栏每项 78×56、用户菜单左上角 (142,64) 且宽 224、搜索卡宽 114、详情末行单集宽 116.7、播放末行单集宽 127.3、画面框 390×219.4。对照网页 h-12、w-10、w-56、top-16、right-6 和 20vw 等样式。mobile_raster_test.go 在测试进程绘制浅色首页及账号菜单、深色聚合选源及选集。可将 MYGO_PHONE_CAPTURE 指向已有目录保存四张图。用例使用空封面和测试文本，黑框只检查尺寸。未运行真实网站、浏览器、模拟器或真机，未做同源数据截图对比。
@@ -108,7 +108,7 @@
 
 ## 第四轮对照
 
-本轮基线为 d050971，上一提交 8dc873e 已合入 PR #7。仅涉及 apps/android-mygo，保持正式版本号 1.9.53 和版本码 65。以下证据覆盖本轮变化，其余差异保留前几轮记录。
+本轮基线为 d050971，上一提交 8dc873e 已合入 PR #7。仅涉及 apps/client，保持正式版本号 1.9.53 和版本码 65。以下证据覆盖本轮变化，其余差异保留前几轮记录。
 
 |编号与移动网页依据|原生实现|验证与边界|
 |---|---|---|
@@ -129,7 +129,7 @@
 
 ## 第五轮对照
 
-基线为 main 的 cce52cf。PR #8 的 b7dae2e、798af3a、964549f 包含画面手势、下集预准备和当前播放保护，PR #9 的 a334c12 包含自动换源及续播保护。本轮沿用 MyGo 原生控件和官方播放器。仅改 apps/android-mygo，未改网站、Windows 端或版本号。下表按最初的 01–16 续记，右列保留下一轮可复核的差异。网页依据仍从 src 起算。
+基线为 main 的 cce52cf。PR #8 的 b7dae2e、798af3a、964549f 包含画面手势、下集预准备和当前播放保护，PR #9 的 a334c12 包含自动换源及续播保护。本轮沿用 MyGo 原生控件和官方播放器。仅改 apps/client，未改网站、Windows 端或版本号。下表按最初的 01–16 续记，右列保留下一轮可复核的差异。网页依据仍从 src 起算。
 
 |编号与网页依据|已落实和复查入口|待处理或待实测|
 |---|---|---|

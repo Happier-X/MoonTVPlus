@@ -1,4 +1,4 @@
-name: Publish Android MyGo Release
+name: Publish Android Release
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: android-mygo-official-release
+  group: android-official-release
   cancel-in-progress: false
 
 jobs:
@@ -30,14 +30,14 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/android_mygo_release.py prepare
+        run: python3 .github/scripts/android_release.py prepare
 
   sign:
     needs: prepare
     if: needs.prepare.outputs.published == 'false'
     permissions:
       contents: read
-    uses: ./.github/workflows/android-mygo.yml
+    uses: ./.github/workflows/android-build.yml
     with:
       ref: ${{ needs.prepare.outputs.commit }}
     secrets:
@@ -62,14 +62,14 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: needs.prepare.outputs.published == 'false'
         with:
-          name: MoonTVPlus-MyGo-Release-APK
+          name: MoonTVPlus-Android-Release-APK
           path: dist
       - name: Verify draft and publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: python3 .github/scripts/android_mygo_release.py publish
+        run: python3 .github/scripts/android_release.py publish
 
   deploy:
     needs: [prepare, publish]
@@ -94,4 +94,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ needs.prepare.outputs.commit }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-        run: python3 .github/scripts/android_mygo_release.py verify
+        run: python3 .github/scripts/android_release.py verify

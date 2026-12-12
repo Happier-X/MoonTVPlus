@@ -21,7 +21,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'android-transport.init.gradle') -Destination $initFile
     $env:MYGO_LDFLAGS = "$previousFlags -X main.previewLANHTTP=1".Trim()
     go tool mygo build -platform android -debug -o build/preview
-    if ($LASTEXITCODE -ne 0) { throw "MyGo Android build exited with $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "Android preview build exited with $LASTEXITCODE" }
 } finally {
     [IO.File]::WriteAllBytes($config, $original)
     $env:MYGO_LDFLAGS = $previousFlags

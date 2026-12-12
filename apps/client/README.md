@@ -1,8 +1,10 @@
-# MoonTVPlus Android · MyGo
+# MoonTVPlus 客户端
 
-正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.53（versionCode 65）及既有发布证书。已安装 NSH 的用户首次启动 MyGo 时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
+本目录是 Android 手机端和 [Windows 客户端](WINDOWS.md) 共享的 Go 模块，使用 MyGo 框架。Android TV 和旧版手机工程各自独立。
 
-`release/android-mygo-*` 分支上的 GitHub Actions 使用正式密钥构建，核验包名、版本、ABI 和证书并上传构建产物。以下预览构建使用独立包名和调试签名。
+正式 Android 构建使用 `com.moontvplus.phone`、版本 1.9.53（versionCode 65）及既有发布证书。已安装 NSH 的用户首次启动新版客户端时会导入站点、用户名、最近搜索和符合 HTTPS 要求的会话。正式版站点登录及播放使用 HTTPS。
+
+`release/android-client-*` 分支上的 GitHub Actions 使用正式密钥构建，核验包名、版本、ABI 和证书并上传构建产物。以下预览构建使用独立包名和调试签名。
 
 Android 播放入口使用 MyGo v1.0.0-beta.8 官方 `github.com/egoist/mygo/plugins/videoplayer`。官方插件用 Android MediaPlayer 解码，并通过 `ui.WebView(player)` 挂载原生 TextureView。
 
@@ -32,11 +34,13 @@ Android 播放入口使用 MyGo v1.0.0-beta.8 官方 `github.com/egoist/mygo/plu
 
 发布新版本时，将 CI 输出的 `moontvplus-phone-<版本>-release-signed.apk.json` 与同名 APK 一并上传。清单包含版本、构建号、文件大小、完整 SHA-256 和前 256 KiB 的 SHA-256。旧发行可读取发行说明中的 versionCode 和 GitHub 资产摘要或 SHA256SUMS。
 
-在 GitHub 的 Actions 页面选择 **Publish Android MyGo Release**，从 `main` 点击 **Run workflow** 即可发版。也可以执行：
+在 GitHub 的 Actions 页面选择 **Publish Android Release**，从 `main` 点击 **Run workflow** 即可发版。也可以执行：
 
 ```sh
-gh workflow run android-mygo-release.yml --ref main
+gh workflow run android-release.yml --ref main
 ```
+
+正式发版调用 `android-build.yml`，上传和下载均使用 `MoonTVPlus-Android-Release-APK`。发布资产名称、`client-v*` 标签、正式与预览包名、Windows 数据目录沿用原配置。合入前默认分支仍以当时的工作流文件为准。
 
 工作流根据上一正式版递增补丁版本和构建号，沿用正式签名，校验草稿资产后快进 `main` 并创建同提交的 `client-v*` 标签，再发布并部署官网。需要有尚未发布的 Android 应用改动。
 
@@ -124,14 +128,14 @@ Windows 脚本构建 0.3.3 预览 APK，临时切换构建配置并启用局域�
 
 ### UA 决策
 
-首版 UA 固定为 `MoonTVPlus-MyGo/0.1 (Android; preview)`（`api.go` 的 `appUserAgent`）。它**不含** `moontvplus app` / `oriontv`，所以服务端不会自动给 m3u8 套 `/api/proxy-m3u8` 去广告代理。是否复用该代理属产品决定，需要时改一行 UA 即可，但要同时接受它的行为与站点配置依赖。
+Android 请求保留 `MoonTVPlus App` 标识，服务端按站点配置决定是否应用去广告代理。Windows 请求用 `MoonTVPlus-Client` 标识，保持直连播放。
 
 ---
 
 ## 3. 目录与文件
 
 ```
-apps/android-mygo/
+apps/client/
 ├── README.md         本文件（方案、契约、边界、QA 步骤、验收清单）
 ├── ACCEPTANCE.md     首轮验收说明：HTTPS-only、android/amd64、HLS/MP4 分开记录
 ├── DEPENDENCIES.md   依赖可复现方案：Go 版本、`go.sum` 生成命令、资源估算、当前阻塞
@@ -239,7 +243,7 @@ apps/android-mygo/
 建议 QA 顺序（每一步单独跑完再跑下一步，遵守"同一时刻一个重任务"）：
 
 ```sh
-cd apps/android-mygo
+cd apps/client
 
 # 1) 生成 go.sum（会访问 Go module 代理；命令与判据见 DEPENDENCIES.md §3）
 go mod tidy
@@ -307,7 +311,7 @@ go tool mygo build -platform android/amd64
 
 ## 11. 本轮做了什么 / 没做什么
 
-做了：方案决策、`apps/android-mygo/` 源码候选（4 个 Go 文件 + `mygo.json` + `go.mod` + `.gitignore`）、站点 API 客户端、会话存储边界、播放器平台边界、本 README。
+做了：方案决策、`apps/client/` 源码候选（4 个 Go 文件 + `mygo.json` + `go.mod` + `.gitignore`）、站点 API 客户端、会话存储边界、播放器平台边界、本 README。
 第二轮（HTTPS-only 候选）做了：`urlcheck.go`（HTTPS-only 纯函数）+ `urlcheck_test.go`（用例，本轮不执行）、`api.go` 的两道请求前防线与重定向策略、`main.go` 的提示文案与旧地址复核、`ACCEPTANCE.md`、`DEPENDENCIES.md`、`go.mod` 的 `go` 行改为 1.27.3。
 
 没做：编译、`mygo build/dev/doctor`、出包、安装/启动模拟器或设备、截图、浏览器、任何常驻进程；没有新增依赖或工具链；没有触碰当时的 NSH 客户端、电视端或服务端；没有混入 `d8c2b46` 的自适应候选。

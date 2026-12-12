@@ -1,6 +1,8 @@
-# MoonTVPlus · MyGo 预览客户端 依赖可复现方案（DEPENDENCIES）
+# MoonTVPlus · 客户端预览版 依赖可复现方案（DEPENDENCIES）
 
-对象：`apps/android-mygo`（Go module `github.com/Happier-X/MoonTVPlus/apps/android-mygo`）。
+> 这是早期预览版的历史记录。当前共享模块位于 `apps/client`，Android 构建及发布以 [客户端说明](README.md) 为准，Windows 构建见 [Windows 说明](WINDOWS.md)。
+
+对象：`apps/client`（Go module `github.com/Happier-X/MoonTVPlus/apps/client`）。
 本文**只产出可审阅的方案，不执行**：本轮不编译、不打包、不跑测试、不安装工具链、不新增 CI 工作流、不生成 `go.sum`。
 
 ## 0. 结论摘要
@@ -68,7 +70,7 @@ Windows 上若用 Git Bash，`GOFLAGS= GOTOOLCHAIN=local …` 这种前置赋值
 在一个**干净 checkout**、只跑依赖解析的任务里执行，按顺序，一步失败就停（**不要**原样重跑同一条命令，先看报错）。
 
 ```sh
-cd apps/android-mygo
+cd apps/client
 
 # 0) 记录环境（贴进汇报，构成可复现的一部分）
 git rev-parse HEAD
@@ -113,7 +115,7 @@ sha256sum go.sum                                  # Windows: certutil -hashfile 
 2. **CI 不 push、不 commit、不开 PR**；不写 `go.sum` 到仓库。
 3. 下载 artifact 后，**开发在本地核对**：`sha256sum go.sum` 与 artifact 上报值一致，`git diff -- go.mod` 只有预期的间接依赖行，`go mod verify` 通过。
 4. 核对通过后由开发用自己的签名提交（`go.sum` 单独一个提交，便于回滚与逐行审阅）。
-5. **本轮不新增任何会在 push 时自动运行的 workflow 文件**（`apps/android-mygo/**` 里没有 `.github/workflows`；将来若加，必须 `workflow_dispatch` + 仅 artifact，权限 `contents: read`）。
+5. **本轮不新增任何会在 push 时自动运行的 workflow 文件**（`apps/client/**` 里没有 `.github/workflows`；将来若加，必须 `workflow_dispatch` + 仅 artifact，权限 `contents: read`）。
 
 ---
 
@@ -172,4 +174,4 @@ go list -m all | wc -l                              # 精确模块数
 
 ## 8. 未验证声明
 
-本文件是**方案文档**，不是执行记录：文中所有命令**均未在本机执行**（本机没有 Go 工具链），模块数量、流量、耗时都是估算（§5 已标出哪些是实测样本）。`go.sum` 尚未存在，因此 `apps/android-mygo` 目前**不可编译**；这不属于代码缺陷，属于工具链/依赖生成前置条件缺失，处理方式见 §6。
+本文件是**方案文档**，不是执行记录：文中所有命令**均未在本机执行**（本机没有 Go 工具链），模块数量、流量、耗时都是估算（§5 已标出哪些是实测样本）。`go.sum` 尚未存在，因此 `apps/client` 目前**不可编译**；这不属于代码缺陷，属于工具链/依赖生成前置条件缺失，处理方式见 §6。

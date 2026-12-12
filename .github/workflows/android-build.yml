@@ -1,9 +1,9 @@
-name: Build Android MyGo Release APK
+name: Build Android Release APK
 
 on:
   push:
-    branches: ['release/android-mygo-*']
-    paths: [apps/android-mygo/**, .github/workflows/android-mygo.yml]
+    branches: ['release/android-client-*']
+    paths: [apps/client/**, .github/workflows/android-build.yml]
   workflow_call:
     inputs:
       ref:
@@ -28,7 +28,7 @@ jobs:
     timeout-minutes: 35
     defaults:
       run:
-        working-directory: apps/android-mygo
+        working-directory: apps/client
     env:
       GOTOOLCHAIN: local
       GOFLAGS: -mod=readonly
@@ -40,7 +40,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.27.5'
-          cache-dependency-path: apps/android-mygo/go.sum
+          cache-dependency-path: apps/client/go.sum
       - name: Verify and test Go module
         run: |
           go mod tidy -diff
@@ -69,8 +69,8 @@ jobs:
           : "${ANDROID_KEY_ALIAS:?Android release key alias is required}"
           : "${MYGO_ANDROID_KEYSTORE_PASSWORD:?Android release keystore password is required}"
           umask 077
-          keystore=$(mktemp "$RUNNER_TEMP/mygo-release.XXXXXX.jks")
-          export GRADLE_USER_HOME="$RUNNER_TEMP/moon-mygo-gradle"
+          keystore=$(mktemp "$RUNNER_TEMP/android-release.XXXXXX.jks")
+          export GRADLE_USER_HOME="$RUNNER_TEMP/moon-android-gradle"
           mkdir -p "$GRADLE_USER_HOME/init.d"
           cp android-transport.init.gradle "$GRADLE_USER_HOME/init.d/moon.gradle"
           trap 'rm -f -- "$keystore" "$GRADLE_USER_HOME/init.d/moon.gradle"; git restore -- mygo.json' EXIT
@@ -110,8 +110,8 @@ jobs:
             '{ $Version, $VersionCode, $Size, $SHA256, $PrefixSHA256 }' > "dist/$name.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: MoonTVPlus-MyGo-Release-APK
-          path: apps/android-mygo/dist/
+          name: MoonTVPlus-Android-Release-APK
+          path: apps/client/dist/
           if-no-files-found: error
           retention-days: 30
           overwrite: true

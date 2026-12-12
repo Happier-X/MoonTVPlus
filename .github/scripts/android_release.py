@@ -7,13 +7,16 @@ import sys
 import time
 from pathlib import Path
 
-APP = Path("apps/android-mygo")
+APP = Path("apps/client")
+# Published tags before the directory migration retain the old tree.
+LEGACY_APP = Path("apps/android-mygo")
 CONFIG = APP / "mygo.json"
 README = APP / "README.md"
 DIST = Path("dist")
 SITE = "https://tv.370125.xyz/downloads"
 MAIN = "refs/heads/main"
-PENDING = "refs/heads/automation/android-mygo-release/"
+PENDING = "refs/heads/automation/android-release/"
+LEGACY_PENDING = "refs/heads/automation/android-mygo-release/"
 RELEASE_FIELDS = "assets,isDraft,isPrerelease,tagName,targetCommitish,url"
 
 
@@ -44,8 +47,23 @@ def release(tag, optional=False):
     return json.loads(result.stdout)
 
 
+def app_at(commit):
+    if git("ls-tree", "--name-only", commit, CONFIG.as_posix()):
+        return APP
+    return LEGACY_APP
+
+
+def app_changes(previous, head, *, code_only=False):
+    # Compare relative names inside the two trees. A directory move on its
+    # own must not count as changing every Android feature.
+    before = f"{previous}:{app_at(previous).as_posix()}"
+    after = f"{head}:{app_at(head).as_posix()}"
+    exclude = (":(exclude)mygo.json", ":(exclude)README.md") if code_only else ()
+    return git("diff", "--name-only", before, after, "--", *exclude)
+
+
 def config(commit):
-    data = json.loads(git("show", f"{commit}:{CONFIG.as_posix()}"))
+    data = json.loads(git("show", f"{commit}:{app_at(commit).as_posix()}/mygo.json"))
     return data["version"], data["android"]["versionCode"]
 
 
@@ -82,7 +100,7 @@ def prepare(pending):
     else:
         if head != os.environ["GITHUB_SHA"]:
             raise RuntimeError("main advanced after dispatch. Start from the current main.")
-        if git("ls-remote", "origin", PENDING + "*"):
+        if git("ls-remote", "origin", PENDING + "*", LEGACY_PENDING + "*"):
             raise RuntimeError("A release is pending. Rerun that release before starting another.")
         entries = json.loads(command(
             "gh", "release", "list", "--limit", "100", "--exclude-drafts",
@@ -94,8 +112,7 @@ def prepare(pending):
         if latest != f"client-v{previous}":
             raise RuntimeError("main version differs from the latest public Android release")
         git("merge-base", "--is-ancestor", latest, head)
-        changes = git("diff", "--name-only", latest, head, "--", APP.as_posix(),
-                      f":(exclude){CONFIG.as_posix()}", f":(exclude){README.as_posix()}")
+        changes = app_changes(latest, head, code_only=True)
         if not changes:
             raise RuntimeError("No Android app changes since the last release")
         version, code = next_version(previous), previous_code + 1
@@ -116,7 +133,7 @@ def prepare(pending):
         git("add", "--", CONFIG.as_posix(), README.as_posix())
         git("-c", "user.name=github-actions[bot]", "-c",
             "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-            "commit", "-m", f"Release Android MyGo {version}")
+            "commit", "-m", f"Release Android {version}")
         commit = git("rev-parse", "HEAD")
         if config(commit) != (version, code) or ref(MAIN) != head:
             raise RuntimeError("Release version did not update or main advanced during preparation")
@@ -165,16 +182,16 @@ def release_notes(commit, version, code):
     parent = git("rev-parse", f"{commit}^")
     previous, _ = config(parent)
     subjects = git("log", "--no-merges", "--format=%h %s", f"client-v{previous}..{parent}",
-                   "--", APP.as_posix())
+                   "--", APP.as_posix(), LEGACY_APP.as_posix())
     notes = [
-        f"MoonTVPlus Android {version}（MyGo），versionCode {code}。包名为 `com.moontvplus.phone`，"
+        f"MoonTVPlus Android {version}，versionCode {code}。包名为 `com.moontvplus.phone`，"
         "支持 Android 8.0 及以上，包含 arm64-v8a 和 x86_64。", "",
         "### Android 更新内容", "",
     ]
-    paths = git("diff", "--name-only", f"client-v{previous}", parent, "--", APP.as_posix())
+    paths = app_changes(f"client-v{previous}", parent)
     for pattern, label in (
-        (r"/home", "首页和推荐"), (r"/(?:watch|player|screen_awake|source_recovery)", "播放和换源"),
-        (r"/(?:source_search|catalog)", "寻片和目录"), (r"/(?:update|release_update|MoonUpdate)", "应用内更新"),
+        (r"(?m)^home", "首页和推荐"), (r"(?m)^(?:watch|player|screen_awake|source_recovery)", "播放和换源"),
+        (r"(?m)^(?:source_search|catalog)", "寻片和目录"), (r"(?m)^(?:update|release_update|MoonUpdate)", "应用内更新"),
     ):
         if re.search(pattern, paths):
             notes.append(f"- 更新{label}。")
@@ -211,7 +228,7 @@ def publish(pending, commit, tag):
     expected, assets = verify_assets(info or {"assets": []}, version, code, local=True)
     if info is None:
         command("gh", "release", "create", tag, "--draft", "--latest=false", "--target", commit,
-                "--title", f"MoonTVPlus Android {version}（MyGo）", "--notes", release_notes(commit, version, code))
+                "--title", f"MoonTVPlus Android {version}", "--notes", release_notes(commit, version, code))
     missing = [str(DIST / name) for name in expected if name not in assets]
     if missing:
         command("gh", "release", "upload", tag, *missing)
