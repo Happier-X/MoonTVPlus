@@ -131,6 +131,7 @@ func firstNonempty(values ...string) string {
 }
 
 type libraryEntry struct {
+	NewEpisodes int `json:"new_episodes"`
 	playRecord
 	Source string
 	ID     string

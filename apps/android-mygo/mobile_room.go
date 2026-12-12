@@ -367,7 +367,7 @@ func (a *app) roomPlayer(video *ui.Signal[roomVideo], owner bool, send func(stri
 	ui.Dynamic(func() {
 		k := key.Get()
 		if k.Kind == "live" {
-			a.roomLive(video.Peek())
+			a.roomLive(video.Peek(), owner)
 			return
 		}
 		if k.Kind == "" {

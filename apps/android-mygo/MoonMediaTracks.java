@@ -13,26 +13,40 @@ import java.util.List;
 
 // MyGo beta.8 compiles the official Kotlin PlayerView into this JVM package.
 // Use its getter directly, so an incompatible upgrade fails at build time.
-// No second decoder, reflection, or retained Activity/player references.
+// Ignore the 2dp prebuffer surface when selecting the current player.
 final class MoonMediaTracks {
     private MoonMediaTracks() {}
 
-    private static void collect(View root, List<MediaPlayer> players) {
+    private static void collect(View root, List<PlayerView> players) {
         if (!root.isShown()) return;
         if (root instanceof PlayerView) {
             PlayerView view = (PlayerView) root;
-            if (view.getReady()) players.add(view.getPlayer());
+            if (view.getReady() && view.getWidth() > 8 * view.getResources().getDisplayMetrics().density) players.add(view);
         } else if (root instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) root;
             for (int i = 0; i < group.getChildCount(); i++) collect(group.getChildAt(i), players);
         }
     }
 
-    static JSONObject audioTracks(View decor, JSONObject selection) throws JSONException {
-        List<MediaPlayer> players = new ArrayList<>();
+    private static PlayerView current(View decor) {
+        List<PlayerView> players = new ArrayList<>();
         collect(decor, players);
         if (players.size() != 1) throw new IllegalStateException("No unique active player");
-        MediaPlayer player = players.get(0);
+        return players.get(0);
+    }
+
+    static void watchBuffer(View decor, MediaPlayer.OnBufferingUpdateListener listener) {
+        PlayerView view = current(decor);
+        // The stock ticker sleeps when paused. Report the decoder position
+        // immediately after seek, including while paused.
+        view.getPlayer().setOnSeekCompleteListener(player -> {
+            if (view.isShown() && view.getReady()) view.send();
+        });
+        view.getPlayer().setOnBufferingUpdateListener(listener);
+    }
+
+    static JSONObject audioTracks(View decor, JSONObject selection) throws JSONException {
+        MediaPlayer player = current(decor).getPlayer();
         int generation = System.identityHashCode(player);
         MediaPlayer.TrackInfo[] tracks = player.getTrackInfo();
         int audio = MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO;

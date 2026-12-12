@@ -129,7 +129,7 @@ var browseCategories = []browseCategory{
 	{"movie", "电影", "热门电影", "M3 4h18v16H3z M7 4v16 M17 4v16 M3 9h4 M3 15h4 M17 9h4 M17 15h4"},
 	{"tv", "剧集", "热门剧集", "M3 5h18v13H3z M8 22h8 M8 1l4 4 4-4"},
 	{"anime", "动漫", "今日新番放送", "M3 4l5 4h8l5-4v12l-4 4H7l-4-4z M8 13h1 M15 13h1"},
-	{"show", "综艺", "热门综艺", "M3 8h18v12H3z M3 8l17-5 M6 7l2 3 M13 5l2 3"},
+	{"show", "综艺", "热门综艺", "M12 12Q0 9 5 5Q9 0 12 12Q15 0 19 5Q24 9 12 12Q24 15 19 19Q15 24 12 12Q9 24 5 19Q0 15 12 12Z M12 12L2 22"},
 }
 
 func (c browseCategory) path() string { return "/browse/" + c.kind }
@@ -155,14 +155,10 @@ func (a *app) browseTabStyled(label, path, shape string, cell s.Attr) {
 		}
 		return s.Palette.TextMuted
 	})
-	ui.ButtonBase().Label(label).
-		Style(s.MinHeight(56), cell, s.Hover(s.Background(s.Palette.Border))).
+	ui.ButtonBase().Label(label).AccessSelected(func() bool { return a.router.Path() == path }).
+		Style(s.Height(56), cell, s.Hover(s.Background(s.Palette.Border))).
 		OnClick(func() {
 			if a.router.Path() == path {
-				return
-			}
-			if path == "/advanced" || path == "/watch-room" {
-				a.router.Push(path)
 				return
 			}
 			a.router.Replace(path)
@@ -398,30 +394,11 @@ func (a *app) recommendationCard(item recommendation) {
 }
 
 func (a *app) browseCatalog(category browseCategory, scroll *ui.ScrollState) {
-	ui.Text(category.label).Style(titleStyle)
 	if runtime.GOOS == "android" {
-		tabs := []string{"最近热门", "全部"}
-		if category.kind == "anime" {
-			tabs = []string{"每日放送", "番剧", "动画电影"}
-		}
-		tab := ui.NewSignal(tabs[0])
-		ui.Row().Style(rowStyle).Children(func() {
-			for _, label := range tabs {
-				ui.Button(label).Style(touchStyle).Disabled(func() bool { return tab.Get() == label }).OnClick(func() { tab.Set(label) })
-			}
-		})
-		ui.Dynamic(func() {
-			switch tab.Get() {
-			case "动画电影":
-				a.discover("animeMovie", scroll)
-			case "全部", "番剧":
-				a.discover(category.kind, scroll)
-			default:
-				a.browseBoard(category, scroll)
-			}
-		})
+		a.phoneCatalog(category, scroll)
 		return
 	}
+	ui.Text(category.label).Style(titleStyle)
 	a.browseBoard(category, scroll)
 }
 func (a *app) browseBoard(category browseCategory, scroll *ui.ScrollState) {

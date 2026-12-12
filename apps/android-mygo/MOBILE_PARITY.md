@@ -1,6 +1,6 @@
 # 手机端对照
 
-基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。最新记录见[第三轮对照](#第三轮对照)，每轮仅覆盖列出的变化。
+基线 125fe58。网页路径相对 src，原生路径相对本目录。排除 app/tv。下表是源码核对，未做设备、联网账号、同尺寸截图验收。后续批次按编号记录证据。最新记录见[第四轮对照](#第四轮对照)，每轮仅覆盖列出的变化。
 
 |编号与操作|移动网页来源|原生基线|差异与验证点|
 |---|---|---|---|
@@ -105,3 +105,24 @@
 - APK 包含 libmygoapp.so、libjingle_peerconnection_so.so 和 org.webrtc.PeerConnectionFactory。MediaProjection 服务不导出，前台类型为 0x20。新增麦克风权限会影响无麦克风设备的分发筛选。后续关麦调整单独通过 :mygo:compileReleaseKotlin，30 秒，未重新打整包。
 - 37ce56b 后完成最终增量检查。go vet -p 1 . 用时 8 秒，Windows go build -p 1 -o NUL . 用时 3 秒，Android NDK 29、API 26 的 ARM64 共享库编译用时 14 秒。均通过。最近一次完整 R8 打包早于新增的选集、设置分区、AI、关麦和资料面板调整。测试用组件与模拟接口的结果不能证明多端真实服务已经互通。
 - 继续对照时还要检查 MobileHeader 的主题按钮、MobileBottomNav 可选项顺序、ContinueWatching 最近六条剧集的后台追更和首页清空、DoubanSelector 的时刻表与多级选项。其余未列出变化的项目沿用第二轮记录。
+
+## 第四轮对照
+
+本轮基线为 d050971，上一提交 8dc873e 已合入 PR #7。仅涉及 apps/android-mygo，保持正式版本号 1.9.53 和版本码 65。以下证据覆盖本轮变化，其余差异保留前几轮记录。
+
+|编号与移动网页依据|原生实现|验证与边界|
+|---|---|---|
+|01 PageLayout、MobileHeader、ThemeToggle、MobileBottomNav、WatchRoomProvider、api/server-config|785431d。左右各留 88，站名居中截断，日月图标按当前主题切换，账号中可恢复跟随系统。首页、电影、剧集、动漫、综艺后依次按条件显示电视直播、网络直播、高级推荐、观影室、自定义。使用服务端已合并站点开关与用户权限的 CanWatchLive、CanWatchWebLive。外部观影室取认证成功才显示。选中项按路由着色并滚入视口。全屏隐藏上下栏|TestMobileTabsDoNotAddBackHistory、TestMobileMenuAccessAndBack、TestPhoneSettingsAndTheme、TestPhoneCatalogNarrow。验证设置落盘、权限增减、菜单返回和几何。真实外部服务、系统主题联动、状态栏和手势安全区未验|
+|02 app/page、ContinueWatching、lib/episode-detail.client、VideoCard、api/playrecords|785431d。首页快捷入口加图标。普通历史按保存时间排序，排除短剧、直链和无总集数记录后取六条。可见时立即读取 source-detail 的 fresh=1，每分钟重查，最多两个并发，每项最多 9 秒。计数仅影响展示，取服务端 new_episodes 和新增集数中较大者。进度在标题上方。点清空确认后排队删除普通记录的完整非空键集，失败保留列表并可再试。绝不发送会清空特殊历史的空键集|TestRecentSeriesRefresh、TestPhoneContinueClear、TestPhoneHistoryOldResponse、TestContinueWatchingStatesAndResume。模拟接口验证过滤、请求、取消、失败后重试、空列表隐藏、旧读取晚到和续播。清空只针对确认时的普通记录快照。未实测其他终端同时写入、后台定时唤醒或 CDN 封面|
+|03 app/douban、DoubanSelector、MultiLevelSelector、WeekdaySelector、BangumiScheduleTimeline|785431d。各类型使用网页一级、二级选项。电影保留地区，剧集与综艺返回热门时重置类型。全部、番剧、剧场版组合类型、地区、年代、适用平台及排序，动画固定 category=动画，标签走 label。分类按 25 条翻页，切换时取消旧请求。自定义先按电影或电视剧分组。每日放送走 calendar，时刻表走 /api/bangumi/schedule，保持星期，按时段横滑并兼容旧版 unknown|TestPhoneCatalogNarrow 验证周日、缺时间归组、暗色长标题、番剧标签及调用参数。320 宽复测选中星期滚入视口。选项在原生居中对话框内，网页为锚定下拉。未实测站点数据、节假日或全分类翻页|
+|04 SearchPageClient、VideoCard|785431d。搜索保留移动顶底栏，历史不再截为五条，历史与结果共用纵向滚动。加刷新动作，保留聚合选源、筛选和单删。卡片标题与副行居中单行截断|TestMobileGeometry、TestPhoneRaster 和既有聚合选源测试。刷新重新提交已有搜索词，服务器缓存策略未变。网页的悬浮操作与封面角标未全部移植|
+|05、06 app/play、EpisodeSelector|785431d。详情露出上次观看集数与时间，长标题独立居中。播放页选集和换源在扩展工具之前。详情、播放页及面板可倒序，按原始索引选集，播放面板滚到当前集附近。直链播放离开时卸载|TestReverseEpisodeMapping、TestAndroidFullscreenPickerKeepsPlaybackRoute、原有返回与布局测试。选集保留三列，分集名未自动改为网页列表，资料与评论仍分面板|
+|06、07、15 app/play 的 fastForward、Artplayer 5.4.0、观影室权限|b7dae2e、964549f。原生画面单击显隐、双击播放暂停、横滑预览目标与偏移，抬手才提交，整屏距离对应半个时长。按网页默认长按 1 秒临时 3 倍，松手或中断回原速。12 点阈值，方向锁定，左右边缘各避开 24 点。左侧只改窗口亮度，退出或后台归还。右侧调媒体流音量，保留用户调整。短剧竖滑仍切集。直播无横滑和加速，房员禁改播放状态、进度和倍速。未新增权限|TestPictureGestures 的竖屏、横屏、直播、点播房员、直播房员和短剧场景，TestAndroidPlaybackControlsTouch 的按钮与滑杆冲突测试。Tester 用 Touch 发原始多指事件，用 FingerDown 等测合成指针。反馈层穿透触摸，防止连续操作被遮挡。亮度、音量、倍速通过回调验证，未实测系统音量限制、解码器支持、合成和系统返回|
+|06、09 app/play 的 nextEpisodePreCache、UserMenu 播放设置、官方 VideoPlayerPlugin|798af3a、964549f。详情与逐片跳过配置并行，仍等配置后应用。现有 MediaPlayer 回报缓冲百分比并在 seek 完成时发送位置。下集开关默认关，普通点播推进到 90% 后仅在经验证且不计费的 Wi-Fi 上尝试一次。预解析下一集并校验片名、来源及 HTTPS，限一个非自动播放的官方实例，挂载 2 点原生画面触发 prepareAsync。准备约 12 秒未就绪或持有 5 分钟即放弃，每 2 秒复核网络。暂停、离页、后台、换源、拖动或当前集卡顿时释放，切下集时只交接一次，失败回到正常取址。无预播放进度写入|TestEpisodeRequestsOverlap 用相互等待的受控响应证明请求重叠。TestPreparedEpisodeOwnership 用占位实例验证同一指针、跨账号拒绝、取消与一次性交接。TestPreloadSafetyAndPlaybackPriority 覆盖地址、低缓冲和暂停。当前集由平台自行前向缓冲，未更改系统缓冲大小。没有独立分片缓存或字节上限。实机是否命中、HLS 拉取量、双解码器压力、首帧及拖动耗时未测，不能量化提速|
+|09 UserMenu|785431d。通知、收藏、设置在管理与其他入口前。账号页按外观、通用与首页、播放设置分组折叠，减少首屏滚动|TestPhoneSettingsAndTheme 在临时目录验证主题和下集开关。仍保留原生独立账号页、下载与历史入口，未复刻网页所有设置面板、更新提示和主题背景|
+
+### 第四轮验证证据
+
+- ego-browser 离线加载本仓 MobileHeader、ThemeToggle、MobileBottomNav、DoubanSelector、WeekdaySelector、MultiLevelSelector 及 Tailwind 样式，使用测试站点配置、路由、主题上下文、用户按钮等替身。390×844 与 320×700 均实测顶栏高 48，主题按钮分别位于 (286,4) 和 (216,4)，均为 40×40。底栏项为 78×56 和 64×56，时刻表按钮 52×24。实点深色、时刻表、番剧和治愈，网页输出 label=治愈、sort=T。只验组件，未连接站点，未对整页做像素比较。
+- 同尺寸 MyGo Tester 测得上述主题、底栏和时刻表按钮尺寸一致。390 宽播放框 390×219.4，详情末排单集宽 116.7，播放末排单集宽 127.3。TestPhoneRaster 和 TestPhoneCatalogNarrow 支持 MYGO_PHONE_CAPTURE 输出浅色首页与账号菜单、深色聚合选源、选集和两档时刻表。使用模拟数据、空封面及黑色画面框，未对接真实媒体。其余网页部分仅核对源码。
+- Go 1.27.5 的 go test -p 1 -timeout 45s -json ./... 共通过 152 项（含子测试），约 4 秒。go vet -p 1 ./... 约 10 秒，Windows go build -p 1 -o NUL . 约 4 秒，均通过。Android ARM64 Debug 完整构建约 90 秒，覆盖 Kotlin、Java 及官方插件。后续 Go 改动用 NDK 29、API 26 的 ARM64 共享库增量编译通过，约 19 秒。未做正式签名、混淆、设备或账号验收，未发版。

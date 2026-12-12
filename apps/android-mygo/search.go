@@ -141,12 +141,19 @@ func (a *app) searchHints(onEdit *func()) {
 		if empty {
 			words = history.Get()
 		}
-		if len(words) == 0 {
+		if len(words) == 0 && (!empty || a.mobileConfig == nil) {
 			return
 		}
 		if empty {
 			ui.Row().Style(rowStyle, s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text("搜索历史").Style(mutedStyle)
+				if a.mobileConfig != nil {
+					ui.Text("搜索历史").Style(titleStyle)
+				} else {
+					ui.Text("搜索历史").Style(mutedStyle)
+				}
+				if len(words) == 0 {
+					return
+				}
 				ui.Button("清空").Style(touchStyle).OnClick(func() {
 					ctx, cancel := context.WithTimeout(pageCtx, 15*time.Second)
 					a.runRequest(ctx, cancel, func(ctx context.Context, client *apiClient) func() {
@@ -163,12 +170,19 @@ func (a *app) searchHints(onEdit *func()) {
 			})
 		}
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
-			for _, word := range words[:min(len(words), 5)] {
+			if !empty || a.mobileConfig == nil {
+				words = words[:min(len(words), 5)]
+			}
+			for _, word := range words {
 				if strings.TrimSpace(word) == "" {
 					continue
 				}
-				ui.Row().Style(s.Align(s.Center)).Children(func() {
-					ui.Button(word).Style(touchStyle).OnClick(func() {
+				wordStyle := touchStyle
+				if a.mobileConfig != nil {
+					wordStyle = s.Of(touchStyle, s.MaxWidth(s.Percent(82)), s.Radius(20), s.FontSize(14))
+				}
+				ui.Row().Style(s.Align(s.Center), s.MaxWidth(s.Fill)).Children(func() {
+					ui.Button(word).Style(wordStyle).OnClick(func() {
 						cancelPrevious()
 						suggestions.Set(nil)
 						a.query.Set(word)
@@ -218,6 +232,11 @@ func (a *app) searchResultsView() {
 	ui.Show(func() bool { return a.submittedQuery.Get() != "" }, func() {
 		ui.Row().Style(rowStyle, s.Wrap(true)).Children(func() {
 			ui.Text("搜索结果").Style(titleStyle, s.Grow(1))
+			if a.mobileConfig != nil {
+				ui.ButtonBase().Label("强制刷新搜索结果").Style(s.Width(40), s.Height(40), s.Align(s.Center), s.Justify(s.Center)).Disabled(a.busy).OnClick(func() { a.query.Set(a.submittedQuery.Peek()); a.searchNow() }).Children(func() {
+					ui.Icon(playbackIcon("M20 11a8 8 0 1 0-1 6 M20 4v7h-7")).Style(s.Width(18), s.Height(18), mutedStyle)
+				})
+			}
 			ui.Button(func() string {
 				if showFilters.Get() {
 					return "收起筛选"

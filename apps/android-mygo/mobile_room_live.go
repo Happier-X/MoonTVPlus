@@ -131,7 +131,7 @@ func (c *apiClient) resolveRoomLive(ctx context.Context, cfg androidHomeConfig, 
 	return liveItem{}, denied
 }
 
-func (a *app) roomLive(v roomVideo) {
+func (a *app) roomLive(v roomVideo, owner bool) {
 	retry := ui.NewSignal(0)
 	ui.Dynamic(func() {
 		retry.Get()
@@ -139,6 +139,8 @@ func (a *app) roomLive(v roomVideo) {
 		listPage(a, func(ctx context.Context, c *apiClient) ([]liveItem, error) {
 			item, err := c.resolveRoomLive(ctx, cfg, v)
 			return []liveItem{item}, err
-		}, func() { retry.Set(retry.Peek() + 1) }, func(items []liveItem) { a.playVideo(items[0].URL, true, items[0].Name) })
+		}, func() { retry.Set(retry.Peek() + 1) }, func(items []liveItem) {
+			a.playVideoWithSettings(items[0].URL, 0, settings{}, true, nil, androidPlayback{title: items[0].Name, readOnly: !owner}, func(videoState) {})
+		})
 	})
 }

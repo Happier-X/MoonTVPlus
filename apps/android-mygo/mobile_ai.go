@@ -201,11 +201,11 @@ func (a *app) aiButton(detail *searchResult, episode int) {
 		return c.AIEnabled && ((detail == nil && c.AIEnableHomepageEntry) || (detail != nil && episode == 0 && c.AIEnableVideoCardEntry) || (episode > 0 && c.AIEnablePlayPageEntry))
 	}, func() {
 		open := ui.NewSignal(false)
-		style := touchStyle
 		if detail == nil {
-			style = homePill
+			homeAction("AI 问片", "M5 7h14v12H5z M12 7V3H9 M2 11v4 M22 11v4 M9 12v2 M15 12v2", func() { open.Set(true) })
+		} else {
+			ui.Button("AI 问片").Style(touchStyle).OnClick(func() { open.Set(true) })
 		}
-		ui.Button("AI 问片").Style(style).OnClick(func() { open.Set(true) })
 		mobile.Sheet(open, mobile.SheetOptions{Label: "AI 问片", Detents: []float32{.88}}, func() {
 			t := a.task()
 			input, answer := ui.NewSignal(""), ui.NewSignal("")
